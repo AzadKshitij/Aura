@@ -1,0 +1,518 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Aura — Edit</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'canvas': '#F6F4EF',
+        'surface': '#FFFFFF',
+        'surface-subtle': '#EFECE4',
+        'ink': '#171614',
+        'secondary-text': '#6F6A61',
+        'hairline': '#E3DED4',
+        'signal': '#FF4D2E',
+        'on-signal': '#171614',
+        'signal-hover': '#E63E20',
+        'selection-tint': '#FBE9E3',
+        'ready': '#4F7A5B',
+        'on-ready': '#FFFFFF',
+        'ready-tint': '#EAF1EC',
+        'waveform': '#24211D',
+        'waveform-ghost': '#C4BEB4',
+        'neutral-90': '#E6E2DE',
+        'neutral-95': '#F5F0EC',
+      },
+      borderRadius: {
+        'sm': '6px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '48px',
+        'page-margin': '24px',
+      },
+      fontFamily: {
+        'display': ['"JetBrains Mono"', 'sans-serif'],
+        'timecode': ['"JetBrains Mono"', 'sans-serif'],
+        'headline': ['"Instrument Sans"', 'sans-serif'],
+        'title': ['"Instrument Sans"', 'sans-serif'],
+        'body': ['"Instrument Sans"', 'sans-serif'],
+        'label': ['"Instrument Sans"', 'sans-serif'],
+        'meta': ['"Instrument Sans"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'timecode-display': ['64px', { lineHeight: '72px', letterSpacing: '-1.5px', fontWeight: '500' }],
+        'timecode-display-mobile': ['32px', { lineHeight: '40px', letterSpacing: '-0.5px', fontWeight: '500' }],
+        'timecode-lg': ['22px', { lineHeight: '28px', letterSpacing: '-0.4px', fontWeight: '500' }],
+        'headline-lg': ['22px', { lineHeight: '28px', letterSpacing: '-0.4px', fontWeight: '600' }],
+        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '-0.2px', fontWeight: '600' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '500' }],
+        'meta-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'mono-sm': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-meta': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'surface-enter': '220ms',
+        'surface-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-canvas text-ink font-body antialiased selection:bg-selection-tint selection:text-ink overflow-x-hidden">
+  <div class="min-h-[1024px] flex flex-col bg-canvas" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+    <!-- 1. Native Windows Title Bar (40px, edge-to-edge) -->
+    <header class="h-10 pl-3 pr-0 border-b border-hairline flex items-center justify-between shrink-0 bg-canvas select-none">
+      <div class="flex items-center gap-2.5">
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <circle cx="10" cy="10" r="8.5" stroke="#171614" stroke-width="1.5"></circle>
+          <circle cx="10" cy="10" r="3" fill="#FF4D2E"></circle>
+        </svg>
+        <span class="font-headline text-label-md text-ink tracking-tight" data-design-text-token="label-md">Aura</span>
+        <span class="text-secondary-text font-body text-body-md" data-design-text-token="body-md">—</span>
+        <span class="font-body text-body-md text-ink" data-design-text-token="body-md">Podcast intro — Take 01.aura</span>
+      </div>
+
+      <div class="flex items-center gap-3 h-full">
+        <!-- Technical Audio Format Readout (native software style) -->
+        <div class="hidden sm:flex items-center gap-2 px-2.5 py-0.5 rounded-sm bg-surface-subtle border border-hairline font-mono text-mono-meta text-ink tabular-nums">
+          <span data-design-text-token="mono-meta">48 kHz</span>
+          <span class="text-secondary-text">·</span>
+          <span data-design-text-token="mono-meta">Mono</span>
+          <span class="text-secondary-text">·</span>
+          <span data-design-text-token="mono-meta">24-bit</span>
+        </div>
+
+        <!-- On-device status -->
+        <div class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-sm bg-surface border border-hairline font-label text-meta-sm text-ink">
+          <span class="w-2 h-2 rounded-full bg-ready" aria-hidden="true"></span>
+          <span data-design-text-token="meta-sm">On device</span>
+        </div>
+
+        <!-- Overflow -->
+        <button type="button" aria-label="Application menu" class="inline-flex items-center justify-center w-8 h-8 rounded-sm text-ink hover:bg-surface-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
+          <span class="material-symbols-outlined text-title-md" aria-hidden="true">more_horiz</span>
+        </button>
+
+        <!-- Native Windows Caption Buttons (flush right, full height) -->
+        <div class="flex items-center h-full border-l border-hairline" aria-label="Window controls">
+          <button type="button" aria-label="Minimize" class="inline-flex items-center justify-center w-11 h-full text-ink hover:bg-surface-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
+            <span class="material-symbols-outlined text-body-md" aria-hidden="true">remove</span>
+          </button>
+          <button type="button" aria-label="Maximize" class="inline-flex items-center justify-center w-11 h-full text-ink hover:bg-surface-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
+            <span class="material-symbols-outlined text-body-md" aria-hidden="true">crop_square</span>
+          </button>
+          <button type="button" aria-label="Close" class="inline-flex items-center justify-center w-11 h-full text-ink hover:bg-signal hover:text-on-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
+            <span class="material-symbols-outlined text-body-md" aria-hidden="true">close</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 2. Docked Software Toolbar (44px, edge-to-edge) -->
+    <div class="h-11 px-3 border-b border-hairline flex items-center justify-between shrink-0 bg-surface-subtle">
+      <div class="flex items-center gap-1">
+        <!-- COMPONENT: button-with-icon -->
+        <button data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" type="button" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm bg-surface border border-hairline text-ink font-label text-label-md hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
+          <span class="material-symbols-outlined text-title-md text-secondary-text" aria-hidden="true">content_cut</span>
+          <span data-design-text-token="label-md">Trim</span>
+        </button>
+        <button type="button" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm bg-surface border border-hairline text-ink font-label text-label-md hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
+          <span class="material-symbols-outlined text-title-md text-secondary-text" aria-hidden="true">gradient</span>
+          <span data-design-text-token="label-md">Fade</span>
+        </button>
+        <button type="button" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm bg-surface border border-hairline text-ink font-label text-label-md hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
+          <span class="material-symbols-outlined text-title-md text-secondary-text" aria-hidden="true">graphic_eq</span>
+          <span data-design-text-token="label-md">Normalize</span>
+        </button>
+
+        <span class="h-5 w-px bg-hairline mx-2" aria-hidden="true"></span>
+
+        <span class="font-mono text-mono-meta text-secondary-text tabular-nums" data-design-text-token="mono-meta">Sel 0:08.4 – 0:24.6 (16.2 s)</span>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <!-- COMPONENT: button-primary -->
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="inline-flex items-center justify-center gap-1.5 px-3.5 py-1 rounded-sm bg-signal text-on-signal font-label text-label-md hover:bg-signal-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
+          <span data-design-text-token="label-md">Clean up audio →</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 3. Full-Take Overview / Minimap Strip (28px, edge-to-edge) -->
+    <div class="h-7 border-b border-hairline bg-canvas flex items-center relative overflow-hidden shrink-0" aria-label="Take overview">
+      <div class="w-56 h-full border-r border-hairline px-3 flex items-center shrink-0 bg-canvas">
+        <span class="font-mono text-mono-meta text-secondary-text" data-design-text-token="mono-meta">OVERVIEW</span>
+      </div>
+      <div class="flex-1 h-full relative flex items-center px-2 bg-surface">
+        <svg class="w-full h-4" viewBox="0 0 1200 24" preserveAspectRatio="none" aria-hidden="true">
+          <g fill="#6F6A61">
+            <rect x="8" y="10" width="2" height="4"></rect><rect x="24" y="6" width="2" height="12"></rect><rect x="40" y="4" width="2" height="16"></rect>
+            <rect x="64" y="7" width="2" height="10"></rect><rect x="88" y="3" width="2" height="18"></rect><rect x="112" y="8" width="2" height="8"></rect>
+            <rect x="148" y="4" width="2" height="16"></rect><rect x="180" y="6" width="2" height="12"></rect><rect x="220" y="3" width="2" height="18"></rect>
+            <rect x="252" y="2" width="2" height="20"></rect><rect x="292" y="4" width="2" height="16"></rect><rect x="348" y="5" width="2" height="14"></rect>
+            <rect x="380" y="7" width="2" height="10"></rect><rect x="444" y="4" width="2" height="16"></rect><rect x="500" y="2" width="2" height="20"></rect>
+            <rect x="564" y="6" width="2" height="12"></rect><rect x="628" y="4" width="2" height="16"></rect><rect x="692" y="7" width="2" height="10"></rect>
+            <rect x="716" y="3" width="2" height="18"></rect><rect x="796" y="2" width="2" height="20"></rect><rect x="868" y="4" width="2" height="16"></rect>
+            <rect x="940" y="5" width="2" height="14"></rect><rect x="1012" y="4" width="2" height="16"></rect><rect x="1092" y="6" width="2" height="12"></rect>
+          </g>
+        </svg>
+        <!-- Active viewport bracket -->
+        <div class="absolute inset-y-0 left-0 right-0 border-x-2 border-ink/40 bg-ink/[0.03] pointer-events-none"></div>
+      </div>
+    </div>
+
+    <!-- 4. Main Edge-to-Edge Software Workspace (Ruler + Docked Track Header + Full-Bleed Waveform + Right dB Scale) -->
+    <main class="flex-1 min-h-[420px] flex flex-col bg-surface">
+
+      <!-- Timeline Ruler Row (28px) -->
+      <div class="h-7 border-b border-hairline flex shrink-0 bg-canvas select-none">
+        <div class="w-56 border-r border-hairline px-3 flex items-center justify-between shrink-0">
+          <span class="font-mono text-mono-meta text-secondary-text" data-design-text-token="mono-meta">TRACK</span>
+          <span class="font-mono text-mono-meta text-secondary-text tabular-nums" data-design-text-token="mono-meta">0:42.8</span>
+        </div>
+        <div class="flex-1 relative flex items-end justify-between px-3 pb-1 font-mono text-mono-meta text-secondary-text tabular-nums">
+          <span data-design-text-token="mono-meta">0:00</span>
+          <span data-design-text-token="mono-meta">0:05</span>
+          <span data-design-text-token="mono-meta">0:10</span>
+          <span data-design-text-token="mono-meta">0:15</span>
+          <span data-design-text-token="mono-meta">0:20</span>
+          <span data-design-text-token="mono-meta">0:25</span>
+          <span data-design-text-token="mono-meta">0:30</span>
+          <span data-design-text-token="mono-meta">0:35</span>
+          <span data-design-text-token="mono-meta">0:40</span>
+          <!-- Playhead Cap on Ruler (33%) -->
+          <div class="absolute bottom-0 left-[33%] -translate-x-1/2 z-20 pointer-events-none">
+            <svg width="11" height="8" viewBox="0 0 11 8" fill="none" aria-hidden="true">
+              <path d="M0.5 0H10.5L5.5 7L0.5 0Z" fill="#FF4D2E"></path>
+            </svg>
+          </div>
+        </div>
+        <div class="w-10 border-l border-hairline flex items-center justify-center shrink-0">
+          <span class="font-mono text-mono-meta text-secondary-text" data-design-text-token="mono-meta">dB</span>
+        </div>
+      </div>
+
+      <!-- Docked Track Lane Row (fills full height) -->
+      <div class="flex-1 flex min-h-0">
+
+        <!-- Left Docked Track Control Panel (224px, Audacity/Reaper style) -->
+        <aside class="w-56 border-r border-hairline bg-canvas p-3 flex flex-col justify-between shrink-0" aria-label="Track controls">
+          <div class="flex flex-col gap-3">
+            <div class="flex items-center justify-between">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="w-2.5 h-2.5 rounded-sm bg-signal shrink-0" aria-hidden="true"></span>
+                <span class="font-label text-label-md text-ink truncate" data-design-text-token="label-md">Voice take 01</span>
+              </div>
+              <button type="button" aria-label="Track menu" class="text-secondary-text hover:text-ink">
+                <span class="material-symbols-outlined text-title-md" aria-hidden="true">more_horiz</span>
+              </button>
+            </div>
+
+            <!-- M / S Hardware Buttons + Gain Slider -->
+            <div class="flex items-center gap-2">
+              <button type="button" aria-pressed="false" class="w-7 h-7 rounded-sm bg-surface border border-hairline font-mono text-mono-meta text-ink hover:bg-surface-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">M</button>
+              <button type="button" aria-pressed="false" class="w-7 h-7 rounded-sm bg-surface border border-hairline font-mono text-mono-meta text-ink hover:bg-surface-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">S</button>
+              <div class="flex-1 h-1.5 bg-hairline rounded-full relative ml-1" aria-label="Track gain">
+                <div class="w-3/4 h-full bg-ink rounded-full"></div>
+                <div class="w-3 h-3 rounded-full bg-surface border-2 border-ink absolute top-1/2 -translate-y-1/2 left-3/4 -ml-1.5"></div>
+              </div>
+            </div>
+
+            <!-- Input Source Readout -->
+            <div class="px-2.5 py-1.5 rounded-sm bg-surface border border-hairline flex items-center justify-between">
+              <span class="font-body text-meta-sm text-secondary-text truncate" data-design-text-token="meta-sm">Shure MV7 · USB</span>
+              <span class="font-mono text-mono-meta text-ink tabular-nums" data-design-text-token="mono-meta">0.0 dB</span>
+            </div>
+          </div>
+
+          <div class="pt-3 border-t border-hairline flex items-center justify-between font-mono text-mono-meta text-secondary-text">
+            <span data-design-text-token="mono-meta">Peak −3.2 dB</span>
+            <span data-design-text-token="mono-meta">0:42.8</span>
+          </div>
+        </aside>
+
+        <!-- Full-Bleed Waveform Lane (no card, no rounded corners) -->
+        <section class="flex-1 relative bg-surface flex items-center overflow-hidden" aria-label="Waveform lane">
+          <!-- Vertical Timeline Gridlines -->
+          <div class="absolute inset-0 grid grid-cols-8 pointer-events-none">
+            <div class="border-r border-hairline/60 h-full"></div>
+            <div class="border-r border-hairline/60 h-full"></div>
+            <div class="border-r border-hairline/60 h-full"></div>
+            <div class="border-r border-hairline/60 h-full"></div>
+            <div class="border-r border-hairline/60 h-full"></div>
+            <div class="border-r border-hairline/60 h-full"></div>
+            <div class="border-r border-hairline/60 h-full"></div>
+            <div class="h-full"></div>
+          </div>
+
+          <!-- Center 0-crossing hairline -->
+          <div class="absolute inset-x-0 top-1/2 h-px bg-hairline pointer-events-none"></div>
+
+          <!-- Selected Region (22% to 62%) -->
+          <div class="absolute inset-y-0 left-[22%] w-[40%] bg-selection-tint/80 border-x border-signal pointer-events-none">
+            <div class="absolute -left-1 top-3 w-2 h-6 bg-signal rounded-sm"></div>
+            <div class="absolute -right-1 top-3 w-2 h-6 bg-signal rounded-sm"></div>
+          </div>
+
+          <!-- Full-Height Speech Waveform (#24211D) -->
+          <svg class="relative z-10 w-full h-[76%] px-2" viewBox="0 0 1200 240" preserveAspectRatio="none" aria-label="Voice take 01 waveform">
+            <g fill="#24211D">
+              <rect x="4" y="114" width="3" height="12"></rect>
+              <rect x="12" y="108" width="3" height="24"></rect>
+              <rect x="20" y="96" width="3" height="48"></rect>
+              <rect x="28" y="80" width="3" height="80"></rect>
+              <rect x="36" y="56" width="3" height="128"></rect>
+              <rect x="44" y="44" width="3" height="152"></rect>
+              <rect x="52" y="68" width="3" height="104"></rect>
+              <rect x="60" y="86" width="3" height="68"></rect>
+              <rect x="68" y="62" width="3" height="116"></rect>
+              <rect x="76" y="38" width="3" height="164"></rect>
+              <rect x="84" y="28" width="3" height="184"></rect>
+              <rect x="92" y="54" width="3" height="132"></rect>
+              <rect x="100" y="76" width="3" height="88"></rect>
+              <rect x="108" y="102" width="3" height="36"></rect>
+              <rect x="116" y="112" width="3" height="16"></rect>
+              <rect x="124" y="114" width="3" height="12"></rect>
+              <rect x="132" y="92" width="3" height="56"></rect>
+              <rect x="140" y="66" width="3" height="108"></rect>
+              <rect x="148" y="42" width="3" height="156"></rect>
+              <rect x="156" y="24" width="3" height="192"></rect>
+              <rect x="164" y="36" width="3" height="168"></rect>
+              <rect x="172" y="58" width="3" height="124"></rect>
+              <rect x="180" y="82" width="3" height="76"></rect>
+              <rect x="188" y="98" width="3" height="44"></rect>
+              <rect x="196" y="110" width="3" height="20"></rect>
+              <rect x="204" y="114" width="3" height="12"></rect>
+              <rect x="212" y="112" width="3" height="16"></rect>
+              <rect x="220" y="88" width="3" height="64"></rect>
+              <rect x="228" y="58" width="3" height="124"></rect>
+              <rect x="236" y="32" width="3" height="176"></rect>
+              <rect x="244" y="18" width="3" height="204"></rect>
+              <rect x="252" y="12" width="3" height="216"></rect>
+              <rect x="260" y="36" width="3" height="168"></rect>
+              <rect x="268" y="48" width="3" height="144"></rect>
+              <rect x="276" y="70" width="3" height="100"></rect>
+              <rect x="284" y="42" width="3" height="156"></rect>
+              <rect x="292" y="22" width="3" height="196"></rect>
+              <rect x="300" y="32" width="3" height="176"></rect>
+              <rect x="308" y="62" width="3" height="116"></rect>
+              <rect x="316" y="86" width="3" height="68"></rect>
+              <rect x="324" y="102" width="3" height="36"></rect>
+              <rect x="332" y="108" width="3" height="24"></rect>
+              <rect x="340" y="82" width="3" height="76"></rect>
+              <rect x="348" y="52" width="3" height="136"></rect>
+              <rect x="356" y="28" width="3" height="184"></rect>
+              <rect x="364" y="16" width="3" height="208"></rect>
+              <rect x="372" y="26" width="3" height="188"></rect>
+              <rect x="380" y="48" width="3" height="144"></rect>
+              <rect x="388" y="70" width="3" height="100"></rect>
+              <rect x="396" y="92" width="3" height="56"></rect>
+              <rect x="404" y="108" width="3" height="24"></rect>
+              <rect x="412" y="114" width="3" height="12"></rect>
+              <rect x="420" y="112" width="3" height="16"></rect>
+              <rect x="428" y="96" width="3" height="48"></rect>
+              <rect x="436" y="66" width="3" height="108"></rect>
+              <rect x="444" y="38" width="3" height="164"></rect>
+              <rect x="452" y="18" width="3" height="204"></rect>
+              <rect x="460" y="28" width="3" height="184"></rect>
+              <rect x="468" y="54" width="3" height="132"></rect>
+              <rect x="476" y="76" width="3" height="88"></rect>
+              <rect x="484" y="62" width="3" height="116"></rect>
+              <rect x="492" y="36" width="3" height="168"></rect>
+              <rect x="500" y="16" width="3" height="208"></rect>
+              <rect x="508" y="26" width="3" height="188"></rect>
+              <rect x="516" y="48" width="3" height="144"></rect>
+              <rect x="524" y="80" width="3" height="80"></rect>
+              <rect x="532" y="98" width="3" height="44"></rect>
+              <rect x="540" y="112" width="3" height="16"></rect>
+              <rect x="548" y="114" width="3" height="12"></rect>
+              <rect x="556" y="104" width="3" height="32"></rect>
+              <rect x="564" y="76" width="3" height="88"></rect>
+              <rect x="572" y="46" width="3" height="148"></rect>
+              <rect x="580" y="22" width="3" height="196"></rect>
+              <rect x="588" y="32" width="3" height="176"></rect>
+              <rect x="596" y="56" width="3" height="128"></rect>
+              <rect x="604" y="82" width="3" height="76"></rect>
+              <rect x="612" y="96" width="3" height="48"></rect>
+              <rect x="620" y="70" width="3" height="100"></rect>
+              <rect x="628" y="42" width="3" height="156"></rect>
+              <rect x="636" y="26" width="3" height="188"></rect>
+              <rect x="644" y="38" width="3" height="164"></rect>
+              <rect x="652" y="66" width="3" height="108"></rect>
+              <rect x="660" y="88" width="3" height="64"></rect>
+              <rect x="668" y="104" width="3" height="32"></rect>
+              <rect x="676" y="114" width="3" height="12"></rect>
+              <rect x="684" y="112" width="3" height="16"></rect>
+              <rect x="692" y="92" width="3" height="56"></rect>
+              <rect x="700" y="62" width="3" height="116"></rect>
+              <rect x="708" y="36" width="3" height="168"></rect>
+              <rect x="716" y="22" width="3" height="196"></rect>
+              <rect x="724" y="42" width="3" height="156"></rect>
+              <rect x="732" y="70" width="3" height="100"></rect>
+              <rect x="740" y="92" width="3" height="56"></rect>
+              <rect x="748" y="108" width="3" height="24"></rect>
+              <rect x="756" y="114" width="3" height="12"></rect>
+              <rect x="764" y="102" width="3" height="36"></rect>
+              <rect x="772" y="76" width="3" height="88"></rect>
+              <rect x="780" y="48" width="3" height="144"></rect>
+              <rect x="788" y="28" width="3" height="184"></rect>
+              <rect x="796" y="18" width="3" height="204"></rect>
+              <rect x="804" y="36" width="3" height="168"></rect>
+              <rect x="812" y="58" width="3" height="124"></rect>
+              <rect x="820" y="86" width="3" height="68"></rect>
+              <rect x="828" y="102" width="3" height="36"></rect>
+              <rect x="836" y="112" width="3" height="16"></rect>
+              <rect x="844" y="114" width="3" height="12"></rect>
+              <rect x="852" y="96" width="3" height="48"></rect>
+              <rect x="860" y="70" width="3" height="100"></rect>
+              <rect x="868" y="42" width="3" height="156"></rect>
+              <rect x="876" y="26" width="3" height="188"></rect>
+              <rect x="884" y="38" width="3" height="164"></rect>
+              <rect x="892" y="62" width="3" height="116"></rect>
+              <rect x="900" y="86" width="3" height="68"></rect>
+              <rect x="908" y="104" width="3" height="32"></rect>
+              <rect x="916" y="114" width="3" height="12"></rect>
+              <rect x="924" y="102" width="3" height="36"></rect>
+              <rect x="932" y="74" width="3" height="92"></rect>
+              <rect x="940" y="46" width="3" height="148"></rect>
+              <rect x="948" y="32" width="3" height="176"></rect>
+              <rect x="956" y="54" width="3" height="132"></rect>
+              <rect x="964" y="80" width="3" height="80"></rect>
+              <rect x="972" y="98" width="3" height="44"></rect>
+              <rect x="980" y="112" width="3" height="16"></rect>
+              <rect x="988" y="114" width="3" height="12"></rect>
+              <rect x="996" y="96" width="3" height="48"></rect>
+              <rect x="1004" y="66" width="3" height="108"></rect>
+              <rect x="1012" y="42" width="3" height="156"></rect>
+              <rect x="1020" y="28" width="3" height="184"></rect>
+              <rect x="1028" y="48" width="3" height="144"></rect>
+              <rect x="1036" y="74" width="3" height="92"></rect>
+              <rect x="1044" y="92" width="3" height="56"></rect>
+              <rect x="1052" y="108" width="3" height="24"></rect>
+              <rect x="1060" y="114" width="3" height="12"></rect>
+              <rect x="1068" y="104" width="3" height="32"></rect>
+              <rect x="1076" y="82" width="3" height="76"></rect>
+              <rect x="1084" y="62" width="3" height="116"></rect>
+              <rect x="1092" y="46" width="3" height="148"></rect>
+              <rect x="1100" y="58" width="3" height="124"></rect>
+              <rect x="1108" y="82" width="3" height="76"></rect>
+              <rect x="1116" y="102" width="3" height="36"></rect>
+              <rect x="1124" y="112" width="3" height="16"></rect>
+              <rect x="1132" y="114" width="3" height="12"></rect>
+              <rect x="1140" y="116" width="3" height="8"></rect>
+              <rect x="1148" y="116" width="3" height="8"></rect>
+              <rect x="1156" y="118" width="3" height="4"></rect>
+              <rect x="1164" y="118" width="3" height="4"></rect>
+              <rect x="1172" y="118" width="3" height="4"></rect>
+              <rect x="1180" y="118" width="3" height="4"></rect>
+            </g>
+          </svg>
+
+          <!-- Thin Playhead Line (33%) -->
+          <div class="absolute inset-y-0 left-[33%] z-20 w-px bg-signal pointer-events-none"></div>
+        </section>
+
+        <!-- Right Vertical dB Scale (40px, just like reference) -->
+        <div class="w-10 border-l border-hairline bg-canvas py-4 flex flex-col items-center justify-between font-mono text-mono-meta text-secondary-text tabular-nums select-none shrink-0">
+          <span data-design-text-token="mono-meta">0</span>
+          <span data-design-text-token="mono-meta">−6</span>
+          <span data-design-text-token="mono-meta">−∞</span>
+          <span data-design-text-token="mono-meta">−6</span>
+          <span data-design-text-token="mono-meta">0</span>
+        </div>
+
+      </div>
+    </main>
+
+    <!-- 5. Docked Bottom Transport Bar (64px, edge-to-edge) -->
+    <footer class="h-16 px-4 border-t border-hairline flex items-center justify-between shrink-0 bg-canvas">
+      <!-- Left: Large Timecode -->
+      <div class="flex items-center gap-3 w-64">
+        <span class="font-mono text-timecode-lg text-ink tabular-nums" data-design-text-token="timecode-lg">00:00:14.2</span>
+        <span class="font-meta text-meta-sm text-secondary-text" data-design-text-token="meta-sm">Ready</span>
+      </div>
+
+      <!-- Center: Transport Controls -->
+      <div class="flex items-center gap-1.5">
+        <button type="button" aria-label="Back to start" class="inline-flex items-center justify-center w-9 h-9 rounded-sm bg-surface text-ink border border-hairline hover:bg-surface-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
+          <span class="material-symbols-outlined text-title-md" aria-hidden="true">skip_previous</span>
+        </button>
+        <button type="button" aria-label="Play" class="inline-flex items-center justify-center w-10 h-9 rounded-sm bg-ink text-surface hover:bg-waveform focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
+          <span class="material-symbols-outlined text-title-md" aria-hidden="true">play_arrow</span>
+        </button>
+        <button type="button" aria-label="Stop" class="inline-flex items-center justify-center w-9 h-9 rounded-sm bg-surface text-ink border border-hairline hover:bg-surface-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
+          <span class="material-symbols-outlined text-title-md" aria-hidden="true">stop</span>
+        </button>
+        <button type="button" aria-label="Record" class="inline-flex items-center justify-center w-9 h-9 rounded-sm bg-surface text-signal border border-hairline hover:bg-selection-tint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
+          <span class="w-3 h-3 rounded-full bg-signal" aria-hidden="true"></span>
+        </button>
+      </div>
+
+      <!-- Right: Segmented Output Meter + Zoom -->
+      <div class="flex items-center justify-end gap-4 w-96">
+        <div class="flex flex-col gap-0.5 w-44">
+          <div class="w-full h-2 bg-hairline rounded-sm overflow-hidden flex gap-px p-px">
+            <div class="w-1/4 h-full bg-ready"></div>
+            <div class="w-1/4 h-full bg-ready"></div>
+            <div class="w-1/5 h-full bg-ink"></div>
+            <div class="w-[6%] h-full bg-signal"></div>
+          </div>
+          <div class="flex justify-between font-mono text-mono-meta text-secondary-text tabular-nums">
+            <span data-design-text-token="mono-meta">−48</span>
+            <span data-design-text-token="mono-meta">−24</span>
+            <span data-design-text-token="mono-meta">−12</span>
+            <span data-design-text-token="mono-meta">0</span>
+          </div>
+        </div>
+
+        <span class="h-6 w-px bg-hairline" aria-hidden="true"></span>
+
+        <div class="flex items-center gap-1">
+          <button type="button" aria-label="Zoom out" class="inline-flex items-center justify-center w-7 h-7 rounded-sm bg-surface border border-hairline text-ink hover:bg-surface-subtle">
+            <span class="material-symbols-outlined text-body-md" aria-hidden="true">remove</span>
+          </button>
+          <span class="font-mono text-mono-meta text-ink px-1.5 tabular-nums" data-design-text-token="mono-meta">100%</span>
+          <button type="button" aria-label="Zoom in" class="inline-flex items-center justify-center w-7 h-7 rounded-sm bg-surface border border-hairline text-ink hover:bg-surface-subtle">
+            <span class="material-symbols-outlined text-body-md" aria-hidden="true">add</span>
+          </button>
+        </div>
+      </div>
+    </footer>
+
+  </div>
+
+
+</body></html>

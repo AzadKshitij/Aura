@@ -1,0 +1,152 @@
+---
+title: Aura — interaction specification
+status: v1 behavior contract
+related: 01-product.md, 02-design-contract.md, 04-engineering.md
+---
+
+# Interaction specification
+
+Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults are marked; change them only through `05-decisions.md`.
+
+## Model
+
+- **MOD-01 One take per window.** Every recording is written to disk immediately in `Documents\Aura Recordings`. Starting a new take never destroys the old file.
+- **MOD-02 Immutable source.** The take WAV is never rewritten. Trim, fade, normalize, clip gain and cleanup are ordered entries in an edit list; the waveform renders from that list.
+- **MOD-03 Selection and playhead.** A selection is a time range; the playhead is a point. They are independent. Zoom, scroll and selection are view state and never dirty the project.
+- **MOD-04 Autosave.** The edit list saves 1 s after the last change to `<take>.aura`. There is no Save dialog and no Save As. A crash reopens the last autosave.
+- **MOD-05 Undo.** Undo/redo moves a pointer through 100 states. It covers every audio edit and cleanup. It does not cover selection, zoom, scroll or playhead.
+- **MOD-06 Export flattens.** Export renders the edit list to a new file. The source and the project stay untouched.
+- **MOD-07 One primary action per state.** Record → Clean up → Export. No state shows two competing primary buttons.
+
+## Global
+
+- **GLB-01 Keyboard scope.** Shortcuts work when the window has focus, except while a text field is focused. `Esc` always resolves the topmost layer first: preview → sheet → selection.
+- **GLB-02 Toasts.** Destructive actions show a 6 s toast at bottom-left with `Undo`. Hover pauses the timer. One toast at a time; a new one replaces the old.
+- **GLB-03 Errors.** Recoverable errors are inline rows with one recovery action. Only discard and new-recording use a modal confirmation.
+- **GLB-04 Confirmations.** Exactly two: discard a take, and start a new recording over an existing one. Both state what is kept.
+- **GLB-05 Window.** Minimum 1024 × 640; remembers size and position. Under 1200 px the three edit actions collapse into an `Edit` menu. Under 900 px a sheet goes full width.
+- **GLB-06 Reduced motion.** When the OS requests it, sheets and toasts use opacity only, 0 ms.
+- **GLB-07 Performance.** Click to sound < 50 ms; zoom < 16 ms; cleanup preview < 300 ms after a change; export ≥ 20× realtime for WAV, ≥ 5× for MP3.
+
+## Record
+
+- **REC-01 Input device.** The input pill opens a WASAPI device list anchored below it, with a check on the active device and `Refresh` at the bottom. Choosing a device while idle reopens the stream. While recording the list is disabled with “Stop to change input”.
+- **REC-02 Source.** `Mic / System` switches the source. System captures the current output through WASAPI loopback and the pill label becomes the output device. First use shows one line: “Captures what this PC plays.” If loopback fails, an inline amber row offers `Open sound settings`.
+- **REC-03 Input gain.** The meter is not a control. Clicking it opens input gain (−12 to +12 dB, default 0), a live meter and `Reset`. Gain affects the recorded signal.
+- **REC-04 Arm status.** `ARMED` is a status, not a button. One track is always armed. Replace it with `MONO · 48 kHz` in the visual.
+- **REC-05 Start.** Click the record button or press `Space`. Optional 3 s count-in, off by default. With no input the button sits at 40% with “No input found”.
+- **REC-06 Live.** The record button becomes a 72 px stop square. The timecode counts in mono. The top bar shows a signal dot and “Recording”. The meter moves. The take draws in vermilion at 120 px/s and scrolls after 20 s so the head sits at 70% of the canvas. The ruler appears.
+- **REC-07 Stop.** Click, `Space` or `Esc`. Aura writes the WAV footer, builds peaks (< 100 ms per minute), and lands on Edit in 150 ms. The file is saved before the screen changes.
+- **REC-08 Esc never discards.** `Esc` stops and keeps the take. Discard is explicit: track menu → `Discard take`, with confirmation.
+- **REC-09 Input loss.** If the input disappears, keep recording silence for 5 s with an amber banner “Input disconnected — recording silence”. If it does not return, stop and keep the take.
+- **REC-10 Disk low.** Warn at 5 minutes of remaining space. Stop safely at 30 seconds. Never leave an unfinalized WAV.
+- **REC-11 Short take.** A take under 0.5 s is discarded with “Too short, try again”. Never open an empty editor.
+- **REC-12 Overflow.** `Open recording…`, `Recent` (5), `Settings`, `Keyboard shortcuts`, `About`.
+
+## Edit
+
+### Pointer
+
+- **EDT-01 Ruler.** Click seeks. Drag moves the playhead with a time bubble. No audio scrub in v1.
+- **EDT-02 Click.** Clicking the waveform seeks and clears the selection. During playback it jumps playback to the new point.
+- **EDT-03 Drag.** Dragging selects from the press point. Both edges show live times. A drag under 3 px counts as a click, not a selection. On release, edges snap to the nearest zero crossing (default on, 5 ms window) with a 1 s `⌁` indicator.
+- **EDT-04 Handles.** A released selection shows two 6 × 16 px handles. Each has a 10 px hit area and `ew-resize`. The bubble shows the edge time and the delta; the opposite edge stays fixed.
+- **EDT-05 Double-click and Esc.** Double-click selects the whole take. `Esc` clears the selection; if a sheet is open, it closes the sheet first.
+- **EDT-06 Context menu.** Right-click opens: Cut, Copy, Paste, Delete (ripple), Silence, Fade in, Fade out, Normalize, Zoom to selection. Unavailable items sit at 40%.
+- **EDT-07 Playhead.** Drag the triangle to seek. It follows the pointer without a bubble.
+- **EDT-08 Overview.** The overview strip is a mini-map. Drag the viewport rectangle to scroll; click to center. Hidden when the whole take fits.
+- **EDT-09 Wheel and zoom.** Wheel scrolls horizontally; `Shift`+wheel scrolls faster. `Ctrl`+wheel zooms at the pointer between 25% and 800%. Trackpad pinch maps to `Ctrl`+wheel. Middle-drag pans.
+- **EDT-10 Readout.** The toolbar reads `Sel 0:08.4 – 0:24.6 (16.2 s)`. Click it to type In/Out at millisecond precision; `Enter` applies, `Esc` cancels. Precision follows zoom: 0.1 s at 100%, 1 ms above 200%.
+- **EDT-11 Minimum.** A selection is at least 10 ms. It survives playback, zoom and scroll.
+
+### Actions
+
+- **EDT-12 Trim.** Requires a selection. Removes outside the selection, moves the playhead to 0, clears the selection, refits the waveform. Toast: “Trimmed 16.2 s · Undo”. Shortcut `T`.
+- **EDT-13 Fade.** Requires a selection. Popover: In / Out / Both, Duration (default = selection; Both = half at each end), Curve (Equal power default, Linear), `Apply`. Disabled with “Select a range first”. Shortcut `F`.
+- **EDT-14 Normalize.** Popover: Target (Peak −1.0 dBFS default, Loudness −16 LUFS), Apply to (Whole take default, Selection), readout “Peak −3.2 → −1.0 dB (+2.2)”. Shortcut `N`.
+- **EDT-15 Cleanup.** `Clean up audio →` opens the Cleanup sheet. Shortcut `C`.
+- **EDT-16 Track name.** Double-click the name to edit inline. `Enter` commits, `Esc` reverts, 60 characters.
+- **EDT-17 Mute.** `M` mutes the monitor only: waveform dims to 40%, export is unaffected. Tooltip says “Mute monitor”.
+- **EDT-18 Solo.** `S` is disabled with “One track”. Remove it in the visual.
+- **EDT-19 Clip gain.** The slider sets clip gain from −24 to +12 dB, default 0. Double-click resets; wheel nudges 0.5 dB. It is baked into playback and export, rescales the waveform, and is undoable. Tooltip: “Clip gain”.
+- **EDT-20 Track menu.** Rename, Reveal source file, Discard take (confirm).
+- **EDT-21 Play.** `Space` or Play starts at the playhead. If a selection exists, playback stops at its out point; if the playhead is outside the selection, playback starts at its in point.
+- **EDT-22 Stop.** Stop returns to where playback started; a second Stop goes to 0. During recording it ends the take.
+- **EDT-23 Record from Edit.** Confirm: “Start a new recording? This take stays saved.” Then go to Record. Disabled while exporting.
+- **EDT-24 Timecode.** Click toggles elapsed and remaining. It always follows the playhead and never opens an editor.
+- **EDT-25 Zoom controls.** `−` and `+` step through 25, 50, 100, 200, 400, 800. The percentage opens `Fit`, `100%`, `Zoom to selection`. `0` fits; `Shift+Z` zooms to selection.
+- **EDT-26 Delete and silence.** `Delete` ripple-deletes the selection (removes time). `Backspace` silences it (keeps time). Both require a selection and show an undo toast.
+- **EDT-27 Clipboard.** Cut, copy and paste use an in-app clipboard at the playhead. Paste ripples.
+- **EDT-28 Undo.** `Ctrl+Z` and `Ctrl+Shift+Z`, 100 steps. Selection, zoom and playhead are not undoable.
+- **EDT-29 Follow.** Auto-scroll keeps the playhead at 70%. If the user scrolls during playback, follow pauses and a `Follow playhead` pill appears; click resumes.
+- **EDT-30 Clipping.** Samples at 0 dBFS get a 2 px signal tick at the top edge. Click jumps to the first clipped sample. The status bar reads “Clipped · 1,204 samples”. The right dB scale opens Linear / dB / Show RMS / Show clipping.
+
+## Clean
+
+- **CLN-01 Open and close.** The sheet is 360 px, slides in over 220 ms, dims the canvas 8%, and traps focus. Close with X (add it), `Esc`, or click-outside. Pending changes revert because `Apply` is explicit.
+- **CLN-02 Header.** “Cleanup” and the `On device` chip. Clicking the chip shows model name, version, size and `Manage models`.
+- **CLN-03 Rows.** Noise removal, De-hum, De-ess, Loudness. The toggle turns a pass on or off; off dims the row to 60% and shows “Off”. Click the row body to expand; one at a time.
+- **CLN-04 Noise removal.** Amount −6 to −30 dB (default −18). `Learn noise` uses the selection or the first 0.5 s and shows “Profile: 0.5 s room tone”. If the selection is loud: “That part isn’t quiet. Select room tone.” `Reset`.
+- **CLN-05 De-hum.** Auto / 50 / 60 Hz, harmonics 2/3/4 (default 3), amount. Auto reads the first 2 s.
+- **CLN-06 De-ess.** 4–9 kHz (default 4.5), amount 0–100 (default 40).
+- **CLN-07 Loudness.** −14 / −16 / −23 LUFS / Off, true peak −1.0 dBTP. Marked “Matches Export”; one value in two places.
+- **CLN-08 Preview.** `Preview 3 s` plays from the playhead. With a selection it becomes `Preview selection`, capped at 10 s. While playing it becomes `Stop` with a 1 px progress line under the header; `Space` toggles. First render after a change is about 200 ms, then cached.
+- **CLN-09 Before/after.** With any pass on, Original is a 30% ghost and Cleaned is ink, split by a 24 px divider. Drag it; labels snap to 0/100; double-click resets 50%. Position is per session and not saved.
+- **CLN-10 Apply.** Disabled if nothing is on or changed. Shows “Applying…” for anything over 300 ms, closes, and toasts “Cleanup applied · Undo”.
+- **CLN-11 Reapply.** Reopening shows `Applied` and edits the same cleanup operation; it never stacks a second one. `Remove cleanup` is available when applied.
+- **CLN-12 Errors.** A missing model disables the AI row with `Install model`. A processing failure shows inline with `Try again`.
+
+## Export
+
+- **EXP-01 Entry.** Overflow → `Export…`, `Ctrl+E`, and after cleanup the Edit primary becomes `Export audio →`. This fixes the missing entry point in the Stitch screen.
+- **EXP-02 Sheet.** 440 px, centered, dims the canvas 20%. `Esc` cancels unless exporting.
+- **EXP-03 Filename.** `<take> cleaned`, selected on open. Invalid characters are stripped. Empty disables the action. An existing name auto-suffixes “ (2)”.
+- **EXP-04 Format.** WAV / MP3 / FLAC. The second row changes:
+  - WAV: 44.1/48/96 kHz; 16/24/32-float.
+  - MP3: 128/192/256/320 kbps; 44.1/48 kHz.
+  - FLAC: 44.1/48/96 kHz; 16/24; Fast/Best.
+- **EXP-05 Loudness.** Mirrors Cleanup. Choosing a target here turns the cleanup Loudness pass on.
+- **EXP-06 Destination.** Default `Documents\Aura Recordings`; `Change…` opens the native picker; remembered across exports.
+- **EXP-07 Estimate.** Exact for WAV, approximate for MP3/FLAC; updates with format and duration.
+- **EXP-08 Action.** `Enter` submits. The form locks; playback stops.
+- **EXP-09 Progress.** The footer becomes “Rendering 42% · 0:18 left” plus `Cancel export`; a 2 px line runs across the sheet. The app stays responsive. Cancel deletes the `.part`.
+- **EXP-10 Done.** The same sheet swaps content: moss check, `Exported`, name and size, `Show in Explorer`, `Done`. No auto-close.
+- **EXP-11 Errors.** Disk full, permission and encoder failures are inline with `Try again`. The source is untouched and the partial file is removed.
+- **EXP-12 Overwrite.** If the target exists, show inline “Replace existing file?” with `Replace` and `Cancel`.
+
+## First run
+
+- **FR-01 Model setup.** If the models are missing, show one sheet: “Set up on-device cleanup”, model size, `Install` with progress, `Later`. No account and no network after install.
+- **FR-02 Later.** `Later` closes the sheet, disables the AI row with `Install model`, and turns the `On device` chip amber with “Models missing”.
+
+## Keyboard
+
+| Key | Action |
+|---|---|
+| `Space` | Play/pause (record on the Record screen) |
+| `R` | Record / new recording |
+| `Esc` | Close sheet, then clear selection |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo |
+| `Ctrl+A` | Select all |
+| `Delete` / `Backspace` | Ripple delete / silence |
+| `T` / `F` / `N` / `C` | Trim / fade / normalize / cleanup |
+| `Ctrl+E` | Export |
+| `+` / `−` / `0` / `Shift+Z` | Zoom in / out / fit / to selection |
+| `Home` / `End` | Start / end |
+| `←` / `→` | Nudge 10 ms (`Shift` 1 s) |
+| `I` / `O` | Set selection in / out |
+| `M` | Mute monitor |
+| `?` | Shortcuts |
+
+## Acceptance scenarios
+
+1. **First recording.** Given an empty window, when `Space` is pressed, capture starts within 100 ms; after 3 s, `Space` stops, the file exists on disk, and Edit shows the waveform with `Clean up audio →` as the primary action.
+2. **Selection and trim.** Given a take, when the user drags 0:08.4–0:24.6 and presses `T`, the waveform shortens by 16.2 s, the toast offers Undo, and `Ctrl+Z` restores the exact prior state.
+3. **Cleanup preview and apply.** Given a take, when the user opens Cleanup, enables Noise removal, previews, and applies, the sheet closes, the waveform updates, the toast offers Undo, and reopening shows `Applied` with the same settings.
+4. **Cleanup cancel.** Given pending cleanup changes, when the user presses `Esc`, the sheet closes, the waveform is unchanged, and reopening shows the last applied settings.
+5. **Export WAV.** Given a cleaned take, when the user presses `Ctrl+E`, accepts the defaults and exports, progress reaches 100%, the done state shows the size, and the file opens from Explorer.
+6. **Input loss.** Given a recording, when the microphone is unplugged, the banner appears, recording continues for 5 s, then stops and the take is playable.
+7. **Delete versus silence.** Given a 10 s selection, `Delete` shortens the take by 10 s; `Backspace` keeps 10 s of silence. Both undo.
+8. **Keyboard only.** A user can record, select with `I`/`O`, trim, clean, and export without a mouse.
+9. **Export failure.** Given a destination with no space, export shows the inline error, removes the partial file, and the take is unchanged.
+10. **Crash recovery.** Given an edited take, when the process is killed and reopened, the edit list is restored to the last autosave and the source WAV is intact.

@@ -1,0 +1,35 @@
+# Aura — agent guide
+
+Aura is a Windows-first desktop recorder and cleanup editor for voice. One take, one track, local AI, no cloud. Rust 2024, MSVC toolchain, Rune UI pinned to a dev revision.
+
+## Docs
+
+Start at `docs/aura/README.md`. Read only the document your task needs, not all six. Requirement IDs (`REC-07`, `EDT-26`, `CLN-09`) are stable and must be cited in commits, tests and reviews. `docs/aura/05-decisions.md` wins over every other document.
+
+## Layout
+
+- `aura-app` — process, wiring.
+- `aura-ui` — Rune views only.
+- `aura-doc` — project, edit list, undo.
+- `aura-audio` — output, transport.
+- `aura-record` — WASAPI capture.
+- `aura-dsp` — effects.
+- `aura-ai` — local models.
+- `aura-io` — file formats, export.
+- `aura-wave` — peaks, geometry.
+
+## Rules
+
+- Rune types stay inside `aura-ui`.
+- No `unsafe`.
+- Edition 2024.
+- Run `cargo fmt` and `cargo clippy --workspace -- -D warnings` before finishing.
+- Use the grep/read/glob tools rather than shell commands to search files.
+- No cloud or network dependencies at runtime.
+
+## Build
+
+```bash
+cargo build --workspace
+cargo run -p aura-app
+```
