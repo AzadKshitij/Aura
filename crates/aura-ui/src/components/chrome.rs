@@ -1,0 +1,107 @@
+//! The app-drawn window chrome: wordmark, drag band and Windows caption buttons.
+
+use rune::{El, Tx, el, row, text};
+
+use crate::theme::{MOTION, Theme, radius, space};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Caption {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// The two overlapping squares Windows draws for restore.
+fn restore_glyph(t: &Theme) -> El {
+    el().size(10.0, 10.0)
+        .child(el().size(8.0, 8.0).absolute(2.0, 0.0).border(1.0, t.text))
+        .child(
+            el().size(8.0, 8.0)
+                .absolute(0.0, 2.0)
+                .fill(t.canvas)
+                .border(1.0, t.text),
+        )
+}
+
+fn caption<S: 'static>(t: &Theme, kind: Caption, maximized: bool, interactive: bool) -> El {
+    let label = match kind {
+        Caption::Minimize => "Minimize",
+        Caption::Maximize if maximized => "Restore",
+        Caption::Maximize => "Maximize",
+        Caption::Close => "Close",
+    };
+    let mut button = el()
+        .w(46.0)
+        .h(56.0)
+        .center()
+        .role("button")
+        .label(label)
+        .hover_fill(t.surface_subtle)
+        .press_fill(t.neutral_90)
+        .hover_motion(MOTION, MOTION)
+        .press_motion(MOTION, MOTION);
+
+    match kind {
+        Caption::Minimize => {
+            button = button.child(el().size(10.0, 1.0).fill(t.text));
+        }
+        Caption::Maximize => {
+            button = if maximized {
+                button.child(restore_glyph(t))
+            } else {
+                button.child(el().size(10.0, 10.0).border(1.0, t.text))
+            };
+        }
+        Caption::Close => {
+            let cross = text("✕")
+                .nowrap()
+                .font(t.ui(12.0, 400.0))
+                .color(t.text)
+                .group_color(t.on_caption_close);
+            button = button
+                .hover_fill(t.caption_close)
+                .press_fill(t.caption_close)
+                .hover_group()
+                .child(cross);
+        }
+    }
+
+    if interactive {
+        button = button.on_press_tx(move |_: &mut S, tx: &mut Tx| match kind {
+            Caption::Minimize => tx.minimize(),
+            Caption::Maximize => tx.toggle_maximized(),
+            Caption::Close => tx.close_window(),
+        });
+    }
+    button
+}
+
+/// The 56 pt band the app draws itself. It is the window drag region; the caption buttons keep
+/// their presses. `toggle` is placed before the caption group (the gallery's theme switch).
+pub fn title_bar<S: 'static>(t: &Theme, maximized: bool, toggle: El, interactive: bool) -> El {
+    let captions = row()
+        .h(56.0)
+        .child(caption::<S>(t, Caption::Minimize, maximized, interactive))
+        .child(caption::<S>(t, Caption::Maximize, maximized, interactive))
+        .child(caption::<S>(t, Caption::Close, maximized, interactive));
+
+    row()
+        .w_full()
+        .h(56.0)
+        .items_center()
+        .gap(space::SM)
+        .pl(space::MD)
+        .fill(t.canvas)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+        .window_drag()
+        .child(
+            row()
+                .items_center()
+                .gap(space::SM)
+                .child(el().size(8.0, 8.0).radius(radius::FULL).fill(t.signal))
+                .child(text("Aura").nowrap().font(t.ui(16.0, 600.0)).color(t.text)),
+        )
+        .child(el().grow(1.0))
+        .child(toggle)
+        .child(captions)
+}
