@@ -21,6 +21,7 @@ A decision is added here before it changes a requirement. Status values: **accep
 - **D-12 · Visual deltas are part of v1.** Proposed, needs a visual pass. Close control on Cleanup, Export entry point, remove ARMED/S, replace the debug divider card, move the cleanup primary action, dynamic export fields, ink primary labels.
 - **D-13 · Error color.** Proposed. Add `error #B23A1E` and `error-tint #FFF3EF` for inline errors only. The design system has no error token; using the record signal for errors would confuse the two.
 - **D-14 · Primary label is ink, not white.** Accepted from the design system (`on-signal #171614`, 5.8:1). The current export uses white on vermilion (about 3.3:1); correct it when implementing.
+- **D-15 · Window placement is not persisted.** Accepted 2026-12-05. The window opens at 1280 × 900 (minimum 1024 × 640) and does not remember size or position between launches. This overrides the "remembers size and position" clause of GLB-05; the minimum size and the narrow-width layout rules still stand. Cost: the window reopens at its default each time.
 
 ## Open questions
 
@@ -36,3 +37,4 @@ A decision is added here before it changes a requirement. Status values: **accep
 ## Change log
 
 - **2026-12-05** — Initial document set created from the interaction draft. Four screens exported; behavior specified; no code.
+- **2026-12-05** — D-15 added: window placement is not persisted; GLB-05's memory clause is dropped, its minimum size and narrow-width rules stay.
