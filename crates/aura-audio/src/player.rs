@@ -4,7 +4,10 @@
 //! cached render, and the transport advances by exactly what was played (EDT-21).
 //! Nothing in [`Player::pull`] allocates.
 
+use std::sync::Arc;
+
 use aura_doc::Project;
+use aura_io::Wav;
 
 use crate::preview::Preview;
 use crate::transport::Transport;
@@ -20,6 +23,15 @@ impl Player {
     /// Render `project` and build a paused player over it.
     pub fn new(project: &Project) -> Self {
         let preview = Preview::new(project);
+        let transport = Transport::new(preview.frames(), preview.channels());
+        Self { transport, preview }
+    }
+
+    /// Build a paused player over an already-rendered take (D-18). The caller guarantees
+    /// `rendered` is `project`'s render; nothing is rendered here.
+    pub fn from_rendered(project: &Project, rendered: Arc<Wav>) -> Self {
+        let mut preview = Preview::empty();
+        preview.adopt(project, rendered);
         let transport = Transport::new(preview.frames(), preview.channels());
         Self { transport, preview }
     }
@@ -62,6 +74,22 @@ impl Player {
     /// pause, partial-frame and end-of-take rules.
     pub fn pull(&mut self, out: &mut [f32]) -> usize {
         self.transport.pull_from(self.preview.samples(), out)
+    }
+
+    /// Adopt an already-rendered take without rendering (D-18). The new transport starts
+    /// paused at the old position, clamped to the new length, and the remembered stop point
+    /// is cleared, exactly as [`Player::sync`] does after its refresh. Returns whether the
+    /// adopted audio differs from the current cache (a different `Arc` or different edits).
+    pub fn adopt(&mut self, project: &Project, rendered: Arc<Wav>) -> bool {
+        if Arc::ptr_eq(self.preview.wav(), &rendered) && !self.preview.is_stale(project) {
+            return false;
+        }
+        self.preview.adopt(project, rendered);
+        let position = self.transport.position_frames();
+        let mut transport = Transport::new(self.preview.frames(), self.preview.channels());
+        transport.seek_frames(position);
+        self.transport = transport;
+        true
     }
 }
 
@@ -163,6 +191,53 @@ mod tests {
             range: Range::new(0, 1),
         });
         assert!(player.sync(&project));
+        player.transport_mut().stop();
+        assert_eq!(player.transport().position_frames(), 0);
+    }
+
+    #[test]
+    fn player_adopt_keeps_position_and_clamps_it() {
+        let mut project = mono(&[1.0, 2.0, 3.0, 4.0]);
+        let mut player = Player::new(&project);
+        player.transport_mut().seek_frames(3);
+        player.transport_mut().play();
+
+        project.push(Edit::Delete {
+            range: Range::new(0, 2),
+        });
+        let rendered = Arc::new(project.render());
+        assert!(player.adopt(&project, rendered));
+        assert_eq!(
+            player.preview().frames(),
+            2,
+            "the adopted take is installed"
+        );
+        assert_eq!(
+            player.transport().position_frames(),
+            2,
+            "the old position is clamped to the shorter take"
+        );
+        assert!(!player.transport().is_playing(), "adopting pauses");
+
+        let same = Arc::clone(player.preview().wav());
+        assert!(
+            !player.adopt(&project, same),
+            "adopting the same render settles without a change"
+        );
+    }
+
+    #[test]
+    fn player_adopt_clears_the_stop_point() {
+        let mut project = mono(&[1.0, 2.0, 3.0, 4.0]);
+        let mut player = Player::new(&project);
+        player.transport_mut().seek_frames(2);
+        player.transport_mut().play();
+
+        project.push(Edit::Silence {
+            range: Range::new(0, 1),
+        });
+        let rendered = Arc::new(project.render());
+        assert!(player.adopt(&project, rendered));
         player.transport_mut().stop();
         assert_eq!(player.transport().position_frames(), 0);
     }

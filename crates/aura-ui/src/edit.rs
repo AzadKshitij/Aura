@@ -10,9 +10,9 @@
 //! pulls realtime-sized blocks from the cached render, so the playhead reads exactly the frames
 //! the transport has advanced and a headless snapshot renders the same screen as a window.
 //!
-//! Known CLN-10 deviation: `Applying…` is shown for one frame before the cleanup render runs.
-//! The render is synchronous, so a true "over 300 ms" indicator would need an async render; the
-//! one-frame label is the documented compromise until that exists.
+//! Long renders run off the UI thread (D-18): a re-render after any edit and the Cleanup apply
+//! and preview each run on a worker while [`poll`] only inspects a shared job and keeps painting.
+//! The screen shows `Processing…` / `Applying…` while work is pending (CLN-08, CLN-10, CLN-12).
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aura_audio::{Output, Player};
 use aura_doc::{Edit, Project, Range};
@@ -30,21 +30,25 @@ use aura_io::{ExportFormat, ExportReport, Wav, WavFormat, export, read_wav};
 use aura_wave::{Peaks, Timeline};
 use rune::color::Color;
 use rune::{
-    Align, Cursor, Cx, El, Key, KeyEvent, LineCap, Phase, ScrollSpec, Shadow, Shape, Side,
-    TextEdit, Tx, canvas, col, el, memo, row, text,
+    Align, Cursor, Cx, El, Key, KeyEvent, Phase, ScrollSpec, Shadow, Shape, Side, TextEdit, Tx,
+    canvas, col, el, memo, row, text,
 };
 
 use crate::autosave::{self, Autosave, SaveState};
 use crate::components::{
-    ChipTone, SliderSpec, button_icon, button_primary, button_secondary, button_with_icon, chip,
+    ChipTone, SliderSpec, button_compact, button_icon, button_primary, button_secondary, chip,
     input_field, popover, segmented, segmented_with_disabled, slider, title_bar, toast_action,
     toggle,
 };
+use crate::icons::Icon;
 use crate::theme::{MOTION, Theme, radius, space};
 use crate::timecode::{format_khz, format_timecode, seconds_to_tenths};
 
 /// The toolbar row under the title bar (the design's docked toolbar).
 const TOOLBAR_HEIGHT: f32 = 44.0;
+/// From this window width the toolbar shows the full action words beside their icons; below it
+/// the same buttons fall back to the 28 pt icon control with a tooltip.
+const TOOLBAR_LABEL_WIDTH: f32 = 1360.0;
 /// The ruler strip above the waveform.
 const RULER_HEIGHT: f32 = 28.0;
 /// The transport bar pinned to the bottom.
@@ -115,6 +119,10 @@ pub const SHORTCUTS_SHEET_WIDTH: f32 = 440.0;
 pub const EXPORT_DIR_ENV: &str = "AURA_EXPORT_DIR";
 /// How often the UI polls a running export for progress and completion.
 const EXPORT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How often the UI wakes while a D-18 render (edit refresh, cleanup apply or preview) is pending.
+const RENDER_POLL_INTERVAL: Duration = Duration::from_millis(16);
+/// The longest [`State::settle_render`] waits for its workers before it stops blocking a test.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One group of the `?` shortcuts sheet (03 § Keyboard).
 pub struct ShortcutGroup {
@@ -246,6 +254,16 @@ pub struct State {
     leave: bool,
     /// Bumped after every audio change so the waveform and ruler memos rebuild.
     take_version: u64,
+    /// Bumped on every edit-list mutation (D-18). Autosave watches this, not [`take_version`],
+    /// so a committed edit is written even while its render is still on a worker.
+    edit_version: u64,
+    /// The one render worker running now: an edit refresh, a Cleanup apply or a preview (D-18).
+    render_job: Option<RenderJob>,
+    /// A monotonic id for [`render_job`]; a finished job whose id is no longer current is dropped.
+    render_generation: u64,
+    /// The view settle (selection, zoom, playhead, gain) a finished edit refresh applies. Kept
+    /// until the render lands so the length it reads is the new take's (D-18).
+    pending_after: Option<AfterEdit>,
     /// The clip-gain slider value in dB (EDT-19). The displayed value is the gain baked into
     /// the current target range (selection, or the whole take without one).
     gain_db: f32,
@@ -255,8 +273,10 @@ pub struct State {
     toast: Option<Toast>,
     /// Whether the Cleanup sheet is open (CLN-01).
     cleanup_open: bool,
-    /// One frame of `Applying…` before the synchronous cleanup render runs (CLN-10).
+    /// Whether a Cleanup apply is running on a worker (CLN-10, D-18).
     cleanup_applying: bool,
+    /// A Cleanup apply worker's error, shown inline with `Try again` (CLN-12).
+    cleanup_error: Option<String>,
     /// The pending sheet values. Apply maps this to [`CleanupSettings`].
     cleanup_draft: CleanupDraft,
     /// The one expanded pass row, if any (CLN-03).
@@ -585,32 +605,300 @@ enum ExportPhase {
     Failed(String),
 }
 
-/// What the UI does to selection, zoom and playhead after a committed edit. None of these is
-/// undoable (MOD-05, EDT-28).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AfterEdit {
-    clear_selection: bool,
-    refit: bool,
-    playhead_zero: bool,
+/// Shared with one D-18 render worker: the cancel flag and the finished outcome.
+///
+/// The UI thread never joins the worker. [`poll`] reads `finished` with acquire ordering and
+/// takes the outcome once, so a superseded job can finish without the UI blocking on it.
+struct RenderShared {
+    /// Set when a newer edit replaces this job or a Cleanup apply is cancelled; the result is
+    /// then ignored. A render cannot be interrupted mid-flight, so this only skips the outcome.
+    cancel: AtomicBool,
+    /// Set once, after the outcome is stored.
+    finished: AtomicBool,
+    /// The worker's result; present exactly when `finished` is set.
+    outcome: Mutex<Option<Result<RenderedTake, String>>>,
 }
 
-const KEEP_VIEW: AfterEdit = AfterEdit {
-    clear_selection: false,
-    refit: false,
-    playhead_zero: false,
-};
+impl RenderShared {
+    fn new() -> Self {
+        Self {
+            cancel: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            outcome: Mutex::new(None),
+        }
+    }
 
-const CLEAR_SELECTION: AfterEdit = AfterEdit {
-    clear_selection: true,
-    refit: false,
-    playhead_zero: false,
-};
+    fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 
-const TRIM_VIEW: AfterEdit = AfterEdit {
-    clear_selection: true,
-    refit: true,
-    playhead_zero: true,
-};
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    /// Take the worker's result, if it has one. Only called after `is_finished`.
+    fn take_outcome(&self) -> Option<Result<RenderedTake, String>> {
+        self.outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+/// A rendered take, moved from a worker back to the UI thread (D-18). `Peaks` and `Wav` are plain
+/// `Vec` data, so the whole value is `Send`.
+struct RenderedTake {
+    peaks: Peaks,
+    rendered: Arc<Wav>,
+    sample_rate: u32,
+    channels: u16,
+    duration_secs: f64,
+}
+
+/// What a running render is for; it decides how a finished job is installed (D-18).
+enum RenderKind {
+    /// A re-render after an edit; `take_version` bumps and [`State::pending_after`] settles the view.
+    Refresh,
+    /// A Cleanup apply over a cloned project (CLN-10). `edit_version` is captured so a project that
+    /// moved underneath the render is discarded rather than installed.
+    Apply {
+        settings: CleanupSettings,
+        edit_version: u64,
+    },
+    /// A Cleanup before/after preview, cached under `key` (CLN-08).
+    Preview { key: CleanupPreviewKey },
+}
+
+/// A running D-18 render: its shared state, generation, start clock and purpose.
+struct RenderJob {
+    generation: u64,
+    shared: Arc<RenderShared>,
+    /// When the job started; used to time the apply toast from the press.
+    started: f64,
+    kind: RenderKind,
+}
+
+/// What the UI does to selection, zoom and playhead after a committed edit. None of these is
+/// undoable (MOD-05, EDT-28). The settle is deferred until the render lands (D-18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterEdit {
+    Keep,
+    ClearSelection,
+    Trim,
+    History,
+}
+
+impl AfterEdit {
+    /// Whether the selection is cleared as soon as the edit commits (the band can hide before the
+    /// render lands, and the deferred apply clears again harmlessly).
+    fn clears_selection(self) -> bool {
+        matches!(self, AfterEdit::ClearSelection | AfterEdit::Trim)
+    }
+}
+
+const KEEP_VIEW: AfterEdit = AfterEdit::Keep;
+
+const CLEAR_SELECTION: AfterEdit = AfterEdit::ClearSelection;
+
+const TRIM_VIEW: AfterEdit = AfterEdit::Trim;
+
+/// Shared with one opening worker (D-18): the finished result, moved back to the UI thread.
+///
+/// The UI thread never joins the worker. [`Opening::poll`] reads `finished` with acquire ordering
+/// and takes the outcome once, so the window paints while a large take loads.
+struct OpenShared {
+    /// Set once, after the outcome is stored.
+    finished: AtomicBool,
+    /// The worker's result; present exactly when `finished` is set.
+    outcome: Mutex<Option<Result<Opened, String>>>,
+}
+
+impl OpenShared {
+    fn new() -> Self {
+        Self {
+            finished: AtomicBool::new(false),
+            outcome: Mutex::new(None),
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    /// Take the worker's result, if it has one. Only called after `is_finished`.
+    fn take_outcome(&self) -> Option<Result<Opened, String>> {
+        self.outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+/// A take the worker loaded and rendered, ready to become an Edit [`State`] on the UI thread.
+struct OpenedTake {
+    /// The resolved take path (the source from a project file, or the opened WAV).
+    path: PathBuf,
+    /// The adjacent or explicit `.aura` file, for the autosave.
+    project_file: PathBuf,
+    project: Project,
+    take: RenderedTake,
+    /// A take with no adjacent project is scheduled for its first autosave (MOD-04).
+    fresh_take: bool,
+    silent: bool,
+    /// An inline, non-modal notice (an adjacent project that could not be read).
+    notice: Option<String>,
+}
+
+/// A take the worker could not read; the real message is shown inline on Edit (a `--open` take is
+/// never a shell error, matching [`State::open`]).
+struct UnopenedTake {
+    path: PathBuf,
+    project_file: PathBuf,
+    message: String,
+    silent: bool,
+    notice: Option<String>,
+}
+
+/// What an opening worker produced.
+enum Opened {
+    Take(OpenedTake),
+    Unopened(UnopenedTake),
+}
+
+/// How a failed load is described when the shell falls back to Record (MOD-04).
+#[derive(Clone, Copy)]
+enum FailKind {
+    /// A `--open` take; a read failure is an inline Edit error, never a shell error.
+    Take,
+    /// An explicit `--open-project` file.
+    Open,
+    /// The newest autosaved project reopened at launch.
+    Reopen,
+}
+
+impl FailKind {
+    /// The message the shell shows on Record, naming the real reason.
+    fn message(self, path: &Path, error: &str) -> String {
+        let verb = match self {
+            FailKind::Take | FailKind::Open => "Could not open",
+            FailKind::Reopen => "Could not reopen",
+        };
+        format!("{verb} {}: {error}", path.display())
+    }
+}
+
+/// A take opening off the UI thread (D-18). The window paints this screen at once; [`Opening::poll`]
+/// turns it into the Edit screen when the read, render and peaks land.
+pub struct Opening {
+    /// The take or project path whose file name the screen shows.
+    path: PathBuf,
+    /// The take's file name, shown on the opening page.
+    name: String,
+    /// How a load failure names the file when the shell falls back to Record.
+    fail: FailKind,
+    /// The one opening worker.
+    shared: Arc<OpenShared>,
+    /// When the worker started; [`Opening::settle`] bounds its wait from here.
+    started: Instant,
+}
+
+impl Opening {
+    /// Open `path` as the Edit screen's take, with the same branching as the old synchronous
+    /// [`State::open`]: an adjacent `.aura` wins, a corrupt one falls back to the WAV with a
+    /// notice, and an unreadable WAV becomes an inline error State (never a shell error).
+    pub fn begin(path: &Path, silent: bool) -> Self {
+        Self::start(path.to_path_buf(), FailKind::Take, silent)
+    }
+
+    /// Open an explicit `.aura` project (MOD-04). A load failure is the `Err` the shell shows on
+    /// Record.
+    pub fn begin_project(project_file: &Path, silent: bool) -> Self {
+        Self::start(project_file.to_path_buf(), FailKind::Open, silent)
+    }
+
+    /// Reopen the newest autosaved project at launch; a failure names itself `Could not reopen`.
+    pub fn begin_reopen(project_file: &Path, silent: bool) -> Self {
+        Self::start(project_file.to_path_buf(), FailKind::Reopen, silent)
+    }
+
+    fn start(path: PathBuf, fail: FailKind, silent: bool) -> Self {
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let project = matches!(fail, FailKind::Open | FailKind::Reopen).then(|| path.clone());
+        let shared = spawn_opening(path.clone(), project, silent);
+        Self {
+            path,
+            name,
+            fail,
+            shared,
+            started: Instant::now(),
+        }
+    }
+
+    /// The take's file name, shown on the opening page.
+    pub fn file_name(&self) -> &str {
+        &self.name
+    }
+
+    /// The worker's result, or `None` while it is still opening. Only the first call after the
+    /// worker finishes returns `Some`.
+    pub fn poll(&mut self) -> Option<Result<State, String>> {
+        if !self.shared.is_finished() {
+            return None;
+        }
+        let outcome = self.shared.take_outcome();
+        Some(match outcome {
+            Some(Ok(opened)) => Ok(match opened {
+                Opened::Take(take) => State::from_opened(take),
+                Opened::Unopened(unopened) => State::from_unopened(unopened),
+            }),
+            Some(Err(error)) => Err(self.fail.message(&self.path, &error)),
+            None => Err(self.fail.message(&self.path, "the opening worker stopped")),
+        })
+    }
+
+    /// Block until the worker finishes and return its result. Blocking; [`Opening::settle`] is for
+    /// tests and snapshot hooks only (D-18), never a painted frame.
+    pub fn settle(&mut self) -> Option<Result<State, String>> {
+        let deadline = self.started + SETTLE_TIMEOUT;
+        loop {
+            if let Some(result) = self.poll() {
+                return Some(result);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The opening page: centered label, the take's name and a 2 pt indeterminate line.
+    pub fn view(&self, dark: Option<bool>) -> El {
+        let theme = Theme::of(dark.unwrap_or(false));
+        col()
+            .w_full()
+            .h_full()
+            .fill(theme.canvas)
+            .items_center()
+            .justify_center()
+            .gap(space::MD)
+            .child(
+                text("Opening take…")
+                    .nowrap()
+                    .font(theme.ui(16.0, 500.0))
+                    .color(theme.text),
+            )
+            .child(
+                text(self.name.as_str())
+                    .nowrap()
+                    .font(theme.mono(12.0, 500.0))
+                    .color(theme.text_muted),
+            )
+            .child(el().w(240.0).child(export_progress_bar(&theme, 0.4)))
+    }
+}
 
 impl State {
     /// Open `path` as the Edit screen. A load failure is kept as an inline message.
@@ -621,35 +909,39 @@ impl State {
     /// When the take already has an adjacent `<take>.aura`, that project is the source of truth
     /// (MOD-04): opening the take never overwrites the edit list with an empty project. A corrupt
     /// adjacent project falls back to the WAV with an inline notice and *no* pending autosave.
+    ///
+    /// The read, render and peaks run on an [`Opening`] worker (D-18); this entry point settles it,
+    /// so a window's `Opening` screen and this synchronous open share one code path.
     pub fn open(path: &Path, silent: bool) -> Self {
-        let project_file = autosave::project_path_for_take(path);
-        if project_file.exists() {
-            return match Project::load(&project_file) {
-                Ok((project, source)) => {
-                    Self::from_project(&source, project_file, project, silent, false)
-                }
-                Err(error) => {
-                    Self::from_take_with_notice(path, project_file, error.to_string(), silent)
-                }
-            };
-        }
-        match read_wav(path) {
-            Ok(wav) => Self::from_project(path, project_file, Project::new(wav), silent, true),
-            Err(error) => Self::unopened(path, project_file, error.to_string(), silent),
+        let mut opening = Opening::begin(path, silent);
+        match opening.settle() {
+            Some(Ok(state)) => state,
+            // A take never reports a shell error (an unreadable WAV is already an inline-error
+            // State), so these guards only cover a worker that stopped or timed out.
+            Some(Err(message)) => {
+                Self::unopened(path, autosave::project_path_for_take(path), message, silent)
+            }
+            None => Self::unopened(
+                path,
+                autosave::project_path_for_take(path),
+                "Timed out opening the take".to_owned(),
+                silent,
+            ),
         }
     }
 
     /// Open a saved `.aura` project (MOD-04). The error is the real load message so the shell can
-    /// fall back to Record with an inline notice instead of a blank editor.
+    /// fall back to Record with an inline notice instead of a blank editor. The load and render run
+    /// on an [`Opening`] worker; this entry point settles it (D-18).
     pub fn open_project(project_file: &Path, silent: bool) -> Result<Self, String> {
-        let (project, source) = Project::load(project_file).map_err(|error| error.to_string())?;
-        Ok(Self::from_project(
-            &source,
-            project_file.to_path_buf(),
-            project,
-            silent,
-            false,
-        ))
+        let mut opening = Opening::begin_project(project_file, silent);
+        match opening.settle() {
+            Some(result) => result,
+            None => Err(format!(
+                "Could not open {}: timed out",
+                project_file.display()
+            )),
+        }
     }
 
     /// The defaults shared by every way into Edit.
@@ -678,11 +970,16 @@ impl State {
             zoom_menu: false,
             leave: false,
             take_version: 0,
+            edit_version: 0,
+            render_job: None,
+            render_generation: 0,
+            pending_after: None,
             gain_db: 0.0,
             gain_drag_start: 0.0,
             toast: None,
             cleanup_open: false,
             cleanup_applying: false,
+            cleanup_error: None,
             cleanup_draft: CleanupDraft::default(),
             cleanup_expanded: Some(CleanupPass::Noise),
             cleanup_divider: 0.5,
@@ -703,30 +1000,40 @@ impl State {
         }
     }
 
-    /// Build the screen around an already loaded project. `fresh_take` schedules the first
-    /// autosave even before the first edit, so a recorded take gets its `.aura` file.
-    fn from_project(
-        path: &Path,
-        project_file: PathBuf,
-        project: Project,
-        silent: bool,
-        fresh_take: bool,
-    ) -> Self {
-        let source = absolute_source(path);
+    /// Build the screen around parts already loaded and rendered on an [`Opening`] worker (D-18).
+    /// `fresh_take` schedules the first autosave even before the first edit, so a recorded take
+    /// gets its `.aura` file. The player is created from the worker's render, never re-rendered.
+    fn from_opened(opened: OpenedTake) -> Self {
+        let OpenedTake {
+            path,
+            project_file,
+            project,
+            take,
+            fresh_take,
+            silent,
+            notice,
+        } = opened;
+        let source = absolute_source(&path);
         let autosave = if fresh_take {
             Autosave::unsaved(project_file, source, 0)
         } else {
             Autosave::new(project_file, source, 0)
         };
-        let mut state = Self::base(path, autosave, silent);
-        let rendered = project.render();
-        let peaks = Peaks::build(mono_samples(&rendered).as_ref(), rendered.sample_rate);
-        state.sample_rate = rendered.sample_rate;
-        state.channels = rendered.channels;
-        state.duration_secs = rendered.duration_secs();
-        state.view = View::full(state.duration_secs);
-        let rendered = Arc::new(rendered);
-        let player = Player::new(&project);
+        let mut state = Self::base(&path, autosave, silent);
+        state.notice = notice;
+        let RenderedTake {
+            peaks,
+            rendered,
+            sample_rate,
+            channels,
+            duration_secs,
+        } = take;
+        state.sample_rate = sample_rate;
+        state.channels = channels;
+        state.duration_secs = duration_secs;
+        state.view = View::full(duration_secs);
+        // Open from the render we already built, so opening does not render a second time (D-18).
+        let player = Player::from_rendered(&project, Arc::clone(&rendered));
         state.loaded = Ok(Loaded {
             peaks,
             project,
@@ -738,28 +1045,21 @@ impl State {
         state
     }
 
-    /// A readable WAV whose adjacent project could not be loaded. The WAV opens with an empty
-    /// edit list and an inline notice; nothing is autosaved until the user changes it.
-    fn from_take_with_notice(
-        path: &Path,
-        project_file: PathBuf,
-        load_error: String,
-        silent: bool,
-    ) -> Self {
-        let notice = format!("Could not load {}: {load_error}", project_file.display());
-        match read_wav(path) {
-            Ok(wav) => {
-                let mut state =
-                    Self::from_project(path, project_file, Project::new(wav), silent, false);
-                state.notice = Some(notice);
-                state
-            }
-            Err(error) => {
-                let mut state = Self::unopened(path, project_file, error.to_string(), silent);
-                state.notice = Some(notice);
-                state
-            }
-        }
+    /// A screen whose take could not be read on the worker; the real message and any adjacent
+    /// project notice are shown inline (D-18).
+    fn from_unopened(unopened: UnopenedTake) -> Self {
+        let UnopenedTake {
+            path,
+            project_file,
+            message,
+            silent,
+            notice,
+        } = unopened;
+        let autosave = Autosave::new(project_file, absolute_source(&path), 0);
+        let mut state = Self::base(&path, autosave, silent);
+        state.loaded = Err(message);
+        state.notice = notice;
+        state
     }
 
     /// A screen whose take could not be read; the message is shown inline.
@@ -1144,28 +1444,280 @@ impl State {
         Some(format!("Trimmed {seconds:.1} s"))
     }
 
-    /// Commit `edits` as one action, refresh the take and settle the view state. The project
+    /// Commit `edits` as one action and start its re-render on a worker (D-18). The project
     /// stores the whole group behind one undo snapshot (EDT-12), so the 100-state cap counts
-    /// the action once.
+    /// the action once. Returns without rendering: [`poll`] installs the result.
     fn commit(&mut self, edits: Vec<Edit>, after: AfterEdit) {
         if edits.is_empty() {
             return;
         }
-        let Ok(loaded) = &mut self.loaded else {
-            return;
-        };
-        loaded.project.push_group(&edits);
-        if after.clear_selection {
+        match &mut self.loaded {
+            Ok(loaded) => loaded.project.push_group(&edits),
+            Err(_) => return,
+        }
+        if after.clears_selection() {
             self.selection = None;
         }
-        self.refresh_take();
-        if after.playhead_zero {
-            self.seek_frames(0);
+        self.schedule_refresh(after);
+    }
+
+    /// Start the edit refresh on a worker, cancelling any previous job (D-18). The view settle is
+    /// remembered in [`State::pending_after`] and applied once the render lands.
+    fn schedule_refresh(&mut self, after: AfterEdit) {
+        let project = match &self.loaded {
+            Ok(loaded) => loaded.project.clone(),
+            Err(_) => return,
+        };
+        self.edit_version = self.edit_version.wrapping_add(1);
+        self.pending_after = Some(after);
+        self.start_render(RenderKind::Refresh, project, 0.0);
+    }
+
+    /// Replace the single render job, cancelling whatever was running before it (D-18). A new
+    /// generation makes a late result from the old job stale.
+    fn start_render(&mut self, kind: RenderKind, project: Project, now: f64) {
+        if let Some(job) = self.render_job.take() {
+            job.shared.request_cancel();
         }
-        if after.refit {
-            self.zoom_fit();
+        self.render_generation = self.render_generation.wrapping_add(1);
+        let shared = spawn_render(project);
+        self.render_job = Some(RenderJob {
+            generation: self.render_generation,
+            shared,
+            started: now,
+            kind,
+        });
+    }
+
+    /// Install a finished render: peaks, the cached take for Export, the length and playback
+    /// (MOD-02, EXP-09). The expensive DSP already ran on the worker; playback adopts the same
+    /// `Arc<Wav>`, so finalize never renders again (D-18).
+    fn install_rendered(&mut self, take: RenderedTake) {
+        let RenderedTake {
+            peaks,
+            rendered,
+            sample_rate,
+            channels,
+            duration_secs,
+        } = take;
+        self.sample_rate = sample_rate;
+        self.channels = channels;
+        self.duration_secs = duration_secs;
+        self.take_version = self.take_version.wrapping_add(1);
+        if let Ok(loaded) = &mut self.loaded {
+            loaded.peaks = peaks;
+            // Hand the same render to playback and to Export: both share one `Arc`, no re-render.
+            let Loaded {
+                project,
+                playback,
+                rendered: slot,
+                ..
+            } = loaded;
+            *slot = Arc::clone(&rendered);
+            match playback {
+                Playback::Device(output) => {
+                    output.adopt(project, rendered);
+                }
+                Playback::Silent(player) => {
+                    player.adopt(project, rendered);
+                }
+                Playback::Unavailable => {}
+            }
+        }
+        self.last_poll = None;
+    }
+
+    /// Settle selection, zoom, playhead and the gain readout after an edit refresh lands (D-18).
+    fn apply_after(&mut self, after: AfterEdit) {
+        match after {
+            AfterEdit::Keep | AfterEdit::ClearSelection => {}
+            AfterEdit::Trim => {
+                self.seek_frames(0);
+                self.zoom_fit();
+            }
+            AfterEdit::History => {
+                let total = self.take_frames();
+                if let Some(selection) = self.selection
+                    && (selection.end > total || selection.start >= total)
+                {
+                    self.selection = None;
+                }
+                if self.position_frames() > total {
+                    self.seek_frames(total);
+                }
+            }
         }
         self.gain_db = self.current_gain_db();
+    }
+
+    /// Install a finished render job, if it has one. Returns whether the screen changed. A job
+    /// whose generation is no longer current is discarded, never installed (D-18).
+    fn finalize_render_job(&mut self) -> bool {
+        let Some(job) = self.render_job.as_ref() else {
+            return false;
+        };
+        if !job.shared.is_finished() {
+            return false;
+        }
+        let job = self.render_job.take().expect("checked above");
+        let current = job.generation == self.render_generation;
+        let RenderJob {
+            generation: _,
+            shared,
+            started,
+            kind,
+        } = job;
+        let outcome = shared.take_outcome();
+        if !current {
+            return true;
+        }
+        match kind {
+            RenderKind::Refresh => match outcome {
+                Some(Ok(take)) => {
+                    self.install_rendered(take);
+                    if let Some(after) = self.pending_after.take() {
+                        self.apply_after(after);
+                    }
+                }
+                _ => self.pending_after = None,
+            },
+            RenderKind::Apply {
+                settings,
+                edit_version,
+            } => match outcome {
+                Some(Ok(take)) => {
+                    if self.edit_version != edit_version {
+                        // The project moved underneath the render; discard the stale take.
+                        self.cleanup_applying = false;
+                    } else {
+                        self.install_rendered(take);
+                        // CLN-11: replacing the existing Cleanup edit keeps exactly one operation.
+                        if let Ok(loaded) = &mut self.loaded {
+                            loaded.project.set_cleanup(settings);
+                        }
+                        self.edit_version = self.edit_version.wrapping_add(1);
+                        self.cleanup_preview.borrow_mut().take();
+                        self.cleanup_open = false;
+                        self.cleanup_applying = false;
+                        self.cleanup_error = None;
+                        self.show_toast("Cleanup applied".to_owned(), started + TOAST_SECS);
+                    }
+                }
+                Some(Err(message)) => {
+                    // CLN-12: keep the sheet open and show the real message with Try again.
+                    self.cleanup_error = Some(message);
+                    self.cleanup_applying = false;
+                }
+                None => {
+                    self.cleanup_error = Some("The cleanup ended without a result".to_owned());
+                    self.cleanup_applying = false;
+                }
+            },
+            RenderKind::Preview { key } => {
+                if let Some(Ok(take)) = outcome {
+                    *self.cleanup_preview.borrow_mut() = Some(CleanupPreview {
+                        key,
+                        peaks: Rc::new(take.peaks),
+                    });
+                }
+            }
+        }
+        true
+    }
+
+    /// Start a preview render when the sheet is open, a pass is on and the cached key is stale
+    /// (CLN-08, D-18). Never starts one while an apply is running and never while another job owns
+    /// the single worker slot.
+    fn maybe_start_preview(&mut self, now: f64) {
+        if !self.cleanup_open || self.cleanup_applying || self.render_job.is_some() {
+            return;
+        }
+        if self.loaded.is_err() {
+            return;
+        }
+        let settings = self.cleanup_draft.to_settings();
+        if settings.is_empty() {
+            return;
+        }
+        let key = CleanupPreviewKey::new(settings, self.take_version);
+        if self.cached_preview_matches(key) {
+            return;
+        }
+        let mut project = match &self.loaded {
+            Ok(loaded) => loaded.project.clone(),
+            Err(_) => return,
+        };
+        project.set_cleanup(settings);
+        self.start_render(RenderKind::Preview { key }, project, now);
+    }
+
+    /// Whether the preview cache already holds `key`.
+    fn cached_preview_matches(&self, key: CleanupPreviewKey) -> bool {
+        self.cleanup_preview
+            .borrow()
+            .as_ref()
+            .is_some_and(|cached| cached.key == key)
+    }
+
+    /// Cancel the running Preview or Apply job (CLN-10 `Cancel`, closing the sheet). An edit
+    /// refresh is never cancelled here: it has already committed to the project.
+    fn cancel_cleanup_job(&mut self) {
+        let is_cleanup = self.render_job.as_ref().is_some_and(|job| {
+            matches!(
+                job.kind,
+                RenderKind::Apply { .. } | RenderKind::Preview { .. }
+            )
+        });
+        if is_cleanup && let Some(job) = self.render_job.take() {
+            job.shared.request_cancel();
+        }
+    }
+
+    /// `Cancel` during a Cleanup apply: drop the job's result and leave the project and the sheet
+    /// untouched (CLN-10).
+    fn cancel_cleanup_apply(&mut self) {
+        if let Some(job) = self.render_job.take()
+            && matches!(job.kind, RenderKind::Apply { .. })
+        {
+            job.shared.request_cancel();
+        }
+        self.cleanup_applying = false;
+        self.cleanup_error = None;
+    }
+
+    /// The Edit screen's processing label while a D-18 job runs (CLN-08, CLN-10): `Processing…`
+    /// for an edit refresh, `Applying…` for a Cleanup apply, otherwise `None`.
+    pub fn processing_label(&self) -> Option<&'static str> {
+        match self.render_job.as_ref().map(|job| &job.kind) {
+            Some(RenderKind::Refresh) => Some("Processing…"),
+            Some(RenderKind::Apply { .. }) => Some("Applying…"),
+            Some(RenderKind::Preview { .. }) | None => None,
+        }
+    }
+
+    /// The `On device` chip's text (CLN-02, D-17): the embedded model's name, version and size,
+    /// e.g. `On device · RNNoise 0.5.2 · 85 KB`.
+    pub fn model_chip_label() -> String {
+        let info = aura_ai::model_info();
+        let kb = info.size_bytes / 1024;
+        format!("On device · {} {} · {} KB", info.name, info.version, kb)
+    }
+
+    /// Wait for any edit/apply and any preview worker to finish and install their result through
+    /// the same path [`poll`] uses. Blocking; tests and snapshot hooks only (D-18).
+    pub fn settle_render(&mut self) {
+        let deadline = Instant::now() + SETTLE_TIMEOUT;
+        loop {
+            self.finalize_render_job();
+            self.maybe_start_preview(0.0);
+            if self.render_job.is_none() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// EDT-19: apply the difference between the slider and the gain already baked into the
@@ -1211,38 +1763,6 @@ impl State {
         } else {
             self.commit_gain()
         }
-    }
-
-    /// Re-render the project, rebuild the peaks, update the take length and sync playback.
-    /// This is what makes a changed take visible and audible (MOD-02).
-    fn refresh_take(&mut self) {
-        let rendered = match self.loaded.as_ref() {
-            Ok(loaded) => loaded.project.render(),
-            Err(_) => return,
-        };
-        let mono = mono_samples(&rendered);
-        self.sample_rate = rendered.sample_rate;
-        self.channels = rendered.channels;
-        self.duration_secs = rendered.duration_secs();
-        self.take_version = self.take_version.wrapping_add(1);
-        if let Ok(loaded) = &mut self.loaded {
-            loaded.peaks = Peaks::build(mono.as_ref(), rendered.sample_rate);
-            // Keep this render for Export: the worker then only encodes (EXP-09).
-            loaded.rendered = Arc::new(rendered);
-            let Loaded {
-                project, playback, ..
-            } = loaded;
-            match playback {
-                Playback::Device(output) => {
-                    output.sync(project);
-                }
-                Playback::Silent(player) => {
-                    player.sync(project);
-                }
-                Playback::Unavailable => {}
-            }
-        }
-        self.last_poll = None;
     }
 
     /// The range the clip-gain slider targets: the selection, or the whole take without one
@@ -1329,8 +1849,10 @@ impl State {
         if !self.has_take() {
             return;
         }
+        self.cancel_cleanup_job();
         self.cleanup_open = true;
         self.cleanup_applying = false;
+        self.cleanup_error = None;
         self.zoom_menu = false;
         self.menu_open = false;
         self.cleanup_draft = CleanupDraft::from_settings(self.applied_cleanup());
@@ -1338,10 +1860,13 @@ impl State {
         self.cleanup_preview.borrow_mut().take();
     }
 
-    /// Close the sheet and discard pending changes (CLN-01).
+    /// Close the sheet and discard pending changes (CLN-01). A running apply or preview is
+    /// cancelled; the project is untouched because Apply only mutates it once the render lands.
     pub fn close_cleanup(&mut self) {
+        self.cancel_cleanup_job();
         self.cleanup_open = false;
         self.cleanup_applying = false;
+        self.cleanup_error = None;
     }
 
     /// Toggle one pass, keeping its parameters for the next toggle-on (CLN-03).
@@ -1354,82 +1879,82 @@ impl State {
         self.cleanup_expanded = (self.cleanup_expanded != Some(pass)).then_some(pass);
     }
 
-    /// The cleaned peaks for the pending settings, recomputed only when the settings or the take
-    /// change (CLN-08, GLB-07).
+    /// The cleaned peaks for the pending settings, from the cache only (CLN-08, D-18). The render
+    /// itself runs on a worker and is cached by [`poll`]; this never renders or mutates the cache.
     fn cleanup_preview_peaks(&self) -> Option<Rc<Peaks>> {
         let settings = self.cleanup_draft.to_settings();
         if settings.is_empty() {
             return None;
         }
         let key = CleanupPreviewKey::new(settings, self.take_version);
-        if let Some(cached) = self.cleanup_preview.borrow().as_ref()
-            && cached.key == key
-        {
-            return Some(Rc::clone(&cached.peaks));
-        }
-        let Ok(loaded) = &self.loaded else {
-            return None;
-        };
-        // Reuse the project's own per-channel cleanup path, exactly as Apply will.
-        let mut preview = loaded.project.clone();
-        preview.set_cleanup(settings);
-        let rendered = preview.render();
-        let mono = mono_samples(&rendered);
-        let peaks = Rc::new(Peaks::build(mono.as_ref(), rendered.sample_rate));
-        *self.cleanup_preview.borrow_mut() = Some(CleanupPreview {
-            key,
-            peaks: Rc::clone(&peaks),
-        });
-        Some(peaks)
+        let cached = self.cleanup_preview.borrow();
+        let cached = cached.as_ref()?;
+        (cached.key == key).then(|| Rc::clone(&cached.peaks))
     }
 
-    /// Ask Apply to run: paint `Applying…`, then render on the next poll (CLN-10). The DSP render
-    /// is synchronous there; the extra frame is what makes the label visible.
-    fn request_cleanup_apply(&mut self, tx: &mut Tx) {
-        if !self.cleanup_can_apply() {
-            return;
-        }
-        self.cleanup_applying = true;
-        tx.wake_after(Duration::from_millis(16));
+    /// Whether a preview render is running for the open sheet, so the lane can show `Processing…`.
+    fn preview_is_processing(&self) -> bool {
+        self.render_job
+            .as_ref()
+            .is_some_and(|job| matches!(job.kind, RenderKind::Preview { .. }))
     }
 
-    /// Apply the pending cleanup as one undo step, close the sheet, refresh the take and toast
-    /// `Cleanup applied` with Undo (CLN-10). Runs synchronously; the sheet showed `Applying…`
-    /// on the previous frame.
-    fn apply_cleanup_now(&mut self, now: f64) {
+    /// Start the Cleanup apply on a worker over a clone of the project (CLN-10, D-18). The real
+    /// project is only changed when the render lands in [`State::finalize_render_job`].
+    fn start_cleanup_apply(&mut self, now: f64) {
         if !self.cleanup_can_apply() {
             self.cleanup_applying = false;
             return;
         }
         let settings = self.cleanup_draft.to_settings();
-        let Ok(loaded) = &mut self.loaded else {
-            self.cleanup_applying = false;
-            return;
+        let mut preview = match &self.loaded {
+            Ok(loaded) => loaded.project.clone(),
+            Err(_) => {
+                self.cleanup_applying = false;
+                return;
+            }
         };
-        // CLN-11: replacing the existing Cleanup edit keeps exactly one operation.
-        loaded.project.set_cleanup(settings);
-        self.cleanup_preview.borrow_mut().take();
-        self.refresh_take();
-        self.cleanup_open = false;
-        self.cleanup_applying = false;
-        self.show_toast("Cleanup applied".to_owned(), now + TOAST_SECS);
+        // Reuse the project's own per-channel cleanup path, exactly as Apply will.
+        preview.set_cleanup(settings);
+        let edit_version = self.edit_version;
+        self.cleanup_error = None;
+        self.cleanup_applying = true;
+        self.start_render(
+            RenderKind::Apply {
+                settings,
+                edit_version,
+            },
+            preview,
+            now,
+        );
     }
 
-    /// Remove the applied cleanup, keeping one undo step (CLN-11).
+    /// Ask Apply to run: start the worker and repaint so `Applying…` is visible while it runs.
+    fn request_cleanup_apply(&mut self, tx: &mut Tx) {
+        if !self.cleanup_can_apply() {
+            return;
+        }
+        self.start_cleanup_apply(tx.clock());
+        tx.wake_after(RENDER_POLL_INTERVAL);
+    }
+
+    /// Remove the applied cleanup, keeping one undo step (CLN-11). The re-render runs on a worker.
     fn remove_cleanup(&mut self, now: f64) {
         if !self.has_applied_cleanup() {
             return;
         }
-        let Ok(loaded) = &mut self.loaded else {
-            return;
-        };
-        loaded.project.set_cleanup(CleanupSettings::default());
+        self.cancel_cleanup_job();
+        match &mut self.loaded {
+            Ok(loaded) => loaded.project.set_cleanup(CleanupSettings::default()),
+            Err(_) => return,
+        }
         self.cleanup_preview.borrow_mut().take();
-        self.refresh_take();
         self.cleanup_draft = CleanupDraft::default();
         self.cleanup_open = false;
         self.cleanup_applying = false;
+        self.cleanup_error = None;
         self.show_toast("Cleanup removed".to_owned(), now + TOAST_SECS);
+        self.schedule_refresh(AfterEdit::Keep);
     }
 
     /// Drag the before/after divider to `fraction` (CLN-09). Session view state only.
@@ -1440,10 +1965,11 @@ impl State {
     // --- Autosave (MOD-04) -----------------------------------------------------------------
 
     /// Poll the debounced autosave over the current edit-list version. Returns whether the
-    /// toolbar or error row changed.
+    /// toolbar or error row changed. Uses [`edit_version`], not the render's take version, so a
+    /// committed edit is saved even before its render lands (D-18, MOD-04).
     fn tick_autosave(&mut self, now: f64) -> bool {
         let project = self.loaded.as_ref().ok().map(|loaded| &loaded.project);
-        self.autosave.tick(self.take_version, now, project)
+        self.autosave.tick(self.edit_version, now, project)
     }
 
     /// `Retry` in the inline autosave error row.
@@ -1469,6 +1995,8 @@ impl State {
         self.cleanup_draft.deess_on = true;
         self.cleanup_expanded = Some(CleanupPass::Noise);
         self.cleanup_divider = 0.44;
+        // The snapshot wants the real before/after, so wait for the preview worker (D-18).
+        self.settle_render();
     }
 
     // --- Export (EXP-01..EXP-11) -----------------------------------------------------------
@@ -1498,9 +2026,12 @@ impl State {
         }
     }
 
-    /// Whether the action may start (EXP-03: an empty take or an empty sanitized name disables it).
+    /// Whether the action may start (EXP-03: an empty take or an empty sanitized name disables it;
+    /// D-18: a pending render waits, so Export never encodes stale audio).
     fn export_can_start(&self) -> bool {
-        !self.export_is_running() && export_enabled(self.has_take(), &self.export_name.text)
+        self.render_job.is_none()
+            && !self.export_is_running()
+            && export_enabled(self.has_take(), &self.export_name.text)
     }
 
     fn export_is_running(&self) -> bool {
@@ -1667,6 +2198,8 @@ impl State {
         self.open_export();
         self.export_flac = false;
         self.export_wav_format = WavFormat::Pcm16;
+        // Wait for any pending edit render so the snapshot's cache and length are settled (D-18).
+        self.settle_render();
     }
 
     /// A `--scene shortcuts` hook: open the `?` keyboard map for a snapshot (S12a).
@@ -1715,19 +2248,9 @@ impl State {
     }
 
     /// Settle view state after undo/redo. Selection and playhead survive, clamped to the take
-    /// (MOD-05: they are not part of the history).
+    /// once its re-render lands (MOD-05: they are not part of the history, D-18).
     fn after_history_change(&mut self) {
-        self.refresh_take();
-        let total = self.take_frames();
-        if let Some(selection) = self.selection
-            && (selection.end > total || selection.start >= total)
-        {
-            self.selection = None;
-        }
-        if self.position_frames() > total {
-            self.seek_frames(total);
-        }
-        self.gain_db = self.current_gain_db();
+        self.schedule_refresh(AfterEdit::History);
     }
 
     /// Replace the bottom-left toast (GLB-02: one at a time).
@@ -1784,6 +2307,8 @@ impl State {
         self.view = View::full(self.duration_secs);
         self.seek_frames(selection.start);
         self.sync_gain_readout();
+        // A snapshot taken right after a previous scene edit wants settled audio (D-18).
+        self.settle_render();
     }
 
     /// A `--scene trim` hook: select the EDT-12 demo range, trim, and keep the toast up so a
@@ -1793,6 +2318,8 @@ impl State {
         if let Some(message) = self.trim() {
             self.show_toast(message, f64::INFINITY);
         }
+        // The trim's re-render runs on a worker; wait so the snapshot shows the trimmed take.
+        self.settle_render();
     }
 
     /// The real output-device error from the last Play attempt, if any.
@@ -1876,6 +2403,7 @@ impl State {
         let Loaded {
             playback,
             project,
+            rendered,
             device_error,
             ..
         } = loaded;
@@ -1908,7 +2436,8 @@ impl State {
                         *device_error = None;
                     }
                     Err(error) => {
-                        let mut player = Player::new(project);
+                        // Reuse the render we already hold instead of rendering the project again (D-18).
+                        let mut player = Player::from_rendered(project, Arc::clone(rendered));
                         player.transport_mut().seek_frames(position);
                         *playback = Playback::Silent(player);
                         *device_error = Some(error.to_string());
@@ -1972,11 +2501,15 @@ impl Drop for State {
         if let ExportPhase::Running(run) = &self.export_phase {
             run.shared.request_cancel();
         }
+        // A pending render is cancelled; its worker exits on its own (D-18).
+        if let Some(job) = &self.render_job {
+            job.shared.request_cancel();
+        }
         match &self.loaded {
             Ok(loaded) => self
                 .autosave
-                .flush(self.take_version, Some(&loaded.project)),
-            Err(_) => self.autosave.flush(self.take_version, None),
+                .flush(self.edit_version, Some(&loaded.project)),
+            Err(_) => self.autosave.flush(self.edit_version, None),
         }
     }
 }
@@ -2009,11 +2542,16 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(wait) = state.autosave_wake(now) {
         tx.wake_after(wait);
     }
-    if state.cleanup_applying {
-        state.apply_cleanup_now(now);
+    // D-18: finalize any finished render, then start the preview the open sheet needs. While a
+    // job is still running, wake again soon and keep painting rather than blocking on it.
+    if state.finalize_render_job() {
         // The apply bumped the edit-list version inside poll; arm its own autosave deadline.
         tx.wake_after(AUTOSAVE_WAKE);
-        tx.wake_after(Duration::from_secs(6));
+        changed = true;
+    }
+    state.maybe_start_preview(now);
+    if state.render_job.is_some() {
+        tx.wake_after(RENDER_POLL_INTERVAL);
         return true;
     }
     if state.export_focus_pending && state.export_open {
@@ -2055,6 +2593,9 @@ fn run_action(state: &mut State, action: EditAction, tx: &mut Tx) {
     if let Some(message) = state.apply_action(action) {
         state.show_toast(message, tx.clock() + TOAST_SECS);
         tx.wake_after(Duration::from_secs(6));
+    }
+    if state.render_job.is_some() {
+        tx.wake_after(RENDER_POLL_INTERVAL);
     }
 }
 
@@ -2140,6 +2681,9 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 state.redo_step();
             } else {
                 state.undo_step();
+            }
+            if state.render_job.is_some() {
+                tx.wake_after(RENDER_POLL_INTERVAL);
             }
         }
         return true;
@@ -2315,9 +2859,14 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
     // in the top toolbar. EXP-01: once a cleanup is applied the primary action is Export.
     if state.loaded.is_ok() && !state.cleanup_open && !state.export_open {
         let primary = if state.has_applied_cleanup() {
-            let mut button = button_primary(&theme, "Export audio →", !state.has_take())
-                .help("Export the rendered edit list")
-                .help_keys(["Ctrl+E"]);
+            let mut button = button_primary(
+                &theme,
+                "Export audio",
+                Some(Icon::Export),
+                !state.has_take(),
+            )
+            .help("Export the rendered edit list")
+            .help_keys(["Ctrl+E"]);
             if state.has_take() {
                 button = button.on_press_tx(|s: &mut S, tx| {
                     if let Some(state) = s.edit_state_mut() {
@@ -2328,9 +2877,14 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
             }
             button
         } else {
-            let mut button = button_primary(&theme, "Clean up audio →", !state.has_take())
-                .help("Clean up audio")
-                .help_keys(["C"]);
+            let mut button = button_primary(
+                &theme,
+                "Clean up audio",
+                Some(Icon::Cleanup),
+                !state.has_take(),
+            )
+            .help("Clean up audio")
+            .help_keys(["C"]);
             if state.has_take() {
                 button = button.on_press(|s: &mut S| {
                     if let Some(state) = s.edit_state_mut() {
@@ -2393,11 +2947,18 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
 /// The bottom-left edit toast: its Undo action is a real button that undoes the action that
 /// raised it; the message itself is inert (GLB-02).
 fn toast_notice<S: Host>(t: &Theme, message: &str) -> El {
-    toast_action(t, message, "Undo", Some("Ctrl+Z"), |s: &mut S| {
-        if let Some(state) = s.edit_state_mut() {
-            state.undo_step();
-        }
-    })
+    toast_action(
+        t,
+        message,
+        "Undo",
+        Icon::Undo,
+        Some("Ctrl+Z"),
+        |s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.undo_step();
+            }
+        },
+    )
 }
 
 /// The loaded screen: toolbar, timeline (ruler + waveform) and transport.
@@ -2405,6 +2966,7 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
     let (width, height) = cx
         .layout_size("waveform")
         .map_or((FALLBACK_WIDTH, FALLBACK_HEIGHT), |[w, h]| (w, h));
+    let wide_toolbar = cx.window_size().0 >= TOOLBAR_LABEL_WIDTH;
     let peaks = state.peaks().expect("ready body only draws a loaded take");
     let view = state.current_view();
     let total_frames = state.take_frames();
@@ -2557,11 +3119,31 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
         }
     });
 
-    let mut body = col()
-        .w_full()
-        .grow(1.0)
-        .fill(t.canvas)
-        .child(toolbar::<S>(state, t));
+    let mut body =
+        col()
+            .w_full()
+            .grow(1.0)
+            .fill(t.canvas)
+            .child(toolbar::<S>(state, t, wide_toolbar));
+    if let Some(label) = state.processing_label() {
+        // D-18: the render runs on a worker; the screen says so and keeps painting.
+        body = body
+            .child(
+                row()
+                    .w_full()
+                    .h(20.0)
+                    .px(space::LG)
+                    .role("status")
+                    .label(label)
+                    .child(
+                        text(label)
+                            .nowrap()
+                            .font(t.mono(12.0, 500.0))
+                            .color(t.text_muted),
+                    ),
+            )
+            .child(export_progress_bar(t, 0.4));
+    }
     if let Some(message) = state.notice() {
         body = body.child(load_notice_row(t, message));
     }
@@ -2585,13 +3167,14 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
 
 /// The docked toolbar: take name, format chip, the selection readout, zoom, undo/redo, the
 /// edit actions (EDT-12/13/14/26) and the way back to Record (EDT-23, EDT-25). Disabled
-/// actions have no handler, so nothing looks live that is not.
-fn toolbar<S: Host>(state: &State, t: &Theme) -> El {
+/// actions have no handler, so nothing looks live that is not. `wide` shows each action's full
+/// word beside its icon; a narrower window keeps the icons and their tooltips.
+fn toolbar<S: Host>(state: &State, t: &Theme, wide: bool) -> El {
     let mut bar = row()
         .w_full()
         .h(TOOLBAR_HEIGHT)
         .px(space::LG)
-        .gap(space::MD)
+        .gap(space::SM)
         .items_center()
         .fill(t.surface_subtle)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
@@ -2615,7 +3198,7 @@ fn toolbar<S: Host>(state: &State, t: &Theme) -> El {
 
     let at_min = state.zoom_percent <= MIN_ZOOM + 1e-9;
     let at_max = state.zoom_percent >= MAX_ZOOM - 1e-9;
-    let mut zoom_out = button_icon(t, "−", "Zoom out", Some("−"), at_min);
+    let mut zoom_out = button_icon(t, Icon::ZoomOut, "Zoom out", Some("−"), at_min);
     if !at_min {
         zoom_out = zoom_out.on_press(|s: &mut S| {
             if let Some(state) = s.edit_state_mut() {
@@ -2623,7 +3206,7 @@ fn toolbar<S: Host>(state: &State, t: &Theme) -> El {
             }
         });
     }
-    let mut zoom_in = button_icon(t, "+", "Zoom in", Some("+"), at_max);
+    let mut zoom_in = button_icon(t, Icon::ZoomIn, "Zoom in", Some("+"), at_max);
     if !at_max {
         zoom_in = zoom_in.on_press(|s: &mut S| {
             if let Some(state) = s.edit_state_mut() {
@@ -2635,6 +3218,7 @@ fn toolbar<S: Host>(state: &State, t: &Theme) -> El {
         .key("zoom-trigger")
         .h(28.0)
         .px(space::SM)
+        .gap(2.0)
         .center()
         .radius(radius::SM)
         .fill(t.surface.alpha(0.0))
@@ -2653,6 +3237,7 @@ fn toolbar<S: Host>(state: &State, t: &Theme) -> El {
                 .font(t.mono(12.0, 500.0))
                 .color(t.text),
         )
+        .child(Icon::ChevronDown.el(t.text, 12.0))
         .on_press(|s: &mut S| {
             if let Some(state) = s.edit_state_mut() {
                 state.zoom_menu = !state.zoom_menu;
@@ -2675,7 +3260,7 @@ fn toolbar<S: Host>(state: &State, t: &Theme) -> El {
             .items_center()
             .child(history_button::<S>(
                 t,
-                "↶",
+                Icon::Undo,
                 "Undo",
                 "Ctrl+Z",
                 state.can_undo(),
@@ -2683,7 +3268,7 @@ fn toolbar<S: Host>(state: &State, t: &Theme) -> El {
             ))
             .child(history_button::<S>(
                 t,
-                "↷",
+                Icon::Redo,
                 "Redo",
                 "Ctrl+Shift+Z",
                 state.can_redo(),
@@ -2695,16 +3280,16 @@ fn toolbar<S: Host>(state: &State, t: &Theme) -> El {
         row()
             .gap(space::XS)
             .items_center()
-            .child(action_button::<S>(t, state, EditAction::Trim))
-            .child(action_button::<S>(t, state, EditAction::FadeIn))
-            .child(action_button::<S>(t, state, EditAction::FadeOut))
-            .child(action_button::<S>(t, state, EditAction::Normalize))
-            .child(action_button::<S>(t, state, EditAction::Delete))
-            .child(action_button::<S>(t, state, EditAction::Silence)),
+            .child(action_button::<S>(t, state, EditAction::Trim, wide))
+            .child(action_button::<S>(t, state, EditAction::FadeIn, wide))
+            .child(action_button::<S>(t, state, EditAction::FadeOut, wide))
+            .child(action_button::<S>(t, state, EditAction::Normalize, wide))
+            .child(action_button::<S>(t, state, EditAction::Delete, wide))
+            .child(action_button::<S>(t, state, EditAction::Silence, wide)),
     )
     .child(el().w(1.0).h(20.0).fill(t.hairline))
     .child(
-        button_icon(t, "⋯", "More actions", None, false)
+        button_icon(t, Icon::More, "More actions", None, false)
             .key("edit-overflow")
             .on_press(|s: &mut S| {
                 if let Some(state) = s.edit_state_mut() {
@@ -2714,19 +3299,27 @@ fn toolbar<S: Host>(state: &State, t: &Theme) -> El {
             }),
     )
     .child(
-        button_with_icon(t, "●", "Record", false)
-            .help("Start a new recording — this take stays saved")
-            .help_keys(["R"])
-            .on_press(|s: &mut S| s.leave_edit()),
+        button_compact(
+            t,
+            Icon::Mic,
+            wide.then_some("Record"),
+            "Record",
+            Some("R"),
+            false,
+        )
+        .help("Start a new recording — this take stays saved")
+        .help_keys(["R"])
+        .on_press(|s: &mut S| s.leave_edit()),
     )
 }
 
 /// One compact toolbar action. A disabled trim/delete/silence says why (EDT-12, EDT-26).
-fn action_button<S: Host>(t: &Theme, state: &State, action: EditAction) -> El {
+fn action_button<S: Host>(t: &Theme, state: &State, action: EditAction, wide: bool) -> El {
     let enabled = state.action_enabled(action);
-    let mut button = button_icon(
+    let mut button = button_compact(
         t,
-        action.glyph(),
+        action.icon(),
+        wide.then_some(action.label()),
         action.label(),
         Some(action.shortcut()),
         !enabled,
@@ -2746,20 +3339,23 @@ fn action_button<S: Host>(t: &Theme, state: &State, action: EditAction) -> El {
 /// A toolbar undo or redo button, live only when the history has a step (EDT-28).
 fn history_button<S: Host>(
     t: &Theme,
-    glyph: &str,
+    icon: Icon,
     label: &str,
     shortcut: &str,
     enabled: bool,
     redo: bool,
 ) -> El {
-    let mut button = button_icon(t, glyph, label, Some(shortcut), !enabled);
+    let mut button = button_icon(t, icon, label, Some(shortcut), !enabled);
     if enabled {
-        button = button.on_press_tx(move |s: &mut S, _tx| {
+        button = button.on_press_tx(move |s: &mut S, tx| {
             if let Some(state) = s.edit_state_mut() {
                 if redo {
                     state.redo_step();
                 } else {
                     state.undo_step();
+                }
+                if state.render_job.is_some() {
+                    tx.wake_after(RENDER_POLL_INTERVAL);
                 }
             }
         });
@@ -2770,6 +3366,7 @@ fn history_button<S: Host>(
 /// One row of the zoom popover. Disabled rows have no handler, so nothing looks live that is not.
 fn zoom_menu_row<S: Host>(
     t: &Theme,
+    icon: Icon,
     label: &str,
     enabled: bool,
     action: impl Fn(&mut State) + 'static,
@@ -2778,11 +3375,13 @@ fn zoom_menu_row<S: Host>(
         .h(32.0)
         .w_full()
         .px(space::SM)
+        .gap(space::XS)
         .items_center()
         .radius(radius::SM)
         .fill(t.surface.alpha(0.0))
         .role("button")
         .label(label)
+        .child(icon.el(t.text, 16.0))
         .child(text(label).nowrap().font(t.ui(14.0, 500.0)).color(t.text));
     if enabled {
         row = row
@@ -2812,12 +3411,19 @@ fn zoom_popover<S: Host>(state: &State, t: &Theme) -> El {
         col()
             .w(200.0)
             .gap(2.0)
-            .child(zoom_menu_row::<S>(t, "Fit", true, State::zoom_fit))
-            .child(zoom_menu_row::<S>(t, "100%", true, |state| {
+            .child(zoom_menu_row::<S>(
+                t,
+                Icon::ZoomOut,
+                "Fit",
+                true,
+                State::zoom_fit,
+            ))
+            .child(zoom_menu_row::<S>(t, Icon::ZoomIn, "100%", true, |state| {
                 state.zoom_to(100.0)
             }))
             .child(zoom_menu_row::<S>(
                 t,
+                Icon::Trim,
                 "Zoom to selection",
                 has_selection,
                 State::zoom_to_selection,
@@ -2848,12 +3454,19 @@ fn overflow_menu<S: Host>(state: &State, t: &Theme) -> El {
         col()
             .w(200.0)
             .gap(2.0)
-            .child(overflow_row::<S>(t, "Export…", has_take, |state, tx| {
-                state.open_export();
-                tx.wake_after(Duration::from_millis(16));
-            }))
             .child(overflow_row::<S>(
                 t,
+                Icon::Export,
+                "Export…",
+                has_take,
+                |state, tx| {
+                    state.open_export();
+                    tx.wake_after(Duration::from_millis(16));
+                },
+            ))
+            .child(overflow_row::<S>(
+                t,
+                Icon::Cleanup,
                 "Clean up audio…",
                 has_take,
                 |state, _tx| state.open_cleanup(),
@@ -2866,6 +3479,7 @@ fn overflow_menu<S: Host>(state: &State, t: &Theme) -> El {
 /// One overflow row. It closes the menu whether the action ran or the row was disabled.
 fn overflow_row<S: Host>(
     t: &Theme,
+    icon: Icon,
     label: &str,
     enabled: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
@@ -2874,11 +3488,13 @@ fn overflow_row<S: Host>(
         .h(32.0)
         .w_full()
         .px(space::SM)
+        .gap(space::XS)
         .items_center()
         .radius(radius::SM)
         .fill(t.surface.alpha(0.0))
         .role("button")
         .label(label)
+        .child(icon.el(t.text, 16.0))
         .child(text(label).nowrap().font(t.ui(14.0, 500.0)).color(t.text));
     if enabled {
         row = row
@@ -2953,11 +3569,12 @@ fn shortcuts_layer<S: Host>(t: &Theme) -> El {
 /// The `?` sheet: one 440 pt surface listing the 03 § Keyboard map, grouped by Record / Edit /
 /// Selection / Transport. Closed by X, Esc (top layer) or a click outside, like every sheet.
 fn shortcuts_sheet<S: Host>(t: &Theme) -> El {
-    let close = button_icon(t, "✕", "Close shortcuts", None, false).on_press(|s: &mut S| {
-        if let Some(state) = s.edit_state_mut() {
-            state.close_shortcuts();
-        }
-    });
+    let close =
+        button_icon(t, Icon::Close, "Close shortcuts", None, false).on_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.close_shortcuts();
+            }
+        });
     let header = row()
         .w_full()
         .items_center()
@@ -3049,7 +3666,7 @@ fn shortcut_row(t: &Theme, keys: &str, label: &str) -> El {
 /// state (EXP-02, EXP-09/10/11).
 fn export_sheet<S: Host>(state: &State, t: &Theme) -> El {
     let running = state.export_is_running();
-    let mut close = button_icon(t, "✕", "Close export", None, running);
+    let mut close = button_icon(t, Icon::Close, "Close export", None, running);
     if !running {
         close = close.on_press(|s: &mut S| {
             if let Some(state) = s.edit_state_mut() {
@@ -3287,7 +3904,7 @@ fn export_done_body(state: &State, done: &ExportDone, t: &Theme) -> El {
             .w_full()
             .gap(space::MD)
             .items_center()
-            .child(text("✓").nowrap().font(t.ui(28.0, 600.0)).color(t.ready))
+            .child(Icon::Check.el(t.ready, 20.0))
             .child(
                 col()
                     .gap(2.0)
@@ -3298,10 +3915,17 @@ fn export_done_body(state: &State, done: &ExportDone, t: &Theme) -> El {
                             .color(t.text),
                     )
                     .child(
-                        text(&done.file_name)
-                            .wrap()
-                            .font(t.ui(14.0, 500.0))
-                            .color(t.text),
+                        row()
+                            .gap(space::XS)
+                            .items_center()
+                            .child(Icon::File.el(t.text_muted, 14.0))
+                            .child(
+                                text(&done.file_name)
+                                    .wrap()
+                                    .grow(1.0)
+                                    .font(t.ui(14.0, 500.0))
+                                    .color(t.text),
+                            ),
                     )
                     .child(
                         text(format!(
@@ -3367,19 +3991,22 @@ fn export_footer<S: Host>(state: &State, t: &Theme) -> El {
     let mut footer = row().w_full().gap(space::SM).justify_end();
     match &state.export_phase {
         ExportPhase::Idle => {
-            let cancel = button_secondary(t, "Cancel", false).on_press(|s: &mut S| {
-                if let Some(state) = s.edit_state_mut() {
-                    state.request_export_close();
-                }
-            });
-            footer =
-                footer
-                    .child(cancel)
-                    .child(export_action_button::<S>(state, t, "Export audio"));
+            let cancel =
+                button_secondary(t, "Cancel", Some(Icon::Close), false).on_press(|s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.request_export_close();
+                    }
+                });
+            footer = footer.child(cancel).child(export_action_button::<S>(
+                state,
+                t,
+                "Export audio",
+                Icon::Export,
+            ));
         }
         ExportPhase::Running(run) => {
             let cancelling = run.shared.is_cancelling();
-            let mut cancel = button_secondary(t, "Cancel export", cancelling);
+            let mut cancel = button_secondary(t, "Cancel export", Some(Icon::Close), cancelling);
             if !cancelling {
                 cancel = cancel.on_press(|s: &mut S| {
                     if let Some(state) = s.edit_state_mut() {
@@ -3392,44 +4019,62 @@ fn export_footer<S: Host>(state: &State, t: &Theme) -> El {
         ExportPhase::Done(_) => {
             footer = footer
                 .child(
-                    button_secondary(t, "Show in Explorer", false).on_press(|s: &mut S| {
+                    button_secondary(t, "Show in Explorer", Some(Icon::Folder), false).on_press(
+                        |s: &mut S| {
+                            if let Some(state) = s.edit_state_mut() {
+                                state.open_export_folder();
+                            }
+                        },
+                    ),
+                )
+                .child(
+                    button_primary(t, "Done", Some(Icon::Check), false).on_press(|s: &mut S| {
                         if let Some(state) = s.edit_state_mut() {
-                            state.open_export_folder();
+                            state.request_export_close();
                         }
                     }),
-                )
-                .child(button_primary(t, "Done", false).on_press(|s: &mut S| {
-                    if let Some(state) = s.edit_state_mut() {
-                        state.request_export_close();
-                    }
-                }));
+                );
         }
         ExportPhase::Cancelled => {
             footer = footer
-                .child(button_secondary(t, "Close", false).on_press(|s: &mut S| {
-                    if let Some(state) = s.edit_state_mut() {
-                        state.request_export_close();
-                    }
-                }))
-                .child(export_action_button::<S>(state, t, "Export audio"));
+                .child(
+                    button_secondary(t, "Close", Some(Icon::Close), false).on_press(|s: &mut S| {
+                        if let Some(state) = s.edit_state_mut() {
+                            state.request_export_close();
+                        }
+                    }),
+                )
+                .child(export_action_button::<S>(
+                    state,
+                    t,
+                    "Export audio",
+                    Icon::Export,
+                ));
         }
         ExportPhase::Failed(_) => {
             footer = footer
-                .child(button_secondary(t, "Close", false).on_press(|s: &mut S| {
-                    if let Some(state) = s.edit_state_mut() {
-                        state.request_export_close();
-                    }
-                }))
-                .child(export_action_button::<S>(state, t, "Try again"));
+                .child(
+                    button_secondary(t, "Close", Some(Icon::Close), false).on_press(|s: &mut S| {
+                        if let Some(state) = s.edit_state_mut() {
+                            state.request_export_close();
+                        }
+                    }),
+                )
+                .child(export_action_button::<S>(
+                    state,
+                    t,
+                    "Try again",
+                    Icon::Retry,
+                ));
         }
     }
     footer
 }
 
 /// The primary export action, disabled by EXP-03's rules.
-fn export_action_button<S: Host>(state: &State, t: &Theme, label: &str) -> El {
+fn export_action_button<S: Host>(state: &State, t: &Theme, label: &str, icon: Icon) -> El {
     let enabled = state.export_can_start();
-    let mut button = button_primary(t, label, !enabled);
+    let mut button = button_primary(t, label, Some(icon), !enabled);
     if enabled {
         button = button.on_press_tx(|s: &mut S, tx| {
             if let Some(state) = s.edit_state_mut() {
@@ -3437,7 +4082,11 @@ fn export_action_button<S: Host>(state: &State, t: &Theme, label: &str) -> El {
             }
         });
     } else {
-        button = button.help("Enter a file name and load a take");
+        button = button.help(if state.render_job.is_some() {
+            "The take is still processing — wait for it to finish"
+        } else {
+            "Enter a file name and load a take"
+        });
     }
     button
 }
@@ -3447,11 +4096,12 @@ fn export_action_button<S: Host>(state: &State, t: &Theme, label: &str) -> El {
 /// delta asks for; everything else uses the shared controls.
 fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
     let applied = state.has_applied_cleanup();
+    let chip_label = State::model_chip_label();
     let mut chips =
         row()
             .gap(space::SM)
             .items_center()
-            .child(chip(t, ChipTone::Ready, "On device", true));
+            .child(chip(t, ChipTone::Ready, &chip_label, true));
     if applied {
         chips = chips.child(chip(t, ChipTone::Ready, "Applied", true));
     }
@@ -3472,11 +4122,13 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
                 )
                 .child(el().grow(1.0))
                 .child(
-                    button_icon(t, "✕", "Close cleanup", None, false).on_press(|s: &mut S| {
-                        if let Some(state) = s.edit_state_mut() {
-                            state.close_cleanup();
-                        }
-                    }),
+                    button_icon(t, Icon::Close, "Close cleanup", None, false).on_press(
+                        |s: &mut S| {
+                            if let Some(state) = s.edit_state_mut() {
+                                state.close_cleanup();
+                            }
+                        },
+                    ),
                 ),
         )
         .child(chips);
@@ -3518,10 +4170,12 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
             row()
                 .h(28.0)
                 .px(space::SM)
+                .gap(space::XS)
                 .center_y()
                 .radius(radius::SM)
                 .role("button")
                 .label("Remove cleanup")
+                .child(Icon::Delete.el(t.text_muted, 16.0))
                 .child(
                     text("Remove cleanup")
                         .nowrap()
@@ -3536,24 +4190,41 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
                     if let Some(state) = s.edit_state_mut() {
                         state.remove_cleanup(tx.clock());
                         tx.wake_after(Duration::from_secs(6));
+                        tx.wake_after(RENDER_POLL_INTERVAL);
                     }
                 }),
         );
     }
     let cancel = if state.cleanup_applying {
-        button_secondary(t, "Cancel", true)
+        // CLN-10: Cancel discards the pending change without touching the project.
+        button_secondary(t, "Cancel", Some(Icon::Close), false).on_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.cancel_cleanup_apply();
+            }
+        })
     } else {
-        button_secondary(t, "Cancel", false).on_press(|s: &mut S| {
+        button_secondary(t, "Cancel", Some(Icon::Close), false).on_press(|s: &mut S| {
             if let Some(state) = s.edit_state_mut() {
                 state.close_cleanup();
             }
         })
     };
     let apply = if state.cleanup_applying {
-        button_primary(t, "Applying…", true)
+        button_primary(t, "Applying…", Some(Icon::Cleanup), true)
     } else {
         let enabled = state.cleanup_can_apply();
-        let mut button = button_primary(t, "Apply cleanup", !enabled);
+        // CLN-12: a failed worker keeps the sheet open with `Try again`.
+        let label = if state.cleanup_error.is_some() {
+            "Try again"
+        } else {
+            "Apply cleanup"
+        };
+        let icon = if state.cleanup_error.is_some() {
+            Icon::Retry
+        } else {
+            Icon::Check
+        };
+        let mut button = button_primary(t, label, Some(icon), !enabled);
         if enabled {
             button = button.on_press_tx(|s: &mut S, tx| {
                 if let Some(state) = s.edit_state_mut() {
@@ -3563,6 +4234,15 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
         }
         button
     };
+    if let Some(message) = &state.cleanup_error {
+        footer = footer.child(
+            row()
+                .w_full()
+                .role("alert")
+                .label(message)
+                .child(text(message).wrap().font(t.ui(13.0, 400.0)).color(t.error)),
+        );
+    }
     footer = footer.child(
         row()
             .w_full()
@@ -3572,7 +4252,7 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
             .child(apply),
     );
 
-    col()
+    let mut sheet = col()
         .w(CLEANUP_SHEET_WIDTH)
         .padding(space::LG)
         .gap(space::MD)
@@ -3609,8 +4289,12 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
                 .scroll(ScrollSpec::default())
                 .child(rows)
                 .child(cleanup_preview::<S>(state, t)),
-        )
-        .child(footer)
+        );
+    if state.cleanup_applying {
+        // CLN-10: an indeterminate progress line while the apply renders on a worker.
+        sheet = sheet.child(export_progress_bar(t, 0.4));
+    }
+    sheet.child(footer)
 }
 
 /// One 56 pt pass row: the label body expands it (one at a time), the toggle turns it on or off
@@ -3628,21 +4312,30 @@ fn cleanup_row<S: Host>(
     let expanded = state.cleanup_expanded == Some(pass);
     let dim = if on { 1.0 } else { 0.6 };
 
-    let body = col()
+    let chevron = Icon::ChevronDown
+        .el(t.text_muted, 16.0)
+        .rotate(if expanded { std::f32::consts::PI } else { 0.0 });
+    let body = row()
         .grow(1.0)
-        .gap(2.0)
+        .gap(space::XS)
+        .items_center()
         .opacity(dim)
         .role("button")
         .label(format!(
             "{label}, {}",
             if expanded { "expanded" } else { "collapsed" }
         ))
-        .child(text(label).nowrap().font(t.ui(14.0, 500.0)).color(t.text))
+        .child(chevron)
         .child(
-            text(description)
-                .nowrap()
-                .font(t.ui(12.0, 500.0))
-                .color(t.text_muted),
+            col()
+                .gap(2.0)
+                .child(text(label).nowrap().font(t.ui(14.0, 500.0)).color(t.text))
+                .child(
+                    text(description)
+                        .nowrap()
+                        .font(t.ui(12.0, 500.0))
+                        .color(t.text_muted),
+                ),
         )
         .hover_motion(MOTION, MOTION)
         .focusable(true)
@@ -3729,11 +4422,13 @@ fn cleanup_noise_controls<S: Host>(t: &Theme, state: &State) -> El {
                 row()
                     .h(24.0)
                     .px(space::SM)
+                    .gap(space::XS)
                     .center()
                     .radius(radius::SM)
                     .role("button")
                     .label("Reset noise removal")
                     .help("Reset noise removal")
+                    .child(Icon::Retry.el(t.text_muted, 14.0))
                     .child(
                         text("Reset")
                             .nowrap()
@@ -3941,6 +4636,25 @@ fn cleanup_preview<S: Host>(state: &State, t: &Theme) -> El {
         return lane;
     }
 
+    if state.preview_is_processing() && state.cleanup_preview_peaks().is_none() {
+        // CLN-08, D-18: the cleaned side renders on a worker; the lane says so until it lands.
+        lane = lane.child(
+            row()
+                .absolute(space::SM, height - 26.0)
+                .px(space::XS)
+                .radius(radius::SM)
+                .fill(t.surface.alpha(0.75))
+                .role("status")
+                .label("Processing…")
+                .child(
+                    text("Processing…")
+                        .nowrap()
+                        .font(t.mono(12.0, 500.0))
+                        .color(t.text_muted),
+                ),
+        );
+    }
+
     if labels.0 > 0 {
         lane = lane.child(
             text(format!("Original {}%", labels.0))
@@ -4100,7 +4814,7 @@ fn autosave_error_row<S: Host>(t: &Theme, message: &str) -> El {
                 .color(t.error),
         )
         .child(
-            button_secondary(t, "Retry", false).on_press_tx(|s: &mut S, tx| {
+            button_secondary(t, "Retry", Some(Icon::Retry), false).on_press_tx(|s: &mut S, tx| {
                 if let Some(state) = s.edit_state_mut() {
                     state.retry_autosave();
                     tx.wake_after(Duration::from_millis(16));
@@ -4128,11 +4842,13 @@ fn device_error_row<S: Host>(t: &Theme, message: &str) -> El {
                 .font(t.ui(14.0, 400.0))
                 .color(t.error),
         )
-        .child(button_secondary(t, "Dismiss", false).on_press(|s: &mut S| {
-            if let Some(state) = s.edit_state_mut() {
-                state.clear_device_error();
-            }
-        }))
+        .child(
+            button_secondary(t, "Dismiss", Some(Icon::Close), false).on_press(|s: &mut S| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.clear_device_error();
+                }
+            }),
+        )
 }
 
 /// The ruler strip: a tick and `M:SS(.d)` label per step inside the visible window. Pressing or
@@ -4263,6 +4979,7 @@ fn gain_control<S: Host>(state: &State, t: &Theme) -> El {
                         if let Some(message) = state.finish_gain_drag(d.cancelled()) {
                             state.show_toast(message, tx.clock() + TOAST_SECS);
                             tx.wake_after(Duration::from_secs(6));
+                            tx.wake_after(RENDER_POLL_INTERVAL);
                         }
                     }
                 }
@@ -4275,6 +4992,7 @@ fn gain_control<S: Host>(state: &State, t: &Theme) -> El {
                 if let Some(message) = state.commit_gain() {
                     state.show_toast(message, tx.clock() + TOAST_SECS);
                     tx.wake_after(Duration::from_secs(6));
+                    tx.wake_after(RENDER_POLL_INTERVAL);
                 }
             })
             .on_wheel(move |s: &mut S, e, tx| {
@@ -4287,6 +5005,7 @@ fn gain_control<S: Host>(state: &State, t: &Theme) -> El {
                     if let Some(message) = state.commit_gain() {
                         state.show_toast(message, tx.clock() + TOAST_SECS);
                         tx.wake_after(Duration::from_secs(6));
+                        tx.wake_after(RENDER_POLL_INTERVAL);
                     }
                 }
                 true
@@ -4321,24 +5040,11 @@ fn gain_control<S: Host>(state: &State, t: &Theme) -> El {
 fn speaker_button<S: Host>(state: &State, t: &Theme) -> El {
     let muted = state.monitor_muted();
     let color = if muted { t.text_muted } else { t.text };
-    let mut shape = Shape::new().fill(
-        [
-            [0.0, 5.0],
-            [4.0, 5.0],
-            [9.0, 0.0],
-            [9.0, 16.0],
-            [4.0, 11.0],
-            [0.0, 11.0],
-        ],
-        color,
-    );
-    if muted {
-        shape = shape.line([10.0, 3.0], [16.0, 13.0], 2.0, LineCap::Round, t.signal);
+    let icon = if muted {
+        Icon::SpeakerMuted
     } else {
-        shape = shape
-            .stroke([[11.0, 4.5], [12.5, 8.0], [11.0, 11.5]], 1.5, color)
-            .stroke([[13.5, 2.0], [15.5, 8.0], [13.5, 14.0]], 1.5, color);
-    }
+        Icon::Speaker
+    };
     el().size(28.0, 28.0)
         .radius(radius::SM)
         .center()
@@ -4357,7 +5063,7 @@ fn speaker_button<S: Host>(state: &State, t: &Theme) -> El {
         })
         .help("Mute monitor")
         .help_keys(["M"])
-        .child(canvas(shape).size(18.0, 16.0))
+        .child(icon.el(color, 16.0))
         .on_press(|s: &mut S| {
             if let Some(state) = s.edit_state_mut() {
                 state.toggle_monitor();
@@ -4367,16 +5073,7 @@ fn speaker_button<S: Host>(state: &State, t: &Theme) -> El {
 
 /// The ink play/pause control (design: ink fill, paper glyph).
 fn play_button<S: Host>(t: &Theme, playing: bool) -> El {
-    let glyph = if playing {
-        canvas(
-            Shape::new()
-                .rect([0.0, 0.0, 4.0, 16.0], t.canvas)
-                .rect([9.0, 0.0, 4.0, 16.0], t.canvas),
-        )
-        .size(13.0, 16.0)
-    } else {
-        canvas(Shape::new().fill([[0.0, 0.0], [13.0, 8.0], [0.0, 16.0]], t.canvas)).size(13.0, 16.0)
-    };
+    let icon = if playing { Icon::Pause } else { Icon::Play };
 
     el().size(40.0, 40.0)
         .radius(radius::SM)
@@ -4392,7 +5089,7 @@ fn play_button<S: Host>(t: &Theme, playing: bool) -> El {
         .label(if playing { "Pause" } else { "Play" })
         .help(if playing { "Pause" } else { "Play" })
         .help_keys(["Space"])
-        .child(glyph)
+        .child(icon.el(t.canvas, 18.0))
         .on_press(|s: &mut S| {
             if let Some(state) = s.edit_state_mut() {
                 state.toggle();
@@ -4433,7 +5130,10 @@ fn error_body<S: Host>(state: &State, t: &Theme, message: &str) -> El {
                 .font(t.mono(12.0, 500.0))
                 .color(t.text_muted),
         )
-        .child(button_secondary(t, "Back to Record", false).on_press(|s: &mut S| s.leave_edit()))
+        .child(
+            button_secondary(t, "Back to Record", Some(Icon::Mic), false)
+                .on_press(|s: &mut S| s.leave_edit()),
+        )
 }
 
 // --- Pure helpers (unit tested without a device) -------------------------------------------
@@ -4587,6 +5287,144 @@ fn unique_export_path(dir: &Path, file_name: &str) -> PathBuf {
     first
 }
 
+/// Render `project` on the calling thread: the edit list, mono peaks and the cached take (D-18).
+/// Wrapped in `catch_unwind` so a panic becomes an error rather than killing the worker silently.
+/// The project comes back too, so an opening worker can hand it to the Edit state without a clone.
+fn render_project(project: Project) -> Result<(RenderedTake, Project), String> {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let rendered = project.render();
+        let mono = mono_samples(&rendered);
+        let take = RenderedTake {
+            peaks: Peaks::build(mono.as_ref(), rendered.sample_rate),
+            sample_rate: rendered.sample_rate,
+            channels: rendered.channels,
+            duration_secs: rendered.duration_secs(),
+            rendered: Arc::new(rendered),
+        };
+        (take, project)
+    }));
+    result.map_err(|payload| format!("Render worker panicked: {}", panic_payload_text(payload)))
+}
+
+/// Start a D-18 render worker over `project`. The UI thread polls `finished` and takes the result;
+/// it never joins, so a superseded job can finish quietly. A cancelled job may still run its render
+/// (the DSP cannot be interrupted), but its outcome is ignored.
+fn spawn_render(project: Project) -> Arc<RenderShared> {
+    let shared = Arc::new(RenderShared::new());
+    let worker = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let result = if worker.cancel.load(Ordering::Relaxed) {
+            Err(String::from("render cancelled"))
+        } else {
+            // The edit refresh already owns its project; only the rendered take crosses back.
+            render_project(project).map(|(take, _)| take)
+        };
+        *worker
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+        worker.finished.store(true, Ordering::Release);
+    });
+    shared
+}
+
+/// Start an opening worker: read the take or project, render the edit list and build the peaks, all
+/// off the UI thread (D-18). The window paints the opening page while it runs.
+fn spawn_opening(path: PathBuf, project_file: Option<PathBuf>, silent: bool) -> Arc<OpenShared> {
+    let shared = Arc::new(OpenShared::new());
+    let worker = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let result = open_take(path, project_file, silent);
+        *worker
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+        worker.finished.store(true, Ordering::Release);
+    });
+    shared
+}
+
+/// Load and render one take on the opening worker, mirroring the five outcomes of the old
+/// synchronous open (D-18): a ready take, a WAV with a corrupt-project notice, an unreadable WAV
+/// (an inline error State), a project-file load error, or an I/O read failure (also an inline
+/// error State).
+fn open_take(path: PathBuf, project_file: Option<PathBuf>, silent: bool) -> Result<Opened, String> {
+    match project_file {
+        Some(project_file) => {
+            let (project, source) =
+                Project::load(&project_file).map_err(|error| error.to_string())?;
+            let (take, project) = render_project(project)?;
+            Ok(Opened::Take(OpenedTake {
+                path: source,
+                project_file,
+                project,
+                take,
+                fresh_take: false,
+                silent,
+                notice: None,
+            }))
+        }
+        None => {
+            // The cheap exists() check runs on the worker, so `begin` itself never touches disk.
+            let target = autosave::project_path_for_take(&path);
+            if !target.exists() {
+                return Ok(open_wav(path, target, None, silent));
+            }
+            match Project::load(&target) {
+                Ok((project, source)) => {
+                    let (take, project) = render_project(project)?;
+                    Ok(Opened::Take(OpenedTake {
+                        path: source,
+                        project_file: target,
+                        project,
+                        take,
+                        fresh_take: false,
+                        silent,
+                        notice: None,
+                    }))
+                }
+                Err(error) => {
+                    let notice = format!("Could not load {}: {error}", target.display());
+                    Ok(open_wav(path, target, Some(notice), silent))
+                }
+            }
+        }
+    }
+}
+
+/// Read a WAV and render it on the opening worker. A `notice` means a corrupt adjacent project was
+/// skipped; the WAV then opens without a pending autosave so it is not overwritten (MOD-04).
+fn open_wav(path: PathBuf, project_file: PathBuf, notice: Option<String>, silent: bool) -> Opened {
+    let fresh_take = notice.is_none();
+    match read_wav(&path) {
+        Ok(wav) => match render_project(Project::new(wav)) {
+            Ok((take, project)) => Opened::Take(OpenedTake {
+                path,
+                project_file,
+                project,
+                take,
+                fresh_take,
+                silent,
+                notice,
+            }),
+            Err(message) => Opened::Unopened(UnopenedTake {
+                path,
+                project_file,
+                message,
+                silent,
+                notice,
+            }),
+        },
+        Err(error) => Opened::Unopened(UnopenedTake {
+            path,
+            project_file,
+            message: error.to_string(),
+            silent,
+            notice,
+        }),
+    }
+}
+
 /// Start the export worker over the editor's cached render. The worker only encodes; the
 /// samples were rendered when the edit list last changed, so Cancel is live from the first
 /// block and nothing heavy runs before the encoder's first cancellation check.
@@ -4625,12 +5463,16 @@ fn caught_outcome(
 
 /// The real message from a caught panic payload (`&str`, `String`, or an unknown type).
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    let detail = payload
+    format!("Export worker panicked: {}", panic_payload_text(payload))
+}
+
+/// The human-readable part of a caught panic payload, without the worker's name.
+fn panic_payload_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
         .downcast_ref::<&str>()
         .map(|text| (*text).to_owned())
         .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic payload".to_owned());
-    format!("Export worker panicked: {detail}")
+        .unwrap_or_else(|| "unknown panic payload".to_owned())
 }
 
 /// Remove `<name>.<ext>.part` files left by a killed process. Only the export folder is swept,
@@ -4852,15 +5694,15 @@ impl EditAction {
         }
     }
 
-    /// The compact toolbar glyph.
-    pub fn glyph(self) -> &'static str {
+    /// The toolbar icon, drawn by `icons.rs`.
+    pub fn icon(self) -> Icon {
         match self {
-            Self::Trim => "✂",
-            Self::FadeIn => "In",
-            Self::FadeOut => "Out",
-            Self::Normalize => "N",
-            Self::Delete => "Del",
-            Self::Silence => "Sil",
+            Self::Trim => Icon::Trim,
+            Self::FadeIn => Icon::FadeIn,
+            Self::FadeOut => Icon::FadeOut,
+            Self::Normalize => Icon::Normalize,
+            Self::Delete => Icon::Delete,
+            Self::Silence => Icon::Silence,
         }
     }
 
@@ -5910,6 +6752,95 @@ mod tests {
         assert_eq!(state.duration_secs, 0.0);
     }
 
+    // --- D-18: opening a take off the UI thread --------------------------------------------
+
+    #[test]
+    fn opening_a_take_returns_immediately_and_settles_to_edit() {
+        // A 90 s 48 kHz take is large enough that a synchronous open would visibly stall the window.
+        let (path, _) = write_test_take(vec![0.1; 48_000 * 90], 48_000, "opening-background");
+        let _ = std::fs::remove_file(path.with_extension("aura"));
+
+        let started = Instant::now();
+        let mut opening = Opening::begin(&path, true);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "Opening::begin must not block the window; it took {elapsed:?}"
+        );
+        assert!(
+            opening.poll().is_none(),
+            "the worker is still rendering right after begin"
+        );
+        assert_eq!(
+            opening.file_name(),
+            path.file_name().unwrap().to_string_lossy(),
+            "the opening page shows the take's file name"
+        );
+
+        let state = match opening.settle() {
+            Some(Ok(state)) => state,
+            Some(Err(error)) => panic!("the take must open: {error}"),
+            None => panic!("the opening must settle"),
+        };
+        assert_eq!(state.sample_rate, 48_000);
+        assert!(
+            (state.duration_secs - 90.0).abs() < 0.01,
+            "the whole take is loaded, got {} s",
+            state.duration_secs
+        );
+        assert!(state.peaks().is_some(), "peaks were built on the worker");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_corrupt_project_still_opens_the_wav_with_a_notice() {
+        let (path, _) = write_test_take(vec![0.1; 8_000], 8_000, "corrupt-opening");
+        let target = path.with_extension("aura");
+        std::fs::write(&target, b"not a project").expect("write the corrupt project");
+
+        let mut opening = Opening::begin(&path, true);
+        let state = match opening.settle() {
+            Some(Ok(state)) => state,
+            Some(Err(error)) => panic!("a corrupt project still opens the WAV: {error}"),
+            None => panic!("the opening must settle"),
+        };
+        assert!(
+            state
+                .notice()
+                .is_some_and(|note| note.contains("Could not load")),
+            "the real load error is shown inline"
+        );
+        assert_eq!(state.project_edits_len(), 0, "the WAV opens with no edits");
+        assert!(state.loaded.is_ok(), "the WAV itself still opens");
+
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_missing_source_is_an_error_state() {
+        let path = std::env::temp_dir().join(format!(
+            "aura-ui-opening-missing-{}.wav",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("aura"));
+
+        let mut opening = Opening::begin(&path, true);
+        let state = match opening.settle() {
+            Some(Ok(state)) => state,
+            Some(Err(error)) => panic!("a missing take is an inline error, not a shell error: {error}"),
+            None => panic!("the opening must settle"),
+        };
+        let message = match &state.loaded {
+            Err(message) => message,
+            Ok(_) => panic!("a missing file must not load"),
+        };
+        assert!(!message.is_empty(), "the real message is kept");
+        assert_eq!(state.duration_secs, 0.0);
+    }
+
     #[test]
     fn selection_normalizes_right_to_left_and_clamps_to_the_take() {
         let right_to_left = Selection::new(700, 300, 1_000);
@@ -6308,6 +7239,7 @@ mod tests {
 
         let message = state.trim().expect("a selection trims");
         assert_eq!(message, "Trimmed 16.2 s");
+        state.settle_render();
 
         assert!(state.selection.is_none(), "EDT-12 clears the selection");
         assert_eq!(state.position_frames(), 0, "EDT-12 moves the playhead to 0");
@@ -6320,6 +7252,7 @@ mod tests {
         let trimmed = rendered_samples(&state);
 
         assert!(state.undo_step());
+        state.settle_render();
         assert!((state.duration_secs - 30.0).abs() < 1e-9);
         assert_eq!(state.take_frames(), 8_000 * 30);
         assert_eq!(
@@ -6329,6 +7262,7 @@ mod tests {
         );
 
         assert!(state.redo_step());
+        state.settle_render();
         assert_eq!(rendered_samples(&state), trimmed, "redo restores the trim");
         assert!((state.duration_secs - 16.2).abs() < 1e-9);
         assert!(!state.can_redo());
@@ -6354,10 +7288,12 @@ mod tests {
         state.selection = Some(Selection::new(4_000, 8_000, total));
         let message = state.apply_action(EditAction::Delete).expect("delete runs");
         assert_eq!(message, "Deleted 0.5 s");
+        state.settle_render();
         assert_eq!(state.take_frames(), total - 4_000, "Delete removes time");
         assert!(state.selection.is_none());
 
         assert!(state.undo_step());
+        state.settle_render();
         assert_eq!(state.take_frames(), total);
         assert_eq!(rendered_samples(&state), original, "delete undo is exact");
 
@@ -6366,6 +7302,7 @@ mod tests {
             .apply_action(EditAction::Silence)
             .expect("silence runs");
         assert_eq!(message, "Silenced 0.5 s");
+        state.settle_render();
         assert_eq!(state.take_frames(), total, "Silence keeps time");
         assert_eq!(
             state.selection,
@@ -6423,12 +7360,15 @@ mod tests {
         );
 
         assert!(state.undo_step());
+        state.settle_render();
         assert_eq!(rendered_samples(&state), original, "gain undo is exact");
         assert_eq!(state.gain_db, 0.0, "the whole-take readout returns to 0");
         assert!(state.redo_step());
+        state.settle_render();
         assert_eq!(rendered_samples(&state), gained, "gain redo is exact");
         assert_eq!(state.gain_db, 6.0);
         assert!(state.undo_step());
+        state.settle_render();
 
         // A selection scopes the same edit, and the readout follows the range.
         state.selection = Some(Selection::new(0, 4_000, total));
@@ -6493,6 +7433,7 @@ mod tests {
 
         let message = state.apply_action(EditAction::Delete).expect("delete runs");
         assert_eq!(message, "Deleted 1.0 s");
+        state.settle_render();
         assert_eq!(state.take_frames(), 0);
         assert_eq!(state.duration_secs, 0.0);
         assert_eq!(state.position_frames(), 0);
@@ -6504,6 +7445,7 @@ mod tests {
         );
 
         assert!(state.undo_step(), "an empty take is still undoable");
+        state.settle_render();
         assert_eq!(state.take_frames(), total);
         assert_eq!(
             rendered_samples(&state),
@@ -6523,6 +7465,7 @@ mod tests {
         state
             .apply_action(EditAction::Silence)
             .expect("silence runs");
+        state.settle_render();
 
         assert!(state.take_version > version, "the memo key changes");
         assert_eq!(state.take_frames(), 8_000, "silence keeps the length");
@@ -6609,6 +7552,7 @@ mod tests {
         state
             .apply_action(EditAction::Delete)
             .expect("delete everything");
+        state.settle_render();
         assert_eq!(state.take_frames(), 0);
 
         for action in [
@@ -6636,6 +7580,7 @@ mod tests {
         assert_eq!(state.selection_readout(), None);
 
         assert!(state.undo_step());
+        state.settle_render();
         assert_eq!(state.take_frames(), total);
 
         let _ = std::fs::remove_file(&path);
@@ -6780,7 +7725,8 @@ mod tests {
         state.cleanup_draft.noise_db = -22.0;
         assert!(state.cleanup_can_apply());
         let proposed = state.cleanup_draft.to_settings();
-        state.apply_cleanup_now(0.0);
+        state.start_cleanup_apply(0.0);
+        state.settle_render();
 
         assert!(!state.cleanup_open, "apply closes the sheet");
         assert!(state.has_applied_cleanup());
@@ -6796,6 +7742,7 @@ mod tests {
         assert!(!state.cleanup_can_apply(), "reopening is unchanged");
 
         assert!(state.undo_step());
+        state.settle_render();
         assert!(!state.has_applied_cleanup(), "Undo removes the cleanup");
         state.open_cleanup();
         assert_eq!(state.cleanup_draft, CleanupDraft::default());
@@ -6810,7 +7757,8 @@ mod tests {
         state.cleanup_draft.deess_on = true;
         state.cleanup_draft.deess_amount = 55.0;
         let proposed = state.cleanup_draft.to_settings();
-        state.apply_cleanup_now(0.0);
+        state.start_cleanup_apply(0.0);
+        state.settle_render();
         assert!(state.has_applied_cleanup());
 
         state.remove_cleanup(1.0);
@@ -6821,6 +7769,7 @@ mod tests {
         );
 
         assert!(state.undo_step());
+        state.settle_render();
         assert!(state.has_applied_cleanup(), "Undo restores the cleanup");
         assert_eq!(state.applied_cleanup(), proposed);
 
@@ -6832,6 +7781,7 @@ mod tests {
         let (mut state, path) = edit_state(vec![0.1; 8_000], 8_000, "preview-cache");
         state.open_cleanup();
         state.cleanup_draft.noise_on = true;
+        state.settle_render();
         let first = state.cleanup_preview_peaks().expect("cleaned peaks");
         assert_eq!(
             state
@@ -6851,6 +7801,7 @@ mod tests {
             }],
             KEEP_VIEW,
         );
+        state.settle_render();
         let second = state.cleanup_preview_peaks().expect("rebuilt peaks");
         assert!(!Rc::ptr_eq(&first, &second), "a new take invalidates it");
         assert_eq!(
@@ -6865,6 +7816,7 @@ mod tests {
         );
 
         assert!(state.undo_step());
+        state.settle_render();
         let third = state.cleanup_preview_peaks().expect("peaks after undo");
         assert!(!Rc::ptr_eq(&second, &third), "undo invalidates it too");
 
@@ -6876,7 +7828,8 @@ mod tests {
         let (mut state, path) = edit_state(vec![0.2; 4_000], 8_000, "cleanup-noop");
         state.open_cleanup();
         state.cleanup_draft.hum_on = true;
-        state.apply_cleanup_now(0.0);
+        state.start_cleanup_apply(0.0);
+        state.settle_render();
 
         state.open_cleanup();
         assert!(
@@ -6884,7 +7837,7 @@ mod tests {
             "reopening shows the applied settings as unchanged"
         );
         state.toast = None;
-        state.apply_cleanup_now(1.0);
+        state.start_cleanup_apply(1.0);
         assert!(
             state.cleanup_open,
             "an unchanged Apply keeps the sheet open"
@@ -6903,6 +7856,168 @@ mod tests {
             1,
             "still exactly one cleanup operation"
         );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // --- D-18: long renders on workers -----------------------------------------------------
+
+    #[test]
+    fn poll_stays_fast_while_a_long_render_runs() {
+        // A 90 s 48 kHz take with seeded noise, committed whole, so the re-render is real work.
+        let samples: Vec<f32> = (0..48_000usize * 90)
+            .map(|index| {
+                let tone = (index as f32 * 0.013).sin() * 0.3;
+                let noise =
+                    ((index.wrapping_mul(2_654_435_761) % 1000) as f32 / 1000.0 - 0.5) * 0.04;
+                tone + noise
+            })
+            .collect();
+        let (path, _wav) = write_test_take(samples, 48_000, "poll-fast");
+        let mut state = State::open(&path, true);
+        let before = state.take_version;
+
+        state
+            .apply_action(EditAction::Normalize)
+            .expect("normalize commits");
+        assert_eq!(
+            state.processing_label(),
+            Some("Processing…"),
+            "a refresh job is pending"
+        );
+
+        let mut tx = Tx::default();
+        let now = tx.clock();
+        let start = Instant::now();
+        let _ = poll(&mut state, now, &mut tx);
+        let elapsed = start.elapsed();
+        eprintln!("poll_stays_fast_while_a_long_render_runs: one poll took {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "one poll must return fast while the render runs, took {elapsed:?}"
+        );
+
+        state.settle_render();
+        assert_eq!(state.processing_label(), None, "the render settled");
+        assert!(
+            state.take_version > before,
+            "the settled render bumped the take version"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cleanup_apply_can_be_cancelled_without_touching_the_project() {
+        let (mut state, path) = edit_state(vec![0.2; 4_000], 8_000, "cancel-apply");
+        state.open_cleanup();
+        state.cleanup_draft.noise_on = true;
+
+        let mut tx = Tx::default();
+        state.request_cleanup_apply(&mut tx);
+        assert!(state.cleanup_open, "the sheet stays open while applying");
+        assert!(
+            !state.has_applied_cleanup(),
+            "Apply no longer mutates the project up front"
+        );
+
+        state.cancel_cleanup_apply();
+        state.settle_render();
+        assert!(
+            !state.has_applied_cleanup(),
+            "Cancel leaves the project untouched"
+        );
+        assert!(state.cleanup_open, "Cancel leaves the sheet open");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_chip_names_the_model_version_and_size() {
+        let label = State::model_chip_label();
+        assert!(label.contains("RNNoise"), "the model name is in the chip");
+        assert!(label.contains("0.5.2"), "the version is in the chip");
+        assert!(label.contains("85 KB"), "the size is whole KB, got {label}");
+    }
+
+    #[test]
+    fn the_preview_is_rendered_on_a_worker() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000], 8_000, "preview-worker");
+        state.open_cleanup();
+        state.cleanup_draft.noise_on = true;
+        let settings = state.cleanup_draft.to_settings();
+
+        let mut tx = Tx::default();
+        let _ = poll(&mut state, 0.0, &mut tx);
+        assert!(
+            state.cleanup_preview_peaks().is_none(),
+            "the preview is not rendered synchronously"
+        );
+        assert!(
+            state.processing_label() == Some("Processing…") || state.render_job.is_some(),
+            "the preview runs on a worker"
+        );
+
+        state.settle_render();
+        let cached = state.cleanup_preview_peaks().expect("cached cleaned peaks");
+        let mut preview = state.loaded.as_ref().expect("take").project.clone();
+        preview.set_cleanup(settings);
+        let rendered = preview.render();
+        let expected = Peaks::build(mono_samples(&rendered).as_ref(), rendered.sample_rate);
+        assert_eq!(
+            cached.frames(),
+            expected.frames(),
+            "the worker's peaks cover the same take"
+        );
+        assert_eq!(
+            cached.columns(0, expected.frames(), 8),
+            expected.columns(0, expected.frames(), 8),
+            "the worker's peaks match a synchronous render"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn finalize_adopts_the_worker_render_without_rendering_again() {
+        let (mut state, path) = edit_state(vec![0.3; 8_000], 8_000, "adopt-render");
+        let before = state.take_version;
+        state.selection = None;
+        state
+            .apply_action(EditAction::Normalize)
+            .expect("normalize commits");
+        state.settle_render();
+        assert_eq!(state.processing_label(), None, "the render settled");
+        assert!(state.take_version > before);
+
+        // Playback must hold the very same `Arc<Wav>` the worker rendered, not a fresh render:
+        // the sample buffer pointer is identical to the installed render's.
+        let (rendered_ptr, rendered_len) = {
+            let loaded = state.loaded.as_ref().expect("take");
+            let Playback::Silent(player) = &loaded.playback else {
+                panic!("a headless take stays on the silent player");
+            };
+            assert_eq!(
+                player.preview().samples().as_ptr(),
+                loaded.rendered.samples.as_ptr(),
+                "the player adopted the worker's render instead of re-rendering"
+            );
+            assert_eq!(player.preview().frames(), loaded.rendered.frames());
+            (
+                loaded.rendered.samples.as_ptr(),
+                loaded.rendered.samples.len(),
+            )
+        };
+
+        // A second settle finds nothing to install and leaves the render in place.
+        state.settle_render();
+        let loaded = state.loaded.as_ref().expect("take");
+        assert_eq!(
+            loaded.rendered.samples.as_ptr(),
+            rendered_ptr,
+            "settling again did not swap the render"
+        );
+        assert_eq!(loaded.rendered.samples.len(), rendered_len);
 
         let _ = std::fs::remove_file(&path);
     }

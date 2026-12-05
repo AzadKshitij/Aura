@@ -5,9 +5,11 @@ use std::time::Duration;
 use rune::{Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 
 use crate::components::{
-    ChipTone, SliderSpec, button_icon, button_primary, button_secondary, button_with_icon, chip,
-    input_field, popover, segmented, sheet, slider, title_bar, toast, toggle, tooltip,
+    ChipTone, SliderSpec, button_compact, button_icon, button_primary, button_secondary,
+    button_with_icon, chip, input_field, popover, segmented, sheet, slider, title_bar, toast,
+    toggle, tooltip,
 };
+use crate::icons::Icon;
 use crate::theme::{MOTION, Theme, initial_dark, space};
 
 /// State for the gallery window.
@@ -99,22 +101,32 @@ fn noise_range(display: &str, disabled: bool) -> SliderSpec<'_> {
 }
 
 fn buttons_section(t: &Theme) -> El {
-    let fire = button_primary(t, "Fire toast", false).on_press_tx(|s: &mut State, tx: &mut Tx| {
-        s.toast_until = tx.clock() + 6.0;
-        s.toast_message = "Cleanup applied";
-        tx.wake_after(Duration::from_secs(6));
-    });
+    let fire = button_primary(t, "Fire toast", Some(Icon::Check), false).on_press_tx(
+        |s: &mut State, tx: &mut Tx| {
+            s.toast_until = tx.clock() + 6.0;
+            s.toast_message = "Cleanup applied";
+            tx.wake_after(Duration::from_secs(6));
+        },
+    );
 
     let primary = specimen_row(
         t,
         vec![
             specimen(t, "Default · fires a toast", fire),
-            specimen(t, "Disabled", button_primary(t, "Fire toast", true)),
-            specimen(t, "Focus", focus(t, button_primary(t, "Fire toast", false))),
+            specimen(
+                t,
+                "Disabled",
+                button_primary(t, "Fire toast", Some(Icon::Check), true),
+            ),
+            specimen(
+                t,
+                "Focus",
+                focus(t, button_primary(t, "Fire toast", Some(Icon::Check), false)),
+            ),
             specimen(
                 t,
                 "Active",
-                button_primary(t, "Fire toast", false).fill(t.signal_hover),
+                button_primary(t, "Fire toast", Some(Icon::Check), false).fill(t.signal_hover),
             ),
         ],
     );
@@ -122,13 +134,25 @@ fn buttons_section(t: &Theme) -> El {
     let secondary = specimen_row(
         t,
         vec![
-            specimen(t, "Default", button_secondary(t, "Preview", false)),
-            specimen(t, "Disabled", button_secondary(t, "Preview", true)),
-            specimen(t, "Focus", focus(t, button_secondary(t, "Preview", false))),
+            specimen(
+                t,
+                "Default",
+                button_secondary(t, "Preview", Some(Icon::Play), false),
+            ),
+            specimen(
+                t,
+                "Disabled",
+                button_secondary(t, "Preview", Some(Icon::Play), true),
+            ),
+            specimen(
+                t,
+                "Focus",
+                focus(t, button_secondary(t, "Preview", Some(Icon::Play), false)),
+            ),
             specimen(
                 t,
                 "Active",
-                button_secondary(t, "Preview", false).fill(t.surface_subtle),
+                button_secondary(t, "Preview", Some(Icon::Play), false).fill(t.surface_subtle),
             ),
         ],
     );
@@ -139,18 +163,22 @@ fn buttons_section(t: &Theme) -> El {
             specimen(
                 t,
                 "Default · tooltip + label",
-                button_icon(t, "?", "Help", Some("F1"), false),
+                button_icon(t, Icon::Mic, "Microphone", Some("F1"), false),
             ),
-            specimen(t, "Disabled", button_icon(t, "?", "Help", None, true)),
+            specimen(
+                t,
+                "Disabled",
+                button_icon(t, Icon::Mic, "Microphone", None, true),
+            ),
             specimen(
                 t,
                 "Focus",
-                focus(t, button_icon(t, "?", "Help", None, false)),
+                focus(t, button_icon(t, Icon::Mic, "Microphone", None, false)),
             ),
             specimen(
                 t,
                 "Active",
-                button_icon(t, "?", "Help", None, false).fill(t.surface_subtle),
+                button_icon(t, Icon::Mic, "Microphone", None, false).fill(t.surface_subtle),
             ),
         ],
     );
@@ -158,17 +186,46 @@ fn buttons_section(t: &Theme) -> El {
     let with_icon = specimen_row(
         t,
         vec![
-            specimen(t, "Default", button_with_icon(t, "+", "Add track", false)),
-            specimen(t, "Disabled", button_with_icon(t, "+", "Add track", true)),
+            specimen(
+                t,
+                "Default",
+                button_with_icon(t, Icon::Plus, "Add track", false),
+            ),
+            specimen(
+                t,
+                "Disabled",
+                button_with_icon(t, Icon::Plus, "Add track", true),
+            ),
             specimen(
                 t,
                 "Focus",
-                focus(t, button_with_icon(t, "+", "Add track", false)),
+                focus(t, button_with_icon(t, Icon::Plus, "Add track", false)),
             ),
             specimen(
                 t,
                 "Active",
-                button_with_icon(t, "+", "Add track", false).fill(t.surface_subtle),
+                button_with_icon(t, Icon::Plus, "Add track", false).fill(t.surface_subtle),
+            ),
+        ],
+    );
+
+    let compact = specimen_row(
+        t,
+        vec![
+            specimen(
+                t,
+                "Compact · icon + word",
+                button_compact(t, Icon::Trim, Some("Trim"), "Trim", Some("T"), false),
+            ),
+            specimen(
+                t,
+                "Compact · icon only",
+                button_compact(t, Icon::Trim, None, "Trim", Some("T"), false),
+            ),
+            specimen(
+                t,
+                "Compact · disabled",
+                button_compact(t, Icon::Trim, Some("Trim"), "Trim", Some("T"), true),
             ),
         ],
     );
@@ -181,8 +238,23 @@ fn buttons_section(t: &Theme) -> El {
             .child(primary)
             .child(secondary)
             .child(icons)
-            .child(with_icon),
+            .child(with_icon)
+            .child(compact),
     )
+}
+
+/// The whole icon set: each drawing at 16 pt with the theme's ink, so the gallery proves the
+/// shapes as well as the components that carry them.
+fn icons_section(t: &Theme) -> El {
+    let mut rows = col().w_full().gap(space::MD);
+    for chunk in Icon::ALL.chunks(7) {
+        let mut line = row().items_center().gap(space::XL);
+        for &icon in chunk {
+            line = line.child(specimen(t, icon.name(), icon.el(t.text, 16.0)));
+        }
+        rows = rows.child(line);
+    }
+    section(t, "Icons", rows)
 }
 
 fn inputs_section(t: &Theme, s: &State) -> El {
@@ -424,16 +496,18 @@ fn controls_section(t: &Theme, s: &State) -> El {
     )
 }
 
-fn menu_row(t: &Theme, label: &str) -> El {
+fn menu_row(t: &Theme, icon: Icon, label: &str) -> El {
     row()
         .h(32.0)
         .px(space::SM)
+        .gap(space::XS)
         .radius(6.0)
         .items_center()
         .hover_fill(t.surface_subtle)
         .hover_motion(MOTION, MOTION)
         .role("menuitem")
         .label(label)
+        .child(icon.el(t.text, 16.0))
         .child(text(label).nowrap().font(t.ui(14.0, 400.0)).color(t.text))
 }
 
@@ -449,8 +523,8 @@ fn surfaces_section(t: &Theme) -> El {
         .child(
             row()
                 .gap(space::SM)
-                .child(button_secondary(t, "Cancel", false))
-                .child(button_primary(t, "Apply cleanup", false)),
+                .child(button_secondary(t, "Cancel", Some(Icon::Close), false))
+                .child(button_primary(t, "Apply cleanup", Some(Icon::Check), false)),
         );
 
     let sheet = sheet(t, "Cleanup", 360.0, sheet_body, true);
@@ -474,9 +548,9 @@ fn surfaces_section(t: &Theme) -> El {
                 t,
                 col()
                     .gap(2.0)
-                    .child(menu_row(t, "Rename"))
-                    .child(menu_row(t, "Duplicate"))
-                    .child(menu_row(t, "Export…")),
+                    .child(menu_row(t, Icon::File, "Rename"))
+                    .child(menu_row(t, Icon::Plus, "Duplicate"))
+                    .child(menu_row(t, Icon::Export, "Export…")),
             )
             .w(240.0),
         ));
@@ -545,6 +619,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .padding(space::XL)
         .gap(space::SECTION)
         .child(buttons_section(&t))
+        .child(icons_section(&t))
         .child(inputs_section(&t, s))
         .child(controls_section(&t, s))
         .child(surfaces_section(&t))

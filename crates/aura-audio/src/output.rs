@@ -51,6 +51,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use aura_doc::Project;
+use aura_io::Wav;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize};
 
@@ -621,6 +622,16 @@ impl Output {
         sync_player(&self.player, project)
     }
 
+    /// Adopt an already-rendered take into the shared player without rendering (D-18).
+    ///
+    /// Takes the same lock as [`Output::sync`] and behaves the same afterwards: the transport is
+    /// rebuilt paused at the old position, clamped to the new length. Returns whether the adopted
+    /// audio differs from the cache. The caller guarantees `rendered` is `project`'s render and
+    /// that the project's sample rate still matches the negotiated device rate.
+    pub fn adopt(&self, project: &Project, rendered: Arc<Wav>) -> bool {
+        adopt_player(&self.player, project, rendered)
+    }
+
     /// Start playback from the current position (EDT-21).
     pub fn play(&self) {
         self.run(Command::Play);
@@ -704,6 +715,12 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// without a device.
 fn sync_player(shared: &Mutex<Player>, project: &Project) -> bool {
     lock_recover(shared).sync(project)
+}
+
+/// Adopt a pre-rendered take into the shared player (see [`Output::adopt`]),
+/// testable without a device.
+fn adopt_player(shared: &Mutex<Player>, project: &Project, rendered: Arc<Wav>) -> bool {
+    lock_recover(shared).adopt(project, rendered)
 }
 
 impl Drop for Output {
@@ -1079,6 +1096,62 @@ mod tests {
             dst,
             [3.0, 3.0, 4.0, 4.0],
             "the callback plays the refreshed samples"
+        );
+    }
+
+    #[test]
+    fn output_adopt_refreshes_the_shared_player() {
+        let mut project = Project::new(Wav {
+            sample_rate: RATE,
+            channels: 1,
+            samples: vec![1.0, 2.0, 3.0, 4.0],
+        });
+        let mut player = Player::new(&project);
+        player.transport_mut().seek_frames(3);
+        let shared = Mutex::new(player);
+
+        let same = Arc::clone(shared.lock().unwrap().preview().wav());
+        assert!(
+            !adopt_player(&shared, &project, same),
+            "adopting the same render settles"
+        );
+
+        project.push(Edit::Delete {
+            range: Range::new(0, 2),
+        });
+        // Deliberately unlike `project.render()`: keeping these proves no render happened.
+        let marked = Arc::new(Wav {
+            sample_rate: RATE,
+            channels: 1,
+            samples: vec![7.0, 8.0],
+        });
+        assert!(
+            adopt_player(&shared, &project, marked),
+            "a different render refreshes the cache"
+        );
+        {
+            let player = shared.lock().unwrap();
+            assert_eq!(
+                player.preview().samples(),
+                [7.0, 8.0],
+                "the adopted samples are kept, not re-rendered"
+            );
+            assert_eq!(player.preview().frames(), 2);
+            assert_eq!(
+                player.transport().position_frames(),
+                2,
+                "the position is kept and clamped to the shorter take"
+            );
+        }
+
+        let mut scratch = [0.0; 16];
+        let mut dst = [0.0; 4];
+        shared.lock().unwrap().transport_mut().play();
+        render_into(&shared, &mut scratch, &mut dst, 1, 2, MONITOR_UNITY);
+        assert_eq!(
+            dst,
+            [7.0, 7.0, 8.0, 8.0],
+            "the callback plays the adopted samples"
         );
     }
 }

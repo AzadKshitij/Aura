@@ -12,16 +12,21 @@
 //! is immutable in [`Project`], so a new take with an identical shape is
 //! deliberately treated as unchanged; call [`Preview::refresh`] when the take
 //! itself is replaced.
+//!
+//! The rendered take is held behind an [`Arc`], so a caller that already rendered
+//! it on a worker can hand it over with [`Preview::adopt`] without a second render
+//! or a sample copy (D-18).
+
+use std::sync::Arc;
 
 use aura_doc::{Edit, Project};
+use aura_io::Wav;
 
 /// A rendered, interleaved snapshot of a project's current audio.
 #[derive(Debug, Clone)]
 pub struct Preview {
-    samples: Vec<f32>,
-    sample_rate: u32,
-    channels: u16,
-    frames: usize,
+    /// The rendered take. Shared, so adopting a worker's render is an `Arc` clone.
+    wav: Arc<Wav>,
     /// Frame count of the source take at refresh time; part of the cache key.
     source_frames: usize,
     edits: Vec<Edit>,
@@ -30,63 +35,79 @@ pub struct Preview {
 impl Preview {
     /// Render `project` once and cache the result.
     pub fn new(project: &Project) -> Self {
-        let mut preview = Self {
-            samples: Vec::new(),
-            sample_rate: 0,
-            channels: 0,
-            frames: 0,
-            source_frames: 0,
-            edits: Vec::new(),
-        };
+        let mut preview = Self::empty();
         preview.refresh(project);
         preview
     }
 
+    /// A cache with no audio, before the first `refresh` or `adopt`.
+    pub(crate) fn empty() -> Self {
+        Self {
+            wav: Arc::new(Wav {
+                sample_rate: 0,
+                channels: 0,
+                samples: Vec::new(),
+            }),
+            source_frames: 0,
+            edits: Vec::new(),
+        }
+    }
+
+    /// The rendered take, for pointer-identity comparisons (adopting the same `Arc` is a no-op).
+    pub(crate) fn wav(&self) -> &Arc<Wav> {
+        &self.wav
+    }
+
     /// Re-render `project`, replacing the cache.
     pub fn refresh(&mut self, project: &Project) {
-        let rendered = project.render();
-        self.sample_rate = rendered.sample_rate;
-        self.channels = rendered.channels;
-        self.frames = rendered.frames();
+        let rendered = Arc::new(project.render());
+        self.adopt(project, rendered);
+    }
+
+    /// Adopt an already-rendered take without rendering or copying samples (D-18).
+    ///
+    /// The caller guarantees `rendered` is this exact `project`'s render; the cache
+    /// key is recorded from `project`, so [`Preview::is_stale`] is `false` afterwards.
+    pub fn adopt(&mut self, project: &Project, rendered: Arc<Wav>) {
+        self.wav = rendered;
         self.source_frames = project.source().frames();
         self.edits = project.edits().to_vec();
-        self.samples = rendered.samples;
     }
 
     /// Whether `project` no longer matches the cache. Callers refresh on `true`.
     pub fn is_stale(&self, project: &Project) -> bool {
         project.edits() != self.edits.as_slice()
-            || project.sample_rate() != self.sample_rate
-            || project.channels() != self.channels
+            || project.sample_rate() != self.wav.sample_rate
+            || project.channels() != self.wav.channels
             || project.source().frames() != self.source_frames
     }
 
     /// Interleaved samples, same channel layout as the take.
     pub fn samples(&self) -> &[f32] {
-        &self.samples
+        &self.wav.samples
     }
 
     /// Sample rate of the cached audio, in Hz.
     pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
+        self.wav.sample_rate
     }
 
     /// Channel count of the cached audio.
     pub fn channels(&self) -> u16 {
-        self.channels
+        self.wav.channels
     }
 
     /// Cached length, in frames.
     pub fn frames(&self) -> usize {
-        self.frames
+        self.wav.frames()
     }
 
     /// Cached length in seconds, or `0.0` for a zero sample rate.
     pub fn duration_secs(&self) -> f64 {
-        if self.sample_rate == 0 {
+        if self.wav.sample_rate == 0 {
             0.0
         } else {
-            self.frames as f64 / f64::from(self.sample_rate)
+            self.wav.frames() as f64 / f64::from(self.wav.sample_rate)
         }
     }
 }
@@ -114,6 +135,29 @@ mod tests {
         assert_eq!(preview.channels(), 1);
         assert_eq!(preview.frames(), 4);
         assert!((preview.duration_secs() - 4.0 / 48_000.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn adopt_reuses_the_rendered_take_without_rendering() {
+        let project = mono(&[0.1, 0.2, 0.3, 0.4]);
+        let mut preview = Preview::new(&project);
+
+        // Deliberately unlike `project.render()`: if adopt rendered, this would be lost.
+        let marked = Arc::new(Wav {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![9.0, 9.0],
+        });
+        preview.adopt(&project, Arc::clone(&marked));
+
+        assert_eq!(preview.samples(), marked.samples.as_slice());
+        assert_eq!(preview.sample_rate(), 48_000);
+        assert_eq!(preview.channels(), 1);
+        assert_eq!(preview.frames(), 2);
+        assert!(
+            !preview.is_stale(&project),
+            "adopting records the cache key, so no refresh is needed"
+        );
     }
 
     #[test]

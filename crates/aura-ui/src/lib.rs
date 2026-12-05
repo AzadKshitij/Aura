@@ -13,6 +13,7 @@ pub mod autosave;
 pub mod components;
 pub mod edit;
 pub mod gallery;
+pub mod icons;
 pub mod record;
 pub mod theme;
 mod timecode;
@@ -25,11 +26,23 @@ const FONTS: &[&[u8]] = &[
 /// Snapshots: `--scene selection` opens a take with a selection set; `--scene trim` trims it
 /// and keeps the undo toast up; `--scene cleanup` opens the Cleanup sheet with noise, de-hum and
 /// de-ess on; `--scene export` opens the Export sheet; `--scene shortcuts` opens the `?` keyboard
-/// map. Drive one with, for example:
+/// map; `--scene record` shows the Record screen even when a take was opened. Drive one with, for
+/// example:
 ///
 /// `aura-app --open take.wav --theme light --scene cleanup --settle --snap cleanup-sheet-light.png`
+///
+/// The icon captures are light-theme scenes; 1440 × 1024 leaves the toolbar room for the full
+/// action words beside their icons:
+///
+/// ```text
+/// aura-app --theme light --scene record --size 1280x800 --settle --snap record-icons.png
+/// aura-app --open take.wav --scene selection --size 1440x1024 --settle --snap edit-icons.png
+/// aura-app --open take.wav --scene cleanup --size 1440x1024 --settle --snap cleanup-icons.png
+/// aura-app --open take.wav --scene export --size 1440x1024 --settle --snap export-icons.png
+/// ```
 type Scene = (&'static str, fn(&mut app::State));
 const APP_SCENES: &[Scene] = &[
+    ("record", app::State::scene_record),
     ("selection", app::State::scene_selection),
     ("trim", app::State::scene_trim),
     ("cleanup", app::State::scene_cleanup),

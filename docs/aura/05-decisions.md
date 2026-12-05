@@ -22,6 +22,9 @@ A decision is added here before it changes a requirement. Status values: **accep
 - **D-13 · Error color.** Proposed. Add `error #B23A1E` and `error-tint #FFF3EF` for inline errors only. The design system has no error token; using the record signal for errors would confuse the two.
 - **D-14 · Primary label is ink, not white.** Accepted from the design system (`on-signal #171614`, 5.8:1). The current export uses white on vermilion (about 3.3:1); correct it when implementing.
 - **D-15 · Window placement is not persisted.** Accepted 2026-12-05. The window opens at 1280 × 900 (minimum 1024 × 640) and does not remember size or position between launches. This overrides the "remembers size and position" clause of GLB-05; the minimum size and the narrow-width layout rules still stand. Cost: the window reopens at its default each time.
+- **D-16 · Noise removal is an embedded RNNoise-class model.** Accepted 2026-12-05. The Cleanup noise row runs a recurrent on-device model in `aura-ai` (`nnnoiseless` 0.5.2, BSD-3-Clause, Xiph RNNoise weights embedded in the binary, about 85 KB), pure Rust, with no runtime network, no first-run download and no tract/ort. The **amount −6…−30 dB** maps monotonically to model strength as a wet/dry mix: `-6 dB` mixes a small amount of the model output, `-30 dB` uses it fully, so a larger number is never less reduction. A take that is not 48 kHz is resampled to 48 kHz for the model and restored to its own rate afterwards, deterministically. This replaces the STFT magnitude gate as the app's noise path; `aura-dsp::noise_removal` stays as the DSP-only fallback for environments without `aura-ai`. Cost: the model is fixed at build time and cannot be retrained per user.
+- **D-17 · First-run model install is dropped.** Accepted 2026-12-05. Because the weights are compiled into the binary, there is nothing to install and nothing to download: **D-11, FR-01, FR-02, the `Learn noise` action of CLN-04 and the `Install model` / `Models missing` states of CLN-12 are superseded.** The `On device` chip (CLN-02) instead shows the model name, version and size. CLN-12 still covers a processing failure with `Try again`. Cost: shipping a new model means shipping a new build.
+- **D-18 · Long renders run on workers.** Accepted 2026-12-05. Opening a take, re-rendering after any edit (trim, fade, normalize, delete, silence, clip gain, undo, redo), Cleanup Apply and the Cleanup preview all run off the UI thread. The UI thread only polls a shared job and keeps painting; it shows `Applying…` (CLN-10) or a processing line while work is pending, with `Cancel` where nothing has been committed. Cost: the drawn waveform can be one render behind a committed edit for its duration, and Export waits for a pending render before it starts.
 
 ## Open questions
 
@@ -30,11 +33,12 @@ A decision is added here before it changes a requirement. Status values: **accep
 3. **Toolbar placement.** Top bar as drawn, or floating near the selection? (D-09)
 4. **System audio channels.** Mono downmix or stereo? (D-10)
 5. **Dark theme.** Not designed. Is it v1.1 or never?
-6. **Model runtime.** Which on-device model and runtime, at what size and license?
+6. ~~**Model runtime.**~~ Answered by D-16: embedded RNNoise-class model in `aura-ai`.
 7. **Artboard height.** The export is 1440 × 1024; the design system says 900. Confirm the canonical frame.
-8. **First-run visual.** The model setup sheet has no Stitch screen yet.
+8. ~~**First-run visual.**~~ Dropped by D-17: there is no install step.
 
 ## Change log
 
 - **2026-12-05** — Initial document set created from the interaction draft. Four screens exported; behavior specified; no code.
 - **2026-12-05** — D-15 added: window placement is not persisted; GLB-05's memory clause is dropped, its minimum size and narrow-width rules stay.
+- **2026-12-05** — D-16..D-18 added: embedded model denoiser replaces the gate; first-run install and `Learn noise` superseded; long renders move to workers with a processing state. CLN-02/04/10/12, FR-01/02, `04`, README status updated.

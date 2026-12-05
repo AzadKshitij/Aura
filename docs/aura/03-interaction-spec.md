@@ -84,17 +84,17 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 ## Clean
 
 - **CLN-01 Open and close.** The sheet is 360 px, slides in over 220 ms, dims the canvas 8%, and traps focus. Close with X (add it), `Esc`, or click-outside. Pending changes revert because `Apply` is explicit.
-- **CLN-02 Header.** “Cleanup” and the `On device` chip. Clicking the chip shows model name, version, size and `Manage models`.
+- **CLN-02 Header.** "Cleanup" and the `On device` chip. The chip reads the model name, version and size (embedded, so there is no install step; D-16, D-17), e.g. `On device · RNNoise 0.5.2 · 85 KB`.
 - **CLN-03 Rows.** Noise removal, De-hum, De-ess, Loudness. The toggle turns a pass on or off; off dims the row to 60% and shows “Off”. Click the row body to expand; one at a time.
-- **CLN-04 Noise removal.** Amount −6 to −30 dB (default −18). `Learn noise` uses the selection or the first 0.5 s and shows “Profile: 0.5 s room tone”. If the selection is loud: “That part isn’t quiet. Select room tone.” `Reset`.
+- **CLN-04 Noise removal.** Amount -6 to -30 dB (default -18), mapped monotonically to model strength (D-16). The noise row runs the embedded model end to end. `Reset` restores -18. `Learn noise` is superseded (D-17): the model estimates the noise itself, so there is no profile step.
 - **CLN-05 De-hum.** Auto / 50 / 60 Hz, harmonics 2/3/4 (default 3), amount. Auto reads the first 2 s.
 - **CLN-06 De-ess.** 4–9 kHz (default 4.5), amount 0–100 (default 40).
 - **CLN-07 Loudness.** −14 / −16 / −23 LUFS / Off, true peak −1.0 dBTP. Marked “Matches Export”; one value in two places.
-- **CLN-08 Preview.** `Preview 3 s` plays from the playhead. With a selection it becomes `Preview selection`, capped at 10 s. While playing it becomes `Stop` with a 1 px progress line under the header; `Space` toggles. First render after a change is about 200 ms, then cached.
+- **CLN-08 Preview.** `Preview 3 s` plays from the playhead. With a selection it becomes `Preview selection`, capped at 10 s. While playing it becomes `Stop` with a 1 px progress line under the header; `Space` toggles. The cleaned before/after is rendered on a worker (D-18): the preview shows a processing line until it is ready, then it is cached. First render after a change targets about 200 ms.
 - **CLN-09 Before/after.** With any pass on, Original is a 30% ghost and Cleaned is ink, split by a 24 px divider. Drag it; labels snap to 0/100; double-click resets 50%. Position is per session and not saved.
-- **CLN-10 Apply.** Disabled if nothing is on or changed. Shows “Applying…” for anything over 300 ms, closes, and toasts “Cleanup applied · Undo”.
+- **CLN-10 Apply.** Disabled if nothing is on or changed, or while another render is pending. Apply starts the render on a worker (D-18): the sheet shows `Applying…` with an indeterminate progress line and `Cancel` when it takes longer than 300 ms, keeps painting, then closes and toasts “Cleanup applied · Undo” when the new waveform is ready. `Cancel` discards the pending change.
 - **CLN-11 Reapply.** Reopening shows `Applied` and edits the same cleanup operation; it never stacks a second one. `Remove cleanup` is available when applied.
-- **CLN-12 Errors.** A missing model disables the AI row with `Install model`. A processing failure shows inline with `Try again`.
+- **CLN-12 Errors.** The model is embedded (D-17), so there is no missing-model state and no `Install model`; the AI row is always available. A processing failure shows inline with `Try again`.
 
 ## Export
 
@@ -116,8 +116,12 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 
 ## First run
 
-- **FR-01 Model setup.** If the models are missing, show one sheet: “Set up on-device cleanup”, model size, `Install` with progress, `Later`. No account and no network after install.
-- **FR-02 Later.** `Later` closes the sheet, disables the AI row with `Install model`, and turns the `On device` chip amber with “Models missing”.
+Superseded by D-17: the model is embedded in the binary, so there is no setup sheet, no
+`Install`, no `Later` and no `Models missing` state. The `On device` chip is always active
+and shows the model name, version and size.
+
+- ~~**FR-01 Model setup.**~~ Removed (D-17).
+- ~~**FR-02 Later.**~~ Removed (D-17).
 
 ## Keyboard
 
@@ -150,3 +154,4 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 8. **Keyboard only.** A user can record, select with `I`/`O`, trim, clean, and export without a mouse.
 9. **Export failure.** Given a destination with no space, export shows the inline error, removes the partial file, and the take is unchanged.
 10. **Crash recovery.** Given an edited take, when the process is killed and reopened, the edit list is restored to the last autosave and the source WAV is intact.
+11. **Responsive processing.** Given a long take (2 minutes or more), when the user applies Cleanup or Normalize, the window keeps painting: the processing indicator (`Applying…` for cleanup) is visible, the accessibility tree answers within 2 s while the render runs, and the result lands with the usual toast. No frame is blocked for the length of the render.

@@ -17,6 +17,8 @@ use crate::theme::initial_dark;
 enum Screen {
     Record(Box<record::State>),
     Edit(Box<edit::State>),
+    /// A take or project is being read and rendered on a worker (D-18); the window paints at once.
+    Opening(Box<edit::Opening>),
 }
 
 /// State for the whole window.
@@ -38,32 +40,31 @@ impl State {
         let args = rune::extra_args();
         let headless = rune::is_headless();
         let screen = if let Some(path) = open_path(args) {
-            Screen::Edit(Box::new(edit::State::open(&path, headless)))
+            Screen::Opening(Box::new(edit::Opening::begin(&path, headless)))
         } else if let Some(path) = open_project_path(args) {
-            // `--open-project` is explicit: a bad file still falls back with a notice.
-            match edit::State::open_project(&path, headless) {
-                Ok(state) => Screen::Edit(Box::new(state)),
-                Err(error) => {
-                    fallback_record(format!("Could not open {}: {error}", path.display()))
-                }
-            }
+            // `--open-project` is explicit: a bad file still falls back with a notice, now when the
+            // opening worker reports its `Err` (D-18).
+            Screen::Opening(Box::new(edit::Opening::begin_project(&path, headless)))
         } else if headless {
             // Snapshot runs never pick up a person's last project.
             Screen::Record(Box::default())
         } else {
             // MOD-04: reopen the most recent autosave instead of an empty Record screen.
             match reopen_most_recent(&record::recordings_dir(), headless) {
-                Ok(Some(state)) => Screen::Edit(state),
-                Ok(None) => Screen::Record(Box::default()),
-                Err(message) => fallback_record(message),
+                Some(opening) => Screen::Opening(Box::new(opening)),
+                None => Screen::Record(Box::default()),
             }
         };
         Self { dark, screen }
     }
 
-    /// Show the Edit screen over the take just saved.
+    /// Show the Edit screen over the take just saved: read and render it on an `Opening` worker so
+    /// the window never blocks (D-18).
     fn open_edit(&mut self, path: &Path) {
-        self.screen = Screen::Edit(Box::new(edit::State::open(path, rune::is_headless())));
+        self.screen = Screen::Opening(Box::new(edit::Opening::begin(
+            path,
+            rune::is_headless(),
+        )));
     }
 
     /// Leave the take and start a fresh Record screen (the input reopens there).
@@ -71,8 +72,36 @@ impl State {
         self.screen = Screen::Record(Box::default());
     }
 
+    /// Turn a finished opening into Edit, or Record with the real notice when a project cannot be
+    /// read (MOD-04). Shared by [`poll`] and the snapshot settle, so both take the one code path.
+    fn install_opened(&mut self, result: Option<Result<edit::State, String>>) -> bool {
+        match result {
+            Some(Ok(state)) => {
+                self.screen = Screen::Edit(Box::new(state));
+                true
+            }
+            Some(Err(message)) => {
+                self.screen = fallback_record(message);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Block until any opening worker settles, so a `--scene` hook always applies to Edit (and a
+    /// failed open lands on Record first). Tests and snapshot hooks only (D-18).
+    fn settle_open(&mut self) {
+        let result = if let Screen::Opening(opening) = &mut self.screen {
+            opening.settle()
+        } else {
+            None
+        };
+        self.install_opened(result);
+    }
+
     /// A `--scene selection` hook: show a take with a visible selection (snapshots).
     pub fn scene_selection(&mut self) {
+        self.settle_open();
         if let Screen::Edit(edit) = &mut self.screen {
             edit.set_scene_selection();
         }
@@ -80,6 +109,7 @@ impl State {
 
     /// A `--scene trim` hook: select, trim, and keep the undo toast for a snapshot.
     pub fn scene_trim(&mut self) {
+        self.settle_open();
         if let Screen::Edit(edit) = &mut self.screen {
             edit.scene_trim();
         }
@@ -87,6 +117,7 @@ impl State {
 
     /// A `--scene cleanup` hook: open the Cleanup sheet with a pass on for a snapshot.
     pub fn scene_cleanup(&mut self) {
+        self.settle_open();
         if let Screen::Edit(edit) = &mut self.screen {
             edit.scene_cleanup();
         }
@@ -94,6 +125,7 @@ impl State {
 
     /// A `--scene export` hook: open the Export sheet on its idle form for a snapshot.
     pub fn scene_export(&mut self) {
+        self.settle_open();
         if let Screen::Edit(edit) = &mut self.screen {
             edit.scene_export();
         }
@@ -101,9 +133,17 @@ impl State {
 
     /// A `--scene shortcuts` hook: open the `?` keyboard map for a snapshot.
     pub fn scene_shortcuts(&mut self) {
+        self.settle_open();
         if let Screen::Edit(edit) = &mut self.screen {
             edit.scene_shortcuts();
         }
+    }
+
+    /// A `--scene record` hook: show the Record screen (icons snapshot) even when a take was
+    /// opened on the command line.
+    pub fn scene_record(&mut self) {
+        self.settle_open();
+        self.show_record();
     }
 }
 

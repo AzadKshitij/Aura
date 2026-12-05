@@ -28,9 +28,11 @@
 //! undo step, and the 100-state cap applies as for any other edit.
 //!
 //! Cleanup has no range: it processes the whole take as it exists when it runs.
-//! [`aura_dsp::apply_cleanup`] is mono, so [`Project::render`] deinterleaves each
-//! channel, cleans it at the project sample rate, and reinterleaves. Channels are
-//! independent: a stereo take is cleaned like two mono takes.
+//! [`Project::render`] deinterleaves each channel and cleans it at the project
+//! sample rate: the embedded RNNoise model in [`aura_ai::denoise`] removes
+//! broadband noise first (CLN-04, D-16), then [`aura_dsp::apply_cleanup`] runs
+//! the remaining passes (de-hum, de-ess). Channels are independent: a stereo take
+//! is cleaned like two mono takes.
 //!
 //! ## Project file (MOD-04)
 //!
@@ -261,8 +263,9 @@ impl Project {
 
     /// Render the current audio by applying the edit list to a copy of the source.
     ///
-    /// A Cleanup edit is applied to each channel independently: deinterleave,
-    /// run [`apply_cleanup`] at the project sample rate, reinterleave.
+    /// A Cleanup edit is applied to each channel independently: deinterleave, run
+    /// the model noise pass then the remaining DSP passes at the project sample
+    /// rate, reinterleave.
     pub fn render(&self) -> Wav {
         let channels = usize::from(self.source.channels);
         let mut samples = self.source.samples.clone();
@@ -335,17 +338,30 @@ fn apply(edit: &Edit, samples: &mut Vec<f32>, channels: usize, sample_rate: u32)
     }
 }
 
-/// Clean each channel independently: deinterleave, run the mono DSP, reinterleave.
+/// Clean each channel independently: deinterleave, run the model noise pass then
+/// the remaining DSP passes, reinterleave (CLN-04, D-16).
 fn cleanup(samples: &mut [f32], channels: usize, sample_rate: u32, settings: &CleanupSettings) {
     if channels == 0 || settings.is_empty() {
         return;
     }
     let frames = samples.len() / channels;
-    let mut channel = Vec::with_capacity(frames);
     for index in 0..channels {
-        channel.clear();
-        channel.extend(samples.iter().skip(index).step_by(channels).copied());
-        let cleaned = apply_cleanup(&channel, sample_rate, settings);
+        let mut channel: Vec<f32> = samples
+            .iter()
+            .skip(index)
+            .step_by(channels)
+            .copied()
+            .collect();
+        // The app's noise path is the embedded model; aura-dsp stays the
+        // DSP-only fallback and runs here with noise removal disabled.
+        if let Some(db) = settings.noise_removal {
+            channel = aura_ai::denoise(&channel, sample_rate, db);
+        }
+        let rest = CleanupSettings {
+            noise_removal: None,
+            ..*settings
+        };
+        let cleaned = apply_cleanup(&channel, sample_rate, &rest);
         // Cleanup preserves length; the `take` keeps a future change harmless.
         for (frame, value) in cleaned.iter().take(frames).enumerate() {
             samples[frame * channels + index] = *value;
@@ -950,6 +966,14 @@ mod tests {
             .expect("the edit list holds a cleanup")
     }
 
+    /// Run the real production cleanup on a one-channel buffer. This calls the
+    /// same `cleanup()` the render path uses, so the test cannot drift from it.
+    fn production_cleanup(input: &[f32], sample_rate: u32, settings: &CleanupSettings) -> Vec<f32> {
+        let mut buffer = input.to_vec();
+        super::cleanup(&mut buffer, 1, sample_rate, settings);
+        buffer
+    }
+
     #[test]
     fn cleanup_replaces_in_place_so_it_never_stacks() {
         let source = noise_signal(4096, 7);
@@ -977,7 +1001,7 @@ mod tests {
         );
         assert_eq!(
             rendered(&project),
-            apply_cleanup(&source, 48_000, &cleanup_b()),
+            production_cleanup(&source, 48_000, &cleanup_b()),
             "the render is the last settings applied once"
         );
     }
@@ -1102,7 +1126,7 @@ mod tests {
             .iter()
             .map(|sample| sample * 10.0_f32.powf(before_db / 20.0))
             .collect();
-        expected = apply_cleanup(&expected, 48_000, &cleanup_b());
+        expected = production_cleanup(&expected, 48_000, &cleanup_b());
         for sample in &mut expected {
             *sample *= 10.0_f32.powf(after_db / 20.0);
         }
@@ -1139,12 +1163,12 @@ mod tests {
         let right_out: Vec<f32> = out.iter().skip(1).step_by(2).copied().collect();
         assert_eq!(
             left_out,
-            apply_cleanup(&left, 48_000, &cleanup_b()),
+            production_cleanup(&left, 48_000, &cleanup_b()),
             "left channel equals the mono result"
         );
         assert_eq!(
             right_out,
-            apply_cleanup(&right, 48_000, &cleanup_b()),
+            production_cleanup(&right, 48_000, &cleanup_b()),
             "right channel equals the mono result"
         );
         assert_ne!(
@@ -1180,5 +1204,25 @@ mod tests {
         assert!(out.samples.is_empty());
         assert_eq!(out.channels, 2);
         assert_eq!(out.sample_rate, 48_000);
+    }
+
+    #[test]
+    fn cleanup_render_runs_the_model_and_changes_the_take() {
+        // 1 s of deterministic noise, cleaned at the strongest amount.
+        let source = noise_signal(48_000, 41);
+        let len = source.len();
+        let mut project = mono(&source);
+        project.set_cleanup(CleanupSettings {
+            noise_removal: Some(-30.0),
+            ..CleanupSettings::default()
+        });
+
+        let out = rendered(&project);
+        assert_eq!(out.len(), len, "the model pass preserves length");
+        assert!(
+            out.iter().all(|sample| sample.is_finite()),
+            "the model pass leaves finite audio"
+        );
+        assert_ne!(out, source, "the embedded model changes the noise take");
     }
 }
