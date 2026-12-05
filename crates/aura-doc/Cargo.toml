@@ -6,4 +6,5 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aura-dsp = { path = "../aura-dsp" }
 aura-io = { path = "../aura-io" }

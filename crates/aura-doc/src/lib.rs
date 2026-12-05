@@ -18,9 +18,23 @@
 //!
 //! An empty source is legal: every edit is a no-op and [`Project::render`]
 //! returns an empty take.
+//!
+//! ## Cleanup
+//!
+//! Cleanup is **one** re-editable operation, never a stack (CLN-11, D-05).
+//! [`Project::set_cleanup`] replaces the existing [`Edit::Cleanup`] in place, at
+//! the same position in the ordered list, or appends one when none exists; an
+//! all-off [`CleanupSettings`] removes it. Each call that changes the list is one
+//! undo step, and the 100-state cap applies as for any other edit.
+//!
+//! Cleanup has no range: it processes the whole take as it exists when it runs.
+//! [`aura_dsp::apply_cleanup`] is mono, so [`Project::render`] deinterleaves each
+//! channel, cleans it at the project sample rate, and reinterleaves. Channels are
+//! independent: a stereo take is cleaned like two mono takes.
 
 #![forbid(unsafe_code)]
 
+use aura_dsp::{CleanupSettings, apply_cleanup};
 use aura_io::Wav;
 
 /// The most committed states undo can step back through (MOD-05, EDT-28).
@@ -84,6 +98,15 @@ pub enum Edit {
     Normalize { range: Range, target: f32 },
     /// Replace `range` with silence (zero samples), keeping its length.
     Silence { range: Range },
+    /// Run one cleanup operation over the whole take (CLN-03..CLN-11).
+    ///
+    /// Cleanup has no range. [`Project::set_cleanup`] keeps at most one such
+    /// entry: a later call replaces the settings in place instead of stacking a
+    /// second operation, and an all-off [`CleanupSettings`] removes it.
+    ///
+    /// The DSP is mono, so each channel is cleaned independently (see the crate
+    /// docs). Length is preserved and pure silence stays silent.
+    Cleanup { settings: CleanupSettings },
     /// Remove `range` and ripple: later audio moves left to close the gap.
     Delete { range: Range },
 }
@@ -144,11 +167,54 @@ impl Project {
         if edits.is_empty() {
             return;
         }
-        if self.undo.len() == UNDO_LIMIT {
-            self.undo.remove(0);
-        }
-        self.undo.push(self.edits.clone());
+        self.record_undo();
         self.edits.extend_from_slice(edits);
+        self.redo.clear();
+    }
+
+    /// Set the project's cleanup operation (CLN-10, CLN-11, D-05).
+    ///
+    /// Cleanup is one operation, never a stack:
+    ///
+    /// - If the edit list already holds an [`Edit::Cleanup`], its settings are
+    ///   **replaced in place**, keeping the same index in the ordered list, so a
+    ///   cleanup between two other edits stays between them.
+    /// - Otherwise the cleanup is appended to the list.
+    /// - All-off [`CleanupSettings`] (see [`CleanupSettings::is_empty`]) **removes**
+    ///   the cleanup operation instead of adding one. Removing nothing is a no-op.
+    ///
+    /// Each call that changes the list is **one undo step**, including a replace
+    /// and a remove, so one [`Project::undo`] restores the previous settings (or
+    /// the removed operation) exactly. Setting settings equal to the current ones
+    /// changes nothing and records no history. The 100-state cap is unchanged.
+    pub fn set_cleanup(&mut self, settings: CleanupSettings) {
+        let existing = self
+            .edits
+            .iter()
+            .position(|edit| matches!(edit, Edit::Cleanup { .. }));
+
+        let Some(index) = existing else {
+            if settings.is_empty() {
+                return;
+            }
+            self.push(Edit::Cleanup { settings });
+            return;
+        };
+
+        let current = match self.edits[index] {
+            Edit::Cleanup { settings } => settings,
+            _ => unreachable!("position matched a Cleanup edit"),
+        };
+        if current == settings {
+            return;
+        }
+
+        self.record_undo();
+        if settings.is_empty() {
+            self.edits.remove(index);
+        } else {
+            self.edits[index] = Edit::Cleanup { settings };
+        }
         self.redo.clear();
     }
 
@@ -183,17 +249,28 @@ impl Project {
     }
 
     /// Render the current audio by applying the edit list to a copy of the source.
+    ///
+    /// A Cleanup edit is applied to each channel independently: deinterleave,
+    /// run [`apply_cleanup`] at the project sample rate, reinterleave.
     pub fn render(&self) -> Wav {
         let channels = usize::from(self.source.channels);
         let mut samples = self.source.samples.clone();
         for edit in &self.edits {
-            apply(edit, &mut samples, channels);
+            apply(edit, &mut samples, channels, self.source.sample_rate);
         }
         Wav {
             sample_rate: self.source.sample_rate,
             channels: self.source.channels,
             samples,
         }
+    }
+
+    /// Snapshot the current edit list for undo, honouring the 100-state cap.
+    fn record_undo(&mut self) {
+        if self.undo.len() == UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.undo.push(self.edits.clone());
     }
 }
 
@@ -209,7 +286,7 @@ fn clamp(range: Range, frames: usize) -> Range {
 }
 
 /// Apply one edit to an interleaved sample buffer.
-fn apply(edit: &Edit, samples: &mut Vec<f32>, channels: usize) {
+fn apply(edit: &Edit, samples: &mut Vec<f32>, channels: usize, sample_rate: u32) {
     if channels == 0 {
         return;
     }
@@ -237,11 +314,30 @@ fn apply(edit: &Edit, samples: &mut Vec<f32>, channels: usize) {
                 samples[base..base + channels].fill(0.0);
             }
         }
+        Edit::Cleanup { settings } => cleanup(samples, channels, sample_rate, &settings),
         Edit::Delete { range } => {
             let r = clamp(range, frames);
             if !r.is_empty() {
                 samples.drain(r.start * channels..r.end * channels);
             }
+        }
+    }
+}
+
+/// Clean each channel independently: deinterleave, run the mono DSP, reinterleave.
+fn cleanup(samples: &mut [f32], channels: usize, sample_rate: u32, settings: &CleanupSettings) {
+    if channels == 0 || settings.is_empty() {
+        return;
+    }
+    let frames = samples.len() / channels;
+    let mut channel = Vec::with_capacity(frames);
+    for index in 0..channels {
+        channel.clear();
+        channel.extend(samples.iter().skip(index).step_by(channels).copied());
+        let cleaned = apply_cleanup(&channel, sample_rate, settings);
+        // Cleanup preserves length; the `take` keeps a future change harmless.
+        for (frame, value) in cleaned.iter().take(frames).enumerate() {
+            samples[frame * channels + index] = *value;
         }
     }
 }
@@ -793,5 +889,285 @@ mod tests {
             range: Range::new(0, 1),
         });
         assert_eq!(rendered(&fade_out), [0.0], "a one-frame fade-out silences");
+    }
+
+    // --- Cleanup (CLN-03..CLN-11, D-05) ---
+
+    use aura_dsp::DeEssSettings;
+
+    /// Deterministic pseudo-noise so cleanup changes the audio measurably.
+    fn noise_signal(len: usize, seed: u32) -> Vec<f32> {
+        let mut state = seed | 1;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state as f32 / u32::MAX as f32) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    fn cleanup_a() -> CleanupSettings {
+        CleanupSettings {
+            noise_removal: Some(-18.0),
+            ..CleanupSettings::default()
+        }
+    }
+
+    fn cleanup_b() -> CleanupSettings {
+        CleanupSettings {
+            noise_removal: Some(-12.0),
+            de_ess: Some(DeEssSettings::default()),
+            ..CleanupSettings::default()
+        }
+    }
+
+    fn cleanup_count(project: &Project) -> usize {
+        project
+            .edits()
+            .iter()
+            .filter(|edit| matches!(edit, Edit::Cleanup { .. }))
+            .count()
+    }
+
+    fn cleanup_index(project: &Project) -> usize {
+        project
+            .edits()
+            .iter()
+            .position(|edit| matches!(edit, Edit::Cleanup { .. }))
+            .expect("the edit list holds a cleanup")
+    }
+
+    #[test]
+    fn cleanup_replaces_in_place_so_it_never_stacks() {
+        let source = noise_signal(4096, 7);
+        let len = source.len();
+        let mut project = mono(&source);
+        // A preceding edit pins the cleanup at a non-zero index.
+        project.push(Edit::Gain {
+            range: Range::new(0, len),
+            db: 0.0,
+        });
+
+        project.set_cleanup(cleanup_a());
+        let index = cleanup_index(&project);
+        assert_eq!(index, 1);
+        project.set_cleanup(cleanup_b());
+
+        assert_eq!(cleanup_count(&project), 1, "never a second cleanup edit");
+        assert_eq!(cleanup_index(&project), index, "same index in the list");
+        assert_eq!(
+            project.edits()[index],
+            Edit::Cleanup {
+                settings: cleanup_b()
+            },
+            "the edit list stays PartialEq-comparable"
+        );
+        assert_eq!(
+            rendered(&project),
+            apply_cleanup(&source, 48_000, &cleanup_b()),
+            "the render is the last settings applied once"
+        );
+    }
+
+    #[test]
+    fn replacing_cleanup_is_one_undo_step() {
+        let source = noise_signal(4096, 11);
+        let mut project = mono(&source);
+
+        project.set_cleanup(cleanup_a());
+        let first = rendered(&project);
+        project.set_cleanup(cleanup_b());
+        let second = rendered(&project);
+        assert_ne!(first, second, "the two settings must differ for this test");
+
+        assert!(project.undo());
+        assert_eq!(
+            rendered(&project),
+            first,
+            "one undo restores the first render"
+        );
+        assert_eq!(
+            project.edits(),
+            [Edit::Cleanup {
+                settings: cleanup_a()
+            }],
+            "the first settings come back in one step"
+        );
+        assert!(project.can_undo(), "the append is the other history state");
+
+        assert!(project.redo());
+        assert_eq!(
+            rendered(&project),
+            second,
+            "redo restores the second render"
+        );
+        assert_eq!(
+            project.edits(),
+            [Edit::Cleanup {
+                settings: cleanup_b()
+            }]
+        );
+
+        // The append and the replace are exactly two history states, not three.
+        assert!(project.undo());
+        assert!(project.undo());
+        assert!(!project.can_undo(), "a replace is one step, not two");
+        assert!(project.edits().is_empty());
+    }
+
+    #[test]
+    fn empty_settings_remove_the_cleanup_and_undo_restores_it() {
+        let source = noise_signal(4096, 13);
+        let mut project = mono(&source);
+
+        project.set_cleanup(cleanup_a());
+        let cleaned = rendered(&project);
+        assert_eq!(cleanup_count(&project), 1);
+
+        project.set_cleanup(CleanupSettings::default());
+        assert_eq!(cleanup_count(&project), 0, "all-off removes the operation");
+        assert!(project.edits().is_empty());
+        assert_eq!(
+            rendered(&project),
+            source,
+            "removing cleanup restores the source"
+        );
+
+        assert!(project.undo());
+        assert_eq!(cleanup_count(&project), 1, "undo brings the cleanup back");
+        assert_eq!(rendered(&project), cleaned);
+
+        assert!(project.redo());
+        assert_eq!(cleanup_count(&project), 0);
+    }
+
+    #[test]
+    fn empty_settings_without_a_cleanup_are_a_noop() {
+        let mut project = mono(&noise_signal(64, 17));
+        project.set_cleanup(CleanupSettings::default());
+        assert!(project.edits().is_empty());
+        assert!(!project.can_undo(), "nothing changed, so no history");
+    }
+
+    #[test]
+    fn reapplying_identical_settings_records_no_history() {
+        let mut project = mono(&noise_signal(2048, 19));
+        project.set_cleanup(cleanup_a());
+        project.set_cleanup(cleanup_a());
+        assert_eq!(project.edits().len(), 1);
+
+        assert!(project.undo());
+        assert!(!project.can_undo(), "the identical call added no step");
+        assert!(project.edits().is_empty());
+    }
+
+    #[test]
+    fn cleanup_keeps_its_position_between_other_edits() {
+        let source = noise_signal(4096, 23);
+        let len = source.len();
+        let before_db = 3.0;
+        let after_db = -6.0;
+
+        let mut project = mono(&source);
+        project.push(Edit::Gain {
+            range: Range::new(0, len),
+            db: before_db,
+        });
+        project.set_cleanup(cleanup_a());
+        project.push(Edit::Gain {
+            range: Range::new(0, len),
+            db: after_db,
+        });
+        assert_eq!(cleanup_index(&project), 1, "cleanup sits in the middle");
+
+        // Replacing must not move it.
+        project.set_cleanup(cleanup_b());
+        assert_eq!(cleanup_index(&project), 1, "replace keeps the position");
+        assert_eq!(project.edits().len(), 3);
+
+        let mut expected: Vec<f32> = source
+            .iter()
+            .map(|sample| sample * 10.0_f32.powf(before_db / 20.0))
+            .collect();
+        expected = apply_cleanup(&expected, 48_000, &cleanup_b());
+        for sample in &mut expected {
+            *sample *= 10.0_f32.powf(after_db / 20.0);
+        }
+        assert_eq!(
+            rendered(&project),
+            expected,
+            "the render is the in-order result"
+        );
+    }
+
+    #[test]
+    fn cleanup_processes_stereo_channels_independently() {
+        let left = noise_signal(4096, 29);
+        let right: Vec<f32> = noise_signal(4096, 31)
+            .iter()
+            .map(|sample| sample * 0.25 + 0.1)
+            .collect();
+        let mut interleaved = Vec::with_capacity(left.len() * 2);
+        for (l, r) in left.iter().zip(right.iter()) {
+            interleaved.push(*l);
+            interleaved.push(*r);
+        }
+
+        let mut project = Project::new(Wav {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: interleaved,
+        });
+        project.set_cleanup(cleanup_b());
+        let out = rendered(&project);
+
+        assert_eq!(out.len(), left.len() * 2);
+        let left_out: Vec<f32> = out.iter().step_by(2).copied().collect();
+        let right_out: Vec<f32> = out.iter().skip(1).step_by(2).copied().collect();
+        assert_eq!(
+            left_out,
+            apply_cleanup(&left, 48_000, &cleanup_b()),
+            "left channel equals the mono result"
+        );
+        assert_eq!(
+            right_out,
+            apply_cleanup(&right, 48_000, &cleanup_b()),
+            "right channel equals the mono result"
+        );
+        assert_ne!(
+            left_out, right_out,
+            "the channels carried different content"
+        );
+    }
+
+    #[test]
+    fn cleanup_preserves_length_and_silence() {
+        let mut silent = mono(&[0.0; 4096]);
+        silent.set_cleanup(cleanup_b());
+        let out = rendered(&silent);
+        assert_eq!(out.len(), 4096, "length is preserved");
+        assert!(
+            out.iter().all(|sample| *sample == 0.0),
+            "pure silence stays silent"
+        );
+        assert!(out.iter().all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    fn cleanup_on_an_empty_take_does_not_panic() {
+        let mut project = Project::new(Wav {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: Vec::new(),
+        });
+        project.set_cleanup(cleanup_b());
+        assert_eq!(cleanup_count(&project), 1);
+
+        let out = project.render();
+        assert!(out.samples.is_empty());
+        assert_eq!(out.channels, 2);
+        assert_eq!(out.sample_rate, 48_000);
     }
 }
