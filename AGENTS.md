@@ -26,6 +26,7 @@ Start at `docs/aura/README.md`. Read only the document your task needs, not all 
 - Run `cargo fmt` and `cargo clippy --workspace -- -D warnings` before finishing.
 - Use the grep/read/glob tools rather than shell commands to search files.
 - No cloud or network dependencies at runtime.
+- After every two landed slices, launch the app (`cargo run -p aura-app`) and confirm it still opens before starting the next slice.
 
 ## Build
 
