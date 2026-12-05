@@ -31,11 +31,22 @@
 //! [`aura_dsp::apply_cleanup`] is mono, so [`Project::render`] deinterleaves each
 //! channel, cleans it at the project sample rate, and reinterleaves. Channels are
 //! independent: a stereo take is cleaned like two mono takes.
+//!
+//! ## Project file (MOD-04)
+//!
+//! [`Project::save`] writes the edit list to a JSON `.aura` file next to the
+//! take; [`Project::load`] re-reads the referenced WAV and rebuilds the project
+//! with a clean history. The audio is not stored in the project file. See the
+//! project file module for the schema, the version rule and the relative-path rule.
 
 #![forbid(unsafe_code)]
 
 use aura_dsp::{CleanupSettings, apply_cleanup};
 use aura_io::Wav;
+
+mod project_file;
+
+pub use project_file::{FORMAT_ID, FORMAT_VERSION, ProjectError};
 
 /// The most committed states undo can step back through (MOD-05, EDT-28).
 pub const UNDO_LIMIT: usize = 100;
