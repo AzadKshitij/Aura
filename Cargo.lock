@@ -456,6 +456,10 @@ version = "0.0.1"
 [[package]]
 name = "aura-record"
 version = "0.0.1"
+dependencies = [
+ "aura-io",
+ "cpal",
+]
 
 [[package]]
 name = "aura-ui"
