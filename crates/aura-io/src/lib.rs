@@ -1,7 +1,8 @@
 //! Aura I/O: WAV/MP3/FLAC read and write, export.
 //!
 //! v1 implements RIFF/WAVE reading and writing with no dependencies. Audio is
-//! held in memory as interleaved `f32` samples in `-1.0..=1.0`.
+//! held in memory as interleaved `f32` samples in `-1.0..=1.0`; recordings are
+//! streamed to disk with [`WavWriter`] instead.
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -19,4 +20,4 @@
 
 pub mod wav;
 
-pub use wav::{IoError, Wav, WavFormat, read_wav, write_wav};
+pub use wav::{IoError, Wav, WavFormat, WavWriter, read_wav, write_wav};

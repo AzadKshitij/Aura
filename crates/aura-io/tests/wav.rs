@@ -2,10 +2,11 @@
 //! and written to the system temp directory; nothing depends on the repo.
 
 use std::f32::consts::PI;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use aura_io::{IoError, Wav, WavFormat, read_wav, write_wav};
+use aura_io::{IoError, Wav, WavFormat, WavWriter, read_wav, write_wav};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -276,6 +277,223 @@ fn rejects_empty_data_chunk() {
         chunk(b"fmt ", &fmt_body(0x0001, 1, 48_000, 16)),
         chunk(b"data", &[]),
     ]));
+    assert!(matches!(read_wav(file.path()), Err(IoError::EmptyAudio)));
+}
+
+/// The 44-byte placeholder or finalized header, read straight from disk.
+fn header_sizes(path: &Path) -> (u32, u32) {
+    let bytes = std::fs::read(path).expect("read header");
+    assert!(bytes.len() >= 44, "file has a full header");
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    assert_eq!(&bytes[36..40], b"data");
+    (
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
+    )
+}
+
+#[test]
+fn streaming_writer_matches_one_shot_for_every_format() {
+    let rate = 48_000;
+    let channels = 2;
+    let frames = 4_800;
+    let samples = sine(rate, channels, frames, 440.0);
+
+    for format in [WavFormat::Pcm16, WavFormat::F32] {
+        let one_shot = TempFile::new("stream-one-shot");
+        write_wav(
+            one_shot.path(),
+            &Wav {
+                sample_rate: rate,
+                channels,
+                samples: samples.clone(),
+            },
+            format,
+        )
+        .expect("one-shot write");
+
+        let streamed = TempFile::new("stream-chunked");
+        let mut writer =
+            WavWriter::create(streamed.path(), rate, channels, format).expect("create writer");
+        // 501 is not a multiple of two channels: the writer must buffer across calls.
+        for chunk in samples.chunks(501) {
+            writer.write(chunk).expect("stream write");
+        }
+        assert_eq!(writer.frames_written(), frames);
+        assert!((writer.duration_secs() - 0.1).abs() < 1e-9);
+        writer.finish().expect("stream finish");
+
+        let expected = read_wav(one_shot.path()).expect("read one-shot");
+        let actual = read_wav(streamed.path()).expect("read streamed");
+        assert_eq!(actual.sample_rate, expected.sample_rate);
+        assert_eq!(actual.channels, expected.channels);
+        assert_eq!(actual.frames(), expected.frames());
+        assert_eq!(actual.samples, expected.samples);
+
+        let tolerance = match format {
+            WavFormat::Pcm16 => 2.0 / 32_768.0,
+            WavFormat::F32 => 1e-6,
+        };
+        for (index, (written, decoded)) in samples.iter().zip(&actual.samples).enumerate() {
+            assert!(
+                (written - decoded).abs() <= tolerance,
+                "{format:?} sample {index}: wrote {written}, read {decoded}"
+            );
+        }
+    }
+}
+
+#[test]
+fn placeholder_header_declares_an_empty_data_chunk() {
+    let file = TempFile::new("placeholder");
+    let writer =
+        WavWriter::create(file.path(), 48_000, 1, WavFormat::Pcm16).expect("create writer");
+    let bytes = std::fs::read(file.path()).expect("read placeholder");
+    assert_eq!(bytes.len(), 44, "placeholder is a complete 44-byte header");
+    assert_eq!(header_sizes(file.path()), (36, 0));
+    assert_eq!(
+        u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
+        48_000,
+        "rate is already real in the placeholder"
+    );
+    drop(writer);
+}
+
+#[test]
+fn partial_frames_are_buffered_across_writes() {
+    let file = TempFile::new("partial-buffered");
+    let samples = [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+    let mut writer =
+        WavWriter::create(file.path(), 48_000, 2, WavFormat::F32).expect("create writer");
+    // 3, 3 and 2 samples: every call but the last ends inside a frame.
+    writer.write(&samples[0..3]).expect("write 3");
+    writer.write(&samples[3..6]).expect("write 3");
+    assert_eq!(writer.frames_written(), 3, "only whole frames are counted");
+    writer.write(&samples[6..8]).expect("write 2");
+    assert_eq!(writer.frames_written(), 4);
+    writer.finish().expect("finish");
+
+    let wav = read_wav(file.path()).expect("read streamed");
+    assert_eq!(wav.channels, 2);
+    assert_eq!(wav.frames(), 4);
+    assert_eq!(wav.samples, samples, "no sample was dropped or reordered");
+}
+
+#[test]
+fn finish_rejects_a_trailing_partial_frame() {
+    let file = TempFile::new("partial-leftover");
+    let mut writer =
+        WavWriter::create(file.path(), 48_000, 2, WavFormat::F32).expect("create writer");
+    writer
+        .write(&[0.1, 0.2, 0.3])
+        .expect("one whole frame plus one sample");
+    assert_eq!(writer.frames_written(), 1);
+    assert!(matches!(
+        writer.finish(),
+        Err(IoError::IncompleteFrame {
+            samples: 1,
+            channels: 2
+        })
+    ));
+
+    let wav = read_wav(file.path()).expect("whole frame survives the error");
+    assert_eq!(wav.frames(), 1);
+    assert_eq!(wav.samples, [0.1, 0.2]);
+}
+
+#[test]
+fn drop_without_finish_leaves_a_readable_file() {
+    let file = TempFile::new("dropped");
+    let samples = [0.5f32, -0.5, 0.25, -0.25];
+    {
+        let mut writer =
+            WavWriter::create(file.path(), 48_000, 1, WavFormat::F32).expect("create writer");
+        writer.write(&samples).expect("stream write");
+        // No finish: Drop must patch the sizes and not panic.
+    }
+
+    assert_eq!(
+        header_sizes(file.path()),
+        (36 + 16, 16),
+        "dropped writer patches the real sizes"
+    );
+    let wav = read_wav(file.path()).expect("dropped file is readable");
+    assert_eq!(wav.frames(), 4);
+    assert_eq!(wav.samples, samples);
+}
+
+#[test]
+fn drop_truncates_bytes_past_the_committed_frames() {
+    // Stands in for a `write_all` that failed after some bytes reached the
+    // disk: garbage appears past the committed audio, and the header must not
+    // leave it for `read_wav` to parse as chunk headers.
+    let file = TempFile::new("trailing-garbage");
+    // Two exact 64 KiB blocks of PCM16 go straight through the BufWriter to
+    // the file, so the appended bytes really land after all committed audio.
+    let samples = vec![0.25f32; 65_536];
+    {
+        let mut writer =
+            WavWriter::create(file.path(), 48_000, 1, WavFormat::Pcm16).expect("create writer");
+        writer.write(&samples).expect("stream write");
+        assert_eq!(writer.frames_written(), 65_536);
+        let mut garbage = std::fs::OpenOptions::new()
+            .append(true)
+            .open(file.path())
+            .expect("open second handle");
+        garbage
+            .write_all(b"JUNK\xe8\x03\x00\x00")
+            .expect("append a bogus chunk header past the committed frames");
+    }
+
+    assert_eq!(
+        std::fs::metadata(file.path()).expect("metadata").len(),
+        44 + 131_072,
+        "the drop truncated the bogus chunk header"
+    );
+    assert_eq!(
+        header_sizes(file.path()),
+        (36 + 131_072, 131_072),
+        "the drop repaired the sizes and removed the trailing bytes"
+    );
+    let wav = read_wav(file.path()).expect("file is readable after the repair");
+    assert_eq!(wav.frames(), 65_536);
+    assert_eq!(wav.samples.len(), samples.len());
+    for (index, value) in wav.samples.iter().enumerate() {
+        assert!(
+            (value - 0.25).abs() <= 2.0 / 32_768.0,
+            "sample {index} is {value}"
+        );
+    }
+}
+
+#[test]
+fn create_rejects_zero_channels_and_zero_rate() {
+    let file = TempFile::new("bad-create");
+    assert!(matches!(
+        WavWriter::create(file.path(), 48_000, 0, WavFormat::Pcm16),
+        Err(IoError::InvalidChannels)
+    ));
+    assert!(!file.path().exists(), "a rejected create leaves no file");
+
+    assert!(matches!(
+        WavWriter::create(file.path(), 0, 1, WavFormat::Pcm16),
+        Err(IoError::InvalidSampleRate)
+    ));
+}
+
+#[test]
+fn finishing_an_empty_stream_is_a_typed_error() {
+    let file = TempFile::new("empty-stream");
+    let writer =
+        WavWriter::create(file.path(), 48_000, 1, WavFormat::Pcm16).expect("create writer");
+    assert!(matches!(writer.finish(), Err(IoError::EmptyAudio)));
+
+    assert_eq!(
+        header_sizes(file.path()),
+        (36, 0),
+        "empty finish leaves a well-formed, frame-less WAV"
+    );
     assert!(matches!(read_wav(file.path()), Err(IoError::EmptyAudio)));
 }
 
