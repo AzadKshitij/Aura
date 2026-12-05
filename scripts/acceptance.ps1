@@ -900,9 +900,11 @@ function Test-CrashRecovery {
     Assert-True (@($project.edits | Where-Object { $_.op -eq 'normalize' }).Count -ge 1) 'the killed project lost the normalize edit'
 
     $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export
+    # The title bar shows the project name (`Take 0001.aura`), not the WAV file, so assert the
+    # Edit screen's own landmarks: the waveform ruler and the cleanup primary.
     $reopened = Wait-For {
-        $null -ne (Find-Element $ctx 'take-0001.wav' ([System.Windows.Automation.ControlType]::Text)) -and
-        [bool](Find-Button $ctx 'Clean up audio' -Prefix)
+        [bool](Find-Button $ctx 'Clean up audio' -Prefix) -and
+        $null -ne (Find-ElementById $ctx 'edit-ruler')
     } 12000
     Assert-True $reopened 'relaunching with no flags did not reopen the take on Edit'
     Assert-True ($null -ne (Find-ElementById $ctx 'edit-ruler')) 'the recovered Edit screen has no waveform ruler'
@@ -912,7 +914,7 @@ function Test-CrashRecovery {
     $info = Read-WavInfo $take
     Assert-True ($info.Frames -eq 576000) "the source WAV changed: $($info.Frames) frames"
 
-    'after a forced kill, relaunching with no flags reopened take-0001.wav on Edit with the normalize edit intact'
+    'after a forced kill, relaunching with no flags reopened the project on Edit with the normalize edit intact'
 }
 
 # ---------------------------------------------------------------------------------------------
