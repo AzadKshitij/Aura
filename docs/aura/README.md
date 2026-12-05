@@ -34,7 +34,7 @@ If two documents disagree, stop and add a decision to `05` before coding.
 
 - Visuals: four screens exported (Record, Edit, Clean, Export). The component sticker sheets referenced by the design system were not exported.
 - Behavior: specified in `03` with stable IDs.
-- Code: workspace skeleton (nine crates, no product logic) and a Rune smoke-test window that builds and runs on Windows.
+- Code: working record → edit → clean → export path on Windows. `aura-record` captures the mic, `aura-doc` holds the edit list and 100-state undo, `aura-wave` builds peaks, `aura-dsp` does noise/hum/de-ess, `aura-io` reads, streams and exports WAV/FLAC, `aura-audio` plays through cpal, and `aura-ui` draws Record, Edit, Cleanup and Export. Edits are still in memory only; the project file and autosave come next.
 - Missing visual: first-run model setup (specified in `03` § First run).
 
 ## Location

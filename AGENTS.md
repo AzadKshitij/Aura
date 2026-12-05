@@ -28,6 +28,7 @@ Start at `docs/aura/README.md`. Read only the document your task needs, not all 
 - No cloud or network dependencies at runtime.
 - After every two landed slices, launch the app (`cargo run -p aura-app`) and confirm it still opens before starting the next slice.
 - If a model or provider hits a usage limit or is unavailable, switch to the next best available model and continue; never stall the work waiting on one model.
+- Rune's `--script` / `--window-script` physical key events do not reach `AppSpec::on_key` in this app (taps by element key work). Verify keyboard shortcuts with real OS input: `WScript.Shell` `AppActivate` + `SendKeys`, and check the result visually or by its effect on disk.
 
 ## Build
 
