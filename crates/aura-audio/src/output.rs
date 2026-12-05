@@ -1,0 +1,980 @@
+//! Real device playback for a [`Player`] (EDT-21, EDT-22).
+//!
+//! [`Output`] opens the default output device through `cpal` and drives a
+//! [`Player`] from the device callback. The device-independent core
+//! ([`Transport`](crate::Transport), [`Preview`](crate::Preview),
+//! [`Player`](crate::Player)) stays unchanged and testable without a device.
+//!
+//! # Threading and the lock contract
+//!
+//! The [`Player`] is shared between the UI thread and the audio callback behind
+//! a `Mutex` (a documented, accepted deviation from the lock-free queue in the
+//! engineering doc). The two sides use it differently:
+//!
+//! - The **UI thread** takes the lock normally for one short transport mutation
+//!   (`play`, `pause`, `toggle`, `seek`, `stop`), a position read, or a
+//!   [`Output::sync`] render. It never blocks waiting on the audio thread.
+//! - The **audio callback** only ever calls `try_lock`. If the UI holds the lock
+//!   (`WouldBlock`), the callback writes silence for that buffer instead of
+//!   blocking the audio thread: a rare, single-buffer dropout beats a priority
+//!   inversion. A *poisoned* lock (a panic elsewhere) is recovered with
+//!   `PoisonError::into_inner`, so a panic can never wedge playback forever.
+//!
+//! [`Player::pull`] (and the mapping around it) allocates nothing and does not
+//! panic, so the callback is real-time safe.
+//!
+//! # Buffer size
+//!
+//! When the device's [`SupportedBufferSize`] range allows a 10 ms buffer, the
+//! stream requests `BufferSize::Fixed`; otherwise it uses the device default.
+//! The buffer actually negotiated is reported by [`Output::buffer_size`].
+//!
+//! # Sample rate
+//!
+//! The negotiated configuration must match the take's sample rate. Resampling
+//! is a later slice, so when the device offers nothing at the take's rate,
+//! [`Output::new`] returns [`OutputError::NoMatchingSampleRate`] rather than
+//! playing at the wrong speed. For the same reason the take's rate must not
+//! change across [`Output::sync`] calls.
+
+use std::fmt;
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::Duration;
+
+use aura_doc::Project;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{BufferSize, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize};
+
+use crate::player::Player;
+
+/// Frames the callback keeps room for in one go. A larger device buffer is
+/// processed in several chunks, so this is a safety ceiling, not a limit on
+/// buffer length. It is allocated up front, never inside the callback.
+const CALLBACK_FRAMES: usize = 16_384;
+
+/// Target buffer length: 10 ms, the engineering doc's shared-mode figure.
+const TARGET_BUFFER_MS: u32 = 10;
+
+/// A command from the UI thread to the shared [`Player`].
+#[derive(Debug, Clone, Copy)]
+enum Command {
+    Play,
+    Pause,
+    Toggle,
+    Stop,
+    SeekSecs(f64),
+}
+
+/// Apply one UI command to the player's transport.
+///
+/// Split out from [`Output`] so command handling can be tested without opening
+/// a device.
+fn apply_command(player: &mut Player, command: Command, sample_rate: u32) {
+    let transport = player.transport_mut();
+    match command {
+        Command::Play => transport.play(),
+        Command::Pause => transport.pause(),
+        Command::Toggle => transport.toggle(),
+        Command::Stop => transport.stop(),
+        Command::SeekSecs(secs) => transport.seek_secs(secs, sample_rate),
+    }
+}
+
+/// Everything that can go wrong opening or running the output device.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum OutputError {
+    /// The host reports no default output device.
+    NoDevice,
+    /// The device name could not be read.
+    DeviceDescription(cpal::Error),
+    /// The device's supported configurations could not be queried.
+    SupportedConfigs(cpal::Error),
+    /// No device configuration offers the take's sample rate. Resampling is not
+    /// implemented yet, so playback would otherwise run at the wrong speed.
+    NoMatchingSampleRate {
+        /// The take's sample rate, in Hz.
+        requested: u32,
+    },
+    /// Configurations exist at the take's rate but none uses a sample format
+    /// this backend can write (32-bit float, 16-bit signed or 16-bit unsigned).
+    NoSupportedSampleFormat {
+        /// The take's sample rate, in Hz.
+        requested: u32,
+    },
+    /// The output stream could not be built.
+    BuildStream(cpal::Error),
+    /// The output stream could not be started.
+    PlayStream(cpal::Error),
+}
+
+impl fmt::Display for OutputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoDevice => f.write_str("no audio output device is available"),
+            Self::DeviceDescription(error) => {
+                write!(f, "could not read the output device description: {error}")
+            }
+            Self::SupportedConfigs(error) => {
+                write!(f, "could not query the output device's formats: {error}")
+            }
+            Self::NoMatchingSampleRate { requested } => write!(
+                f,
+                "the output device has no configuration at {requested} Hz \
+                 (resampling is not implemented yet)"
+            ),
+            Self::NoSupportedSampleFormat { requested } => write!(
+                f,
+                "the output device has no writable sample format at {requested} Hz"
+            ),
+            Self::BuildStream(error) => write!(f, "could not build the output stream: {error}"),
+            Self::PlayStream(error) => write!(f, "could not start the output stream: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for OutputError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::DeviceDescription(error)
+            | Self::SupportedConfigs(error)
+            | Self::BuildStream(error)
+            | Self::PlayStream(error) => Some(error),
+            Self::NoDevice
+            | Self::NoMatchingSampleRate { .. }
+            | Self::NoSupportedSampleFormat { .. } => None,
+        }
+    }
+}
+
+/// The configuration negotiated between the take and the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NegotiatedConfig {
+    sample_rate: u32,
+    channels: u16,
+    sample_format: SampleFormat,
+}
+
+/// A device configuration range in the form config selection works on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConfigRange {
+    min_rate: u32,
+    max_rate: u32,
+    channels: u16,
+    sample_format: SampleFormat,
+}
+
+impl ConfigRange {
+    fn from_cpal(range: &cpal::SupportedStreamConfigRange) -> Self {
+        Self {
+            min_rate: range.min_sample_rate(),
+            max_rate: range.max_sample_rate(),
+            channels: range.channels(),
+            sample_format: range.sample_format(),
+        }
+    }
+}
+
+/// Prefer 32-bit float, then 16-bit signed, then 16-bit unsigned. `None` means
+/// this backend cannot write that format.
+fn format_priority(format: SampleFormat) -> Option<u8> {
+    match format {
+        SampleFormat::F32 => Some(0),
+        SampleFormat::I16 => Some(1),
+        SampleFormat::U16 => Some(2),
+        _ => None,
+    }
+}
+
+/// Choose a supported configuration at `target_rate`.
+///
+/// Among the ranges covering the rate, prefers a writable sample format (float
+/// first) and then the channel count closest to stereo. Ties keep the first
+/// range in device order, which makes the choice deterministic.
+fn select_config(
+    ranges: &[ConfigRange],
+    target_rate: u32,
+) -> Result<NegotiatedConfig, OutputError> {
+    let mut best: Option<(u8, u16, NegotiatedConfig)> = None;
+    let mut saw_matching_rate = false;
+
+    for range in ranges {
+        if target_rate < range.min_rate || target_rate > range.max_rate {
+            continue;
+        }
+        saw_matching_rate = true;
+
+        let Some(priority) = format_priority(range.sample_format) else {
+            continue;
+        };
+        let distance = range.channels.abs_diff(2);
+        let better = match &best {
+            None => true,
+            Some((best_priority, best_distance, _)) => {
+                (priority, distance) < (*best_priority, *best_distance)
+            }
+        };
+        if better {
+            best = Some((
+                priority,
+                distance,
+                NegotiatedConfig {
+                    sample_rate: target_rate,
+                    channels: range.channels,
+                    sample_format: range.sample_format,
+                },
+            ));
+        }
+    }
+
+    if let Some((_, _, config)) = best {
+        return Ok(config);
+    }
+    if saw_matching_rate {
+        return Err(OutputError::NoSupportedSampleFormat {
+            requested: target_rate,
+        });
+    }
+    Err(OutputError::NoMatchingSampleRate {
+        requested: target_rate,
+    })
+}
+
+/// Request a 10 ms fixed buffer when the device's range allows it, otherwise
+/// let the backend pick its default.
+fn select_buffer_size(supported: &SupportedBufferSize, sample_rate: u32) -> BufferSize {
+    let target = sample_rate / (1_000 / TARGET_BUFFER_MS);
+    match supported {
+        SupportedBufferSize::Range { min, max }
+            if target > 0 && *min <= target && target <= *max =>
+        {
+            BufferSize::Fixed(target)
+        }
+        _ => BufferSize::Default,
+    }
+}
+
+/// Map one frame of `src` (`src_channels` samples) into `dst` (`dst_channels`).
+///
+/// - mono → any: duplicate to every device channel;
+/// - stereo → mono: average left and right (downmix);
+/// - stereo → stereo: left/right unchanged;
+/// - stereo → more: left/right then silence;
+/// - anything else: silence.
+fn map_frame(src: &[f32], dst: &mut [f32], src_channels: usize, dst_channels: usize) {
+    match (src_channels, dst_channels) {
+        (1, _) => dst.fill(src[0]),
+        (2, 1) => dst[0] = (src[0] + src[1]) * 0.5,
+        (2, 2) => {
+            dst[0] = src[0];
+            dst[1] = src[1];
+        }
+        (2, _) => {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2..].fill(0.0);
+        }
+        _ => dst.fill(0.0),
+    }
+}
+
+/// Map interleaved `src` (`src_channels`) into interleaved `dst`
+/// (`dst_channels`). `dst` is zero-filled first, so unwritten frames are
+/// silent. Returns the number of frames written. No allocation.
+fn map_channels(src: &[f32], src_channels: usize, dst: &mut [f32], dst_channels: usize) -> usize {
+    dst.fill(0.0);
+    if src_channels == 0 || dst_channels == 0 {
+        return 0;
+    }
+    let frames = (src.len() / src_channels).min(dst.len() / dst_channels);
+    for (frame_src, frame_dst) in src
+        .chunks_exact(src_channels)
+        .zip(dst.chunks_exact_mut(dst_channels))
+        .take(frames)
+    {
+        map_frame(frame_src, frame_dst, src_channels, dst_channels);
+    }
+    frames
+}
+
+/// Fill `dst` (interleaved, `device_channels`) from the shared player, mapping
+/// the take's channels onto the device's.
+///
+/// Writes silence instead of blocking when the UI holds the lock (`WouldBlock`),
+/// but recovers from a poisoned lock and keeps rendering. Never allocates.
+/// `scratch` must hold at least one frame of take samples.
+fn render_into(
+    shared: &Mutex<Player>,
+    scratch: &mut [f32],
+    dst: &mut [f32],
+    take_channels: usize,
+    device_channels: usize,
+) {
+    dst.fill(0.0);
+    if take_channels == 0 || device_channels == 0 {
+        return;
+    }
+    let max_frames = scratch.len() / take_channels;
+    if max_frames == 0 {
+        return;
+    }
+    let mut player = match shared.try_lock() {
+        Ok(guard) => guard,
+        // A panic poisoned the lock; recover the state rather than mute forever.
+        Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
+        // The UI thread holds the player: emit this buffer as silence rather
+        // than block the audio thread. See the module docs.
+        Err(_) => return,
+    };
+
+    let frame_count = dst.len() / device_channels;
+    let mut done = 0;
+    while done < frame_count {
+        let frames = (frame_count - done).min(max_frames);
+        let take = &mut scratch[..frames * take_channels];
+        let written = player.pull(take);
+        let written_frames = written / take_channels;
+        let dst_chunk = &mut dst[done * device_channels..(done + frames) * device_channels];
+        map_channels(
+            &take[..written_frames * take_channels],
+            take_channels,
+            dst_chunk,
+            device_channels,
+        );
+        done += frames;
+    }
+}
+
+/// A sample type the output backend can write.
+trait DeviceSample: SizedSample {
+    /// Convert a mapped `f32` sample in `-1.0..=1.0` to the device type.
+    fn from_unit(value: f32) -> Self;
+}
+
+/// Convert to `i16`: scale to the full-scale range, round to nearest, clamp.
+fn to_i16(value: f32) -> i16 {
+    let scaled = (value * 32_768.0).round();
+    scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+}
+
+/// Convert to `u16`: scale with the `32_768` origin, round, clamp.
+fn to_u16(value: f32) -> u16 {
+    let scaled = (value * 32_768.0).round() + 32_768.0;
+    scaled.clamp(0.0, f32::from(u16::MAX)) as u16
+}
+
+impl DeviceSample for f32 {
+    fn from_unit(value: f32) -> Self {
+        value
+    }
+}
+
+impl DeviceSample for i16 {
+    fn from_unit(value: f32) -> Self {
+        to_i16(value)
+    }
+}
+
+impl DeviceSample for u16 {
+    fn from_unit(value: f32) -> Self {
+        to_u16(value)
+    }
+}
+
+/// Build a cpal output stream over `player`.
+///
+/// The callback pulls from `player` through the shared lock, maps the take's
+/// channels onto the device's, and writes. It allocates nothing and never
+/// blocks (it uses `try_lock`); see [`render_into`].
+fn build_stream<T>(
+    device: &cpal::Device,
+    config: StreamConfig,
+    player: Arc<Mutex<Player>>,
+    take_channels: usize,
+) -> Result<cpal::Stream, OutputError>
+where
+    T: DeviceSample,
+{
+    let device_channels = usize::from(config.channels);
+    // Buffers are allocated here, once, and moved into the callback.
+    let mut scratch = vec![0.0_f32; CALLBACK_FRAMES * take_channels.max(1)];
+    let mut device_buf = vec![0.0_f32; CALLBACK_FRAMES * device_channels.max(1)];
+    let error_callback = |error: cpal::Error| {
+        eprintln!("aura-audio: output stream error: {error}");
+    };
+
+    device
+        .build_output_stream(
+            config,
+            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                let chunk_len = device_buf.len();
+                let mut offset = 0;
+                while offset < data.len() {
+                    let len = (data.len() - offset).min(chunk_len);
+                    let chunk = &mut device_buf[..len];
+                    render_into(&player, &mut scratch, chunk, take_channels, device_channels);
+                    for (slot, sample) in data[offset..offset + len].iter_mut().zip(chunk.iter()) {
+                        *slot = T::from_unit(*sample);
+                    }
+                    offset += len;
+                }
+            },
+            error_callback,
+            Some(Duration::from_millis(1_000)),
+        )
+        .map_err(OutputError::BuildStream)
+}
+
+/// A live output stream driving a [`Player`].
+///
+/// [`Output::new`] takes ownership of the [`Player`] (no copy of the rendered
+/// samples), opens the default device and starts the stream. The transport is
+/// paused, so the stream emits silence until [`Output::play`]. Dropping the
+/// handle stops the stream.
+pub struct Output {
+    stream: cpal::Stream,
+    player: Arc<Mutex<Player>>,
+    device_name: String,
+    sample_rate: u32,
+    channels: u16,
+    buffer_size: Option<u32>,
+    buffer_fixed: bool,
+}
+
+impl Output {
+    /// Open the default output device and take ownership of `player`.
+    ///
+    /// The configuration is chosen to match the take's sample rate; if none is
+    /// available, this returns [`OutputError::NoMatchingSampleRate`].
+    pub fn new(player: Player) -> Result<Self, OutputError> {
+        let take_rate = player.preview().sample_rate();
+        let take_channels = usize::from(player.preview().channels()).max(1);
+
+        let host = cpal::default_host();
+        let device = host.default_output_device().ok_or(OutputError::NoDevice)?;
+        let device_name = device
+            .description()
+            .map_err(OutputError::DeviceDescription)?
+            .name()
+            .to_owned();
+
+        let supported: Vec<cpal::SupportedStreamConfigRange> = device
+            .supported_output_configs()
+            .map_err(OutputError::SupportedConfigs)?
+            .collect();
+        let ranges: Vec<ConfigRange> = supported.iter().map(ConfigRange::from_cpal).collect();
+        let negotiated = select_config(&ranges, take_rate)?;
+
+        let chosen = supported
+            .iter()
+            .find(|range| {
+                range.min_sample_rate() <= negotiated.sample_rate
+                    && negotiated.sample_rate <= range.max_sample_rate()
+                    && range.channels() == negotiated.channels
+                    && range.sample_format() == negotiated.sample_format
+            })
+            .copied()
+            .ok_or(OutputError::NoMatchingSampleRate {
+                requested: take_rate,
+            })?;
+
+        let requested_buffer = select_buffer_size(chosen.buffer_size(), negotiated.sample_rate);
+        let config = StreamConfig {
+            channels: negotiated.channels,
+            sample_rate: negotiated.sample_rate,
+            buffer_size: requested_buffer,
+        };
+        let buffer_fixed = matches!(requested_buffer, BufferSize::Fixed(_));
+
+        let shared = Arc::new(Mutex::new(player));
+        let stream = match negotiated.sample_format {
+            SampleFormat::F32 => {
+                build_stream::<f32>(&device, config, Arc::clone(&shared), take_channels)?
+            }
+            SampleFormat::I16 => {
+                build_stream::<i16>(&device, config, Arc::clone(&shared), take_channels)?
+            }
+            SampleFormat::U16 => {
+                build_stream::<u16>(&device, config, Arc::clone(&shared), take_channels)?
+            }
+            // select_config only returns writable formats, so this is defensive.
+            _ => {
+                return Err(OutputError::NoSupportedSampleFormat {
+                    requested: take_rate,
+                });
+            }
+        };
+        let buffer_size = stream.buffer_size().ok();
+
+        // Streams start stopped; start it so the callback runs. The transport is
+        // still paused, so the first buffers are silence until `play`.
+        stream.play().map_err(OutputError::PlayStream)?;
+
+        Ok(Self {
+            stream,
+            player: shared,
+            device_name,
+            sample_rate: negotiated.sample_rate,
+            channels: negotiated.channels,
+            buffer_size,
+            buffer_fixed,
+        })
+    }
+
+    /// Human-readable name of the negotiated output device.
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    /// Negotiated sample rate, in Hz (equal to the take's rate).
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Negotiated device channel count.
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    /// Frames per callback the backend reports, if it can be queried.
+    pub fn buffer_size(&self) -> Option<u32> {
+        self.buffer_size
+    }
+
+    /// Whether the stream requested a fixed 10 ms buffer (rather than the
+    /// backend default).
+    pub fn buffer_is_fixed(&self) -> bool {
+        self.buffer_fixed
+    }
+
+    /// Refresh the shared player from `project`, applying any new edits.
+    ///
+    /// Reuses [`Player::sync`], which re-renders the edit list and keeps a
+    /// paused transport at a clamped position. Returns whether a re-render
+    /// happened.
+    ///
+    /// The render runs while the player lock is held, so a syncing call can
+    /// starve the device callback; while it cannot lock, the callback writes
+    /// silence, which may be heard as a brief drop while the edit is applied.
+    /// The project's sample rate must stay equal to the negotiated rate
+    /// (resampling is not implemented yet).
+    pub fn sync(&self, project: &Project) -> bool {
+        sync_player(&self.player, project)
+    }
+
+    /// Start playback from the current position (EDT-21).
+    pub fn play(&self) {
+        self.run(Command::Play);
+    }
+
+    /// Pause playback, keeping the position.
+    pub fn pause(&self) {
+        self.run(Command::Pause);
+    }
+
+    /// Toggle play/pause (EDT-21).
+    pub fn toggle(&self) {
+        self.run(Command::Toggle);
+    }
+
+    /// Stop (EDT-22): the first stop returns to the play start, a second to 0.
+    pub fn stop(&self) {
+        self.run(Command::Stop);
+    }
+
+    /// Seek to `secs`, clamped to the take. Keeps the play state.
+    pub fn seek_secs(&self, secs: f64) {
+        self.run(Command::SeekSecs(secs));
+    }
+
+    /// Whether playback is currently running.
+    pub fn is_playing(&self) -> bool {
+        self.lock_player().transport().is_playing()
+    }
+
+    /// Current position, in frames.
+    pub fn position_frames(&self) -> usize {
+        self.lock_player().transport().position_frames()
+    }
+
+    /// Current position, in seconds.
+    pub fn position_secs(&self) -> f64 {
+        self.lock_player()
+            .transport()
+            .position_secs(self.sample_rate)
+    }
+
+    fn run(&self, command: Command) {
+        let mut player = self.lock_player();
+        apply_command(&mut player, command, self.sample_rate);
+    }
+
+    /// Lock the shared player, recovering from a poisoned mutex so a panic on
+    /// one thread never wedges playback.
+    fn lock_player(&self) -> std::sync::MutexGuard<'_, Player> {
+        lock_recover(&self.player)
+    }
+}
+
+/// Lock a mutex, recovering the guard if a panic poisoned it.
+fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Refresh the shared player from `project` (see [`Output::sync`]), testable
+/// without a device.
+fn sync_player(shared: &Mutex<Player>, project: &Project) -> bool {
+    lock_recover(shared).sync(project)
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        // Stop the stream before the player is released. Ignore the result:
+        // a device that already went away has nothing left to stop.
+        let _ = self.stream.pause();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aura_doc::{Edit, Project, Range};
+    use aura_io::Wav;
+
+    const RATE: u32 = 48_000;
+
+    fn player(samples: &[f32], channels: u16) -> Player {
+        let project = Project::new(Wav {
+            sample_rate: RATE,
+            channels,
+            samples: samples.to_vec(),
+        });
+        Player::new(&project)
+    }
+
+    fn range(
+        min_rate: u32,
+        max_rate: u32,
+        channels: u16,
+        sample_format: SampleFormat,
+    ) -> ConfigRange {
+        ConfigRange {
+            min_rate,
+            max_rate,
+            channels,
+            sample_format,
+        }
+    }
+
+    fn map(src: &[f32], src_channels: usize, dst_channels: usize) -> Vec<f32> {
+        let frames = src.len() / src_channels;
+        let mut dst = vec![0.0; frames * dst_channels];
+        map_channels(src, src_channels, &mut dst, dst_channels);
+        dst
+    }
+
+    #[test]
+    fn mono_duplicates_to_every_device_channel() {
+        assert_eq!(
+            map(&[0.5, -0.5], 1, 2),
+            vec![0.5, 0.5, -0.5, -0.5],
+            "mono is copied to left and right"
+        );
+        assert_eq!(
+            map(&[0.25], 1, 4),
+            vec![0.25; 4],
+            "mono fills four channels"
+        );
+    }
+
+    #[test]
+    fn stereo_downmixes_to_mono_by_averaging() {
+        let out = map(&[1.0, 0.0, 0.5, -0.5], 2, 1);
+        assert_eq!(out, vec![0.5, 0.0], "stereo averages to mono");
+    }
+
+    #[test]
+    fn stereo_keeps_lr_and_silences_extra_channels() {
+        assert_eq!(
+            map(&[0.1, 0.2, 0.3, 0.4], 2, 4),
+            vec![0.1, 0.2, 0.0, 0.0, 0.3, 0.4, 0.0, 0.0],
+            "surround channels beyond L/R stay silent"
+        );
+    }
+
+    #[test]
+    fn select_config_picks_the_matching_rate() {
+        let ranges = [
+            range(44_100, 44_100, 2, SampleFormat::F32),
+            range(48_000, 48_000, 2, SampleFormat::F32),
+        ];
+        let chosen = select_config(&ranges, RATE).expect("48000 is offered");
+        assert_eq!(
+            chosen,
+            NegotiatedConfig {
+                sample_rate: RATE,
+                channels: 2,
+                sample_format: SampleFormat::F32,
+            }
+        );
+    }
+
+    #[test]
+    fn select_config_without_the_rate_is_a_typed_error() {
+        let ranges = [range(44_100, 44_100, 2, SampleFormat::F32)];
+        let error = select_config(&ranges, RATE).expect_err("48000 is not offered");
+        assert!(
+            matches!(
+                error,
+                OutputError::NoMatchingSampleRate { requested: 48_000 }
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("48000"),
+            "the message names the requested rate: {error}"
+        );
+    }
+
+    #[test]
+    fn select_config_prefers_float_then_stereo() {
+        let ranges = [
+            range(48_000, 48_000, 2, SampleFormat::I16),
+            range(48_000, 48_000, 8, SampleFormat::F32),
+            range(48_000, 48_000, 2, SampleFormat::F32),
+        ];
+        let chosen = select_config(&ranges, RATE).expect("a match exists");
+        assert_eq!(chosen.sample_format, SampleFormat::F32, "float wins");
+        assert_eq!(chosen.channels, 2, "stereo is preferred over 8 channels");
+    }
+
+    #[test]
+    fn selects_a_ten_ms_buffer_when_the_range_allows_it() {
+        let supported = SupportedBufferSize::Range { min: 256, max: 512 };
+        assert_eq!(
+            select_buffer_size(&supported, RATE),
+            BufferSize::Fixed(480),
+            "480 frames is 10 ms at 48 kHz"
+        );
+    }
+
+    #[test]
+    fn keeps_the_default_buffer_when_the_range_is_too_narrow() {
+        let supported = SupportedBufferSize::Range {
+            min: 512,
+            max: 1_024,
+        };
+        assert_eq!(
+            select_buffer_size(&supported, RATE),
+            BufferSize::Default,
+            "480 frames is outside the range"
+        );
+        assert_eq!(
+            select_buffer_size(&SupportedBufferSize::Unknown, RATE),
+            BufferSize::Default,
+            "an unknown range falls back to the default"
+        );
+    }
+
+    #[test]
+    fn converts_f32_to_i16_by_rounding_and_clamping() {
+        assert_eq!(to_i16(0.0), 0);
+        assert_eq!(to_i16(1.0), i16::MAX, "+1.0 clamps to full scale");
+        assert_eq!(
+            to_i16(-1.0),
+            i16::MIN,
+            "-1.0 maps to the negative full scale"
+        );
+        assert_eq!(to_i16(2.0), i16::MAX, "out of range clamps high");
+        assert_eq!(to_i16(-2.0), i16::MIN, "out of range clamps low");
+        assert_eq!(to_i16(0.5), 16_384, "a mid value rounds to nearest");
+    }
+
+    #[test]
+    fn converts_f32_to_u16_by_rounding_and_clamping() {
+        assert_eq!(to_u16(0.0), 32_768, "silence is the unsigned origin");
+        assert_eq!(to_u16(1.0), u16::MAX, "+1.0 clamps to full scale");
+        assert_eq!(to_u16(-1.0), 0, "-1.0 maps to zero");
+        assert_eq!(to_u16(2.0), u16::MAX, "out of range clamps high");
+        assert_eq!(to_u16(-2.0), 0, "out of range clamps low");
+        assert_eq!(to_u16(0.5), 49_152, "a mid value rounds to nearest");
+    }
+
+    #[test]
+    fn commands_reach_the_transport() {
+        let mut player = player(&[0.1; 96_000], 1);
+
+        apply_command(&mut player, Command::Play, RATE);
+        assert!(player.transport().is_playing(), "play starts the transport");
+
+        let mut out = [0.0; 2];
+        player.pull(&mut out);
+        assert_eq!(player.transport().position_frames(), 2);
+
+        apply_command(&mut player, Command::Pause, RATE);
+        assert!(
+            !player.transport().is_playing(),
+            "pause stops without moving"
+        );
+        assert_eq!(player.transport().position_frames(), 2);
+
+        apply_command(&mut player, Command::Toggle, RATE);
+        assert!(player.transport().is_playing(), "toggle resumes");
+        apply_command(&mut player, Command::Toggle, RATE);
+        assert!(!player.transport().is_playing(), "toggle pauses");
+
+        apply_command(&mut player, Command::SeekSecs(1.0), RATE);
+        assert_eq!(
+            player.transport().position_frames(),
+            48_000,
+            "seek lands one second in"
+        );
+
+        apply_command(&mut player, Command::Play, RATE);
+        player.pull(&mut out);
+        apply_command(&mut player, Command::Stop, RATE);
+        assert_eq!(
+            player.transport().position_frames(),
+            48_000,
+            "the first stop returns to the point play started"
+        );
+        assert!(!player.transport().is_playing());
+        apply_command(&mut player, Command::Stop, RATE);
+        assert_eq!(
+            player.transport().position_frames(),
+            0,
+            "the second stop goes to zero"
+        );
+    }
+
+    #[test]
+    fn render_pulls_and_maps_for_a_stereo_device() {
+        let mut player = player(&[0.5, -0.5, 0.25, -0.25], 1);
+        player.transport_mut().play();
+        let shared = Mutex::new(player);
+        let mut scratch = [0.0; 16];
+        let mut dst = [9.0; 4]; // two stereo frames
+
+        render_into(&shared, &mut scratch, &mut dst, 1, 2);
+
+        assert_eq!(
+            dst,
+            [0.5, 0.5, -0.5, -0.5],
+            "mono is duplicated across the stereo buffer"
+        );
+        assert_eq!(
+            shared.lock().unwrap().transport().position_frames(),
+            2,
+            "pulling advanced the transport by the mapped frames"
+        );
+    }
+
+    #[test]
+    fn render_writes_silence_when_the_take_is_paused() {
+        let player = player(&[1.0, 1.0, 1.0, 1.0], 1);
+        let shared = Mutex::new(player);
+        let mut scratch = [0.0; 16];
+        let mut dst = [9.0; 4];
+
+        render_into(&shared, &mut scratch, &mut dst, 1, 2);
+
+        assert_eq!(dst, [0.0; 4], "a paused take renders silence");
+        assert_eq!(shared.lock().unwrap().transport().position_frames(), 0);
+    }
+
+    #[test]
+    fn render_finishes_the_take_inside_the_callback() {
+        let mut player = player(&[0.1, 0.2, 0.3], 1);
+        player.transport_mut().play();
+        let shared = Mutex::new(player);
+        let mut scratch = [0.0; 16];
+        let mut dst = [9.0; 8]; // four stereo frames, take has three mono
+
+        render_into(&shared, &mut scratch, &mut dst, 1, 2);
+
+        assert_eq!(
+            dst,
+            [0.1, 0.1, 0.2, 0.2, 0.3, 0.3, 0.0, 0.0],
+            "the remaining frames play, then the rest of the buffer is silence"
+        );
+        let player = shared.lock().unwrap();
+        assert_eq!(
+            player.transport().position_frames(),
+            3,
+            "the position is pinned at the end"
+        );
+        assert!(player.transport().is_finished());
+        assert!(
+            !player.transport().is_playing(),
+            "playback stops at the end"
+        );
+    }
+
+    #[test]
+    fn render_recovers_from_a_poisoned_lock() {
+        let mut player = player(&[0.5, -0.5], 1);
+        player.transport_mut().play();
+        let shared = Mutex::new(player);
+
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = shared.lock().unwrap();
+            panic!("poison the lock on purpose");
+        }));
+        assert!(poisoned.is_err());
+        assert!(shared.lock().is_err(), "the mutex is now poisoned");
+
+        let mut scratch = [0.0; 16];
+        let mut dst = [9.0; 4];
+        render_into(&shared, &mut scratch, &mut dst, 1, 2);
+
+        assert_eq!(
+            dst,
+            [0.5, 0.5, -0.5, -0.5],
+            "a poisoned lock must not mute playback"
+        );
+    }
+
+    #[test]
+    fn sync_refreshes_the_shared_player_from_the_project() {
+        let mut project = Project::new(Wav {
+            sample_rate: RATE,
+            channels: 1,
+            samples: vec![1.0, 2.0, 3.0, 4.0],
+        });
+        let mut player = Player::new(&project);
+        player.transport_mut().seek_frames(3);
+        let shared = Mutex::new(player);
+
+        assert!(
+            !sync_player(&shared, &project),
+            "an unchanged project settles"
+        );
+
+        project.push(Edit::Delete {
+            range: Range::new(0, 2),
+        });
+        assert!(
+            sync_player(&shared, &project),
+            "an edit refreshes the cache"
+        );
+        {
+            let player = shared.lock().unwrap();
+            assert_eq!(player.preview().frames(), 2, "the take is re-rendered");
+            assert_eq!(
+                player.transport().position_frames(),
+                2,
+                "the position is kept and clamped to the shorter take"
+            );
+        }
+
+        let mut scratch = [0.0; 16];
+        let mut dst = [0.0; 4];
+        shared.lock().unwrap().transport_mut().play();
+        render_into(&shared, &mut scratch, &mut dst, 1, 2);
+        assert_eq!(
+            dst,
+            [3.0, 3.0, 4.0, 4.0],
+            "the callback plays the refreshed samples"
+        );
+    }
+}
