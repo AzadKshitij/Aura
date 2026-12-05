@@ -57,6 +57,13 @@ impl State {
             edit.set_scene_selection();
         }
     }
+
+    /// A `--scene trim` hook: select, trim, and keep the undo toast for a snapshot.
+    pub fn scene_trim(&mut self) {
+        if let Screen::Edit(edit) = &mut self.screen {
+            edit.scene_trim();
+        }
+    }
 }
 
 impl record::Host for State {

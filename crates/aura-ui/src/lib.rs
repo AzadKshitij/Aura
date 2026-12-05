@@ -19,9 +19,13 @@ const FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/JetBrainsMono.ttf"),
 ];
 
-/// Snapshots: `--scene selection` opens a take with a selection set.
+/// Snapshots: `--scene selection` opens a take with a selection set; `--scene trim` trims it
+/// and keeps the undo toast up.
 type Scene = (&'static str, fn(&mut app::State));
-const APP_SCENES: &[Scene] = &[("selection", app::State::scene_selection)];
+const APP_SCENES: &[Scene] = &[
+    ("selection", app::State::scene_selection),
+    ("trim", app::State::scene_trim),
+];
 
 /// Open the app window, or the component gallery with `--gallery`.
 pub fn run() {

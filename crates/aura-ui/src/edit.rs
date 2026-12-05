@@ -1,10 +1,10 @@
-//! The Edit screen: one saved take, drawn read-only, with a selection and zoom (EDT-01,
-//! EDT-02, EDT-04, EDT-07, EDT-21/22, EDT-25).
+//! The Edit screen: one saved take, a selection and zoom, the transport, and the edit actions
+//! of EDT-12/13/14/19/26/28.
 //!
-//! This slice opens a take, draws its peaks and a playhead, runs the transport, selects a time
-//! range by dragging, and zooms the lane. Editing operations are still not wired: the toolbar
-//! actions are present but disabled, and there is no overview strip or track panel. The waveform
-//! is one [`rune::Shape`] canvas, not one element per column.
+//! The source WAV is never rewritten. Every action pushes an [`aura_doc::Edit`] on the project's
+//! ordered edit list, refreshes the waveform from the re-rendered audio, syncs playback and
+//! leaves one undo step. Trim and ripple delete remove time; silence keeps it; fade, normalize
+//! and clip gain scale the selection or the whole take.
 //!
 //! Playback does not open an output device. [`Player`] renders the project and the poll loop
 //! pulls realtime-sized blocks from the cached render, so the playhead reads exactly the frames
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use aura_audio::{Output, Player};
-use aura_doc::Project;
+use aura_doc::{Edit, Project, Range};
 use aura_io::{Wav, read_wav};
 use aura_wave::{Peaks, Timeline};
 use rune::color::Color;
@@ -25,6 +25,7 @@ use rune::{
 
 use crate::components::{
     ChipTone, button_icon, button_secondary, button_with_icon, chip, popover, title_bar,
+    toast_action,
 };
 use crate::theme::{MOTION, Theme, radius, space};
 use crate::timecode::{format_khz, format_timecode, seconds_to_tenths};
@@ -55,6 +56,16 @@ const MIN_ZOOM: f64 = 25.0;
 const MAX_ZOOM: f64 = 800.0;
 /// A selection is at least this long so it is always usable (EDT-11).
 const MIN_SELECTION_MS: f64 = 10.0;
+/// How long an edit toast stays up (GLB-02, EDT-12).
+const TOAST_SECS: f64 = 6.0;
+/// Clip gain's floor, in dB (EDT-19).
+pub const GAIN_MIN_DB: f32 = -24.0;
+/// Clip gain's ceiling, in dB (EDT-19).
+pub const GAIN_MAX_DB: f32 = 12.0;
+/// Clip gain's wheel and keyboard nudge, in dB (EDT-19).
+pub const GAIN_STEP_DB: f32 = 0.5;
+/// Normalize's default peak target, −1.0 dBFS (EDT-14).
+const NORMALIZE_TARGET_DB: f32 = -1.0;
 
 /// Where playback comes from: a silent local player (headless, or before the device opens) or
 /// the real output device.
@@ -109,7 +120,50 @@ pub struct State {
     zoom_menu: bool,
     /// Set by `R`: the shell leaves Edit for a fresh Record screen (EDT-23).
     leave: bool,
+    /// Bumped after every audio change so the waveform and ruler memos rebuild.
+    take_version: u64,
+    /// The clip-gain slider value in dB (EDT-19). The displayed value is the gain baked into
+    /// the current target range (selection, or the whole take without one).
+    gain_db: f32,
+    /// The slider value when a gain drag started, so a cancelled drag restores it.
+    gain_drag_start: f32,
+    /// The bottom-left toast, replaced by each new one and cleared after six seconds.
+    toast: Option<Toast>,
 }
+
+/// The bottom-left notice after an edit (GLB-02, EDT-12).
+struct Toast {
+    message: String,
+    /// When it disappears, or `f64::INFINITY` for a snapshot scene that must stay visible.
+    until: f64,
+}
+
+/// What the UI does to selection, zoom and playhead after a committed edit. None of these is
+/// undoable (MOD-05, EDT-28).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AfterEdit {
+    clear_selection: bool,
+    refit: bool,
+    playhead_zero: bool,
+}
+
+const KEEP_VIEW: AfterEdit = AfterEdit {
+    clear_selection: false,
+    refit: false,
+    playhead_zero: false,
+};
+
+const CLEAR_SELECTION: AfterEdit = AfterEdit {
+    clear_selection: true,
+    refit: false,
+    playhead_zero: false,
+};
+
+const TRIM_VIEW: AfterEdit = AfterEdit {
+    clear_selection: true,
+    refit: true,
+    playhead_zero: true,
+};
 
 impl State {
     /// Open `path` as the Edit screen. A load failure is kept as an inline message.
@@ -138,6 +192,10 @@ impl State {
             drag_max_travel: 0.0,
             zoom_menu: false,
             leave: false,
+            take_version: 0,
+            gain_db: 0.0,
+            gain_drag_start: 0.0,
+            toast: None,
         };
 
         match read_wav(path) {
@@ -277,6 +335,7 @@ impl State {
         self.drag_anchor = Some(frame);
         self.drag_max_travel = 0.0;
         self.selection = None;
+        self.sync_gain_readout();
     }
 
     /// Record pointer travel so a drag that comes back near its start still counts as a drag.
@@ -293,6 +352,7 @@ impl State {
         };
         let selection = Selection::new(anchor, frame, self.take_frames());
         self.selection = (!selection.is_empty()).then_some(selection);
+        self.sync_gain_readout();
     }
 
     /// Release the drag: a click seeks and clears, a real drag keeps a selection of at least
@@ -302,6 +362,7 @@ impl State {
         if click {
             self.selection = None;
             self.seek_frames(click_frame);
+            self.sync_gain_readout();
             return;
         }
         if anchor.is_none() {
@@ -321,11 +382,316 @@ impl State {
             );
         }
         self.selection = (!selection.is_empty()).then_some(selection);
+        self.sync_gain_readout();
     }
 
     /// Clear the selection (Esc, or a click on the waveform).
     fn clear_selection(&mut self) {
         self.selection = None;
+        self.sync_gain_readout();
+    }
+
+    /// Whether a take is loaded and has at least one frame.
+    fn has_take(&self) -> bool {
+        self.loaded.is_ok() && self.take_frames() > 0
+    }
+
+    /// Whether `action` can run now (EDT-12/14/26).
+    fn action_enabled(&self, action: EditAction) -> bool {
+        action.enabled(
+            self.has_take(),
+            self.selection.filter(|selection| !selection.is_empty()),
+        )
+    }
+
+    /// The range an edit acts on: the selection when there is one, otherwise the whole take
+    /// (EDT-14). Trim, delete and silence only ever get a non-empty selection because they are
+    /// disabled without one.
+    fn edit_range(&self) -> Option<Range> {
+        let total = self.take_frames();
+        if total == 0 {
+            return None;
+        }
+        let (start, end) = match self.selection.filter(|selection| !selection.is_empty()) {
+            Some(selection) => (selection.start.min(total), selection.end.min(total)),
+            None => (0, total),
+        };
+        (end > start).then_some(Range::new(start, end))
+    }
+
+    /// Run one toolbar action. Returns its toast message, or `None` when it is disabled.
+    fn apply_action(&mut self, action: EditAction) -> Option<String> {
+        if !self.action_enabled(action) {
+            return None;
+        }
+        if action == EditAction::Trim {
+            return self.trim();
+        }
+        let range = self.edit_range()?;
+        let rate = f64::from(self.sample_rate.max(1));
+        let seconds = range.len() as f64 / rate;
+        let (edit, after, message) = match action {
+            EditAction::FadeIn => (
+                Edit::FadeIn { range },
+                KEEP_VIEW,
+                "Fade in applied".to_owned(),
+            ),
+            EditAction::FadeOut => (
+                Edit::FadeOut { range },
+                KEEP_VIEW,
+                "Fade out applied".to_owned(),
+            ),
+            EditAction::Normalize => (
+                Edit::Normalize {
+                    range,
+                    target: db_to_linear(NORMALIZE_TARGET_DB),
+                },
+                KEEP_VIEW,
+                "Normalized to −1.0 dBFS".to_owned(),
+            ),
+            EditAction::Delete => (
+                Edit::Delete { range },
+                CLEAR_SELECTION,
+                format!("Deleted {seconds:.1} s"),
+            ),
+            EditAction::Silence => (
+                Edit::Silence { range },
+                KEEP_VIEW,
+                format!("Silenced {seconds:.1} s"),
+            ),
+            EditAction::Trim => unreachable!("trim is handled above"),
+        };
+        self.commit(vec![edit], after);
+        Some(message)
+    }
+
+    /// EDT-12: remove everything outside the selection as one undo step, move the playhead to
+    /// 0, clear the selection and refit.
+    fn trim(&mut self) -> Option<String> {
+        let selection = self.selection.filter(|selection| !selection.is_empty())?;
+        let total = self.take_frames();
+        if total == 0 {
+            return None;
+        }
+        let start = selection.start.min(total);
+        let end = selection.end.min(total);
+        if end <= start {
+            return None;
+        }
+        let edits = trim_edits(start, end, total);
+        if edits.is_empty() {
+            // Selecting the whole take trims nothing: no edit, toast or undo step.
+            return None;
+        }
+        let seconds = (end - start) as f64 / f64::from(self.sample_rate.max(1));
+        self.commit(edits, TRIM_VIEW);
+        Some(format!("Trimmed {seconds:.1} s"))
+    }
+
+    /// Commit `edits` as one action, refresh the take and settle the view state. The project
+    /// stores the whole group behind one undo snapshot (EDT-12), so the 100-state cap counts
+    /// the action once.
+    fn commit(&mut self, edits: Vec<Edit>, after: AfterEdit) {
+        if edits.is_empty() {
+            return;
+        }
+        let Ok(loaded) = &mut self.loaded else {
+            return;
+        };
+        loaded.project.push_group(&edits);
+        if after.clear_selection {
+            self.selection = None;
+        }
+        self.refresh_take();
+        if after.playhead_zero {
+            self.seek_frames(0);
+        }
+        if after.refit {
+            self.zoom_fit();
+        }
+        self.gain_db = self.current_gain_db();
+    }
+
+    /// EDT-19: apply the difference between the slider and the gain already baked into the
+    /// target range, so dragging the slider does not compound. Returns its toast message.
+    fn commit_gain(&mut self) -> Option<String> {
+        let range = self.gain_range()?;
+        if range.is_empty() {
+            return None;
+        }
+        let target = clamp_gain_db(self.gain_db);
+        let current = self.gain_db_for(range);
+        let delta = round_gain_db(target - current);
+        self.gain_db = target;
+        if delta.abs() < 0.05 {
+            self.gain_db = current;
+            return None;
+        }
+        self.commit(vec![Edit::Gain { range, db: delta }], KEEP_VIEW);
+        self.gain_db = self.gain_db_for(range);
+        Some(if self.gain_db.abs() < 0.05 {
+            "Clip gain reset".to_owned()
+        } else {
+            format!("Clip gain {}", format_gain_db(self.gain_db))
+        })
+    }
+
+    /// Start a gain drag: remember the value so a cancelled drag can restore it.
+    fn begin_gain_drag(&mut self) {
+        self.gain_drag_start = self.gain_db;
+    }
+
+    /// Show a gain drag's live value (the waveform is not re-rendered until release).
+    fn preview_gain(&mut self, fraction: f32) {
+        self.gain_db = gain_from_fraction(fraction);
+    }
+
+    /// End a gain drag. A cancelled drag restores the start; a real one commits once and
+    /// returns its toast message (EDT-19).
+    fn finish_gain_drag(&mut self, cancelled: bool) -> Option<String> {
+        if cancelled {
+            self.gain_db = self.gain_drag_start;
+            None
+        } else {
+            self.commit_gain()
+        }
+    }
+
+    /// Re-render the project, rebuild the peaks, update the take length and sync playback.
+    /// This is what makes a changed take visible and audible (MOD-02).
+    fn refresh_take(&mut self) {
+        let rendered = match self.loaded.as_ref() {
+            Ok(loaded) => loaded.project.render(),
+            Err(_) => return,
+        };
+        let mono = mono_samples(&rendered);
+        self.sample_rate = rendered.sample_rate;
+        self.channels = rendered.channels;
+        self.duration_secs = rendered.duration_secs();
+        self.take_version = self.take_version.wrapping_add(1);
+        if let Ok(loaded) = &mut self.loaded {
+            loaded.peaks = Peaks::build(mono.as_ref(), rendered.sample_rate);
+            let Loaded {
+                project, playback, ..
+            } = loaded;
+            match playback {
+                Playback::Device(output) => {
+                    output.sync(project);
+                }
+                Playback::Silent(player) => {
+                    player.sync(project);
+                }
+                Playback::Unavailable => {}
+            }
+        }
+        self.last_poll = None;
+    }
+
+    /// The range the clip-gain slider targets: the selection, or the whole take without one
+    /// (EDT-19). `None` for an empty take.
+    fn gain_range(&self) -> Option<Range> {
+        let total = self.take_frames();
+        if total == 0 {
+            return None;
+        }
+        Some(
+            match self.selection.filter(|selection| !selection.is_empty()) {
+                Some(selection) => Range::new(selection.start.min(total), selection.end.min(total)),
+                None => Range::new(0, total),
+            },
+        )
+    }
+
+    /// The gain baked into `range` (EDT-19): the sum of `Gain` edits whose range equals it.
+    /// Scoping the sum to the slider's target range means a selection gain never leaks into
+    /// the whole-take readout, and the value shown is exactly what the next apply targets.
+    fn gain_db_for(&self, range: Range) -> f32 {
+        let Ok(loaded) = &self.loaded else {
+            return 0.0;
+        };
+        let sum = loaded
+            .project
+            .edits()
+            .iter()
+            .filter_map(|edit| match edit {
+                Edit::Gain {
+                    range: edit_range,
+                    db,
+                } if *edit_range == range => Some(*db),
+                _ => None,
+            })
+            .sum();
+        clamp_gain_db(sum)
+    }
+
+    /// The gain the slider shows: the gain baked into its current target range.
+    fn current_gain_db(&self) -> f32 {
+        self.gain_range()
+            .map_or(0.0, |range| self.gain_db_for(range))
+    }
+
+    /// Re-read the slider from the current target range (after the selection or take moved).
+    fn sync_gain_readout(&mut self) {
+        self.gain_db = self.current_gain_db();
+    }
+
+    fn can_undo(&self) -> bool {
+        self.loaded
+            .as_ref()
+            .is_ok_and(|loaded| loaded.project.can_undo())
+    }
+
+    fn can_redo(&self) -> bool {
+        self.loaded
+            .as_ref()
+            .is_ok_and(|loaded| loaded.project.can_redo())
+    }
+
+    /// EDT-28: undo one action. A grouped trim is one project state, so this is one step.
+    fn undo_step(&mut self) -> bool {
+        let Ok(loaded) = &mut self.loaded else {
+            return false;
+        };
+        if !loaded.project.undo() {
+            return false;
+        }
+        self.toast = None;
+        self.after_history_change();
+        true
+    }
+
+    /// EDT-28: redo the last undone action.
+    fn redo_step(&mut self) -> bool {
+        let Ok(loaded) = &mut self.loaded else {
+            return false;
+        };
+        if !loaded.project.redo() {
+            return false;
+        }
+        self.toast = None;
+        self.after_history_change();
+        true
+    }
+
+    /// Settle view state after undo/redo. Selection and playhead survive, clamped to the take
+    /// (MOD-05: they are not part of the history).
+    fn after_history_change(&mut self) {
+        self.refresh_take();
+        let total = self.take_frames();
+        if let Some(selection) = self.selection
+            && (selection.end > total || selection.start >= total)
+        {
+            self.selection = None;
+        }
+        if self.position_frames() > total {
+            self.seek_frames(total);
+        }
+        self.gain_db = self.current_gain_db();
+    }
+
+    /// Replace the bottom-left toast (GLB-02: one at a time).
+    fn show_toast(&mut self, message: String, until: f64) {
+        self.toast = Some(Toast { message, until });
     }
 
     /// Stop at the selection's out point (EDT-21). Returns whether playback was stopped.
@@ -376,6 +742,16 @@ impl State {
         self.zoom_percent = 100.0;
         self.view = View::full(self.duration_secs);
         self.seek_frames(selection.start);
+        self.sync_gain_readout();
+    }
+
+    /// A `--scene trim` hook: select the EDT-12 demo range, trim, and keep the toast up so a
+    /// headless snapshot shows the edited take with its undo notice.
+    pub fn scene_trim(&mut self) {
+        self.set_scene_selection();
+        if let Some(message) = self.trim() {
+            self.show_toast(message, f64::INFINITY);
+        }
     }
 
     /// The real output-device error from the last Play attempt, if any.
@@ -565,10 +941,15 @@ impl Host for State {
 /// Poll the transport: while playing, pull the frames that elapsed so the playhead follows
 /// [`aura_audio::Transport::position_frames`] rather than a wall clock (EDT-07).
 pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    if state.toast.as_ref().is_some_and(|toast| now >= toast.until) {
+        state.toast = None;
+        changed = true;
+    }
     let elapsed = state.last_poll.map_or(0.0, |last| (now - last).max(0.0));
     state.last_poll = Some(now);
     if !state.is_playing() {
-        return false;
+        return changed;
     }
 
     state.advance(elapsed);
@@ -579,7 +960,16 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     true
 }
 
-/// `Space` toggles playback (EDT-21); `R` asks the shell to return to Record (EDT-23).
+/// Run an action and show its toast (GLB-02). A disabled action leaves everything alone.
+fn run_action(state: &mut State, action: EditAction, tx: &mut Tx) {
+    if let Some(message) = state.apply_action(action) {
+        state.show_toast(message, tx.clock() + TOAST_SECS);
+        tx.wake_after(Duration::from_secs(6));
+    }
+}
+
+/// `Space` toggles playback (EDT-21); `R` asks the shell to return to Record (EDT-23). Editing
+/// shortcuts follow the map in 03 § Keyboard.
 pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.text_focused() {
         return false;
@@ -598,9 +988,59 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
             true
         }
+        Key::Text(typed)
+            if typed.eq_ignore_ascii_case("z")
+                && event.mods.ctrl
+                && !event.mods.alt
+                && !event.mods.logo =>
+        {
+            if !tx.key_repeat() {
+                if event.mods.shift {
+                    state.redo_step();
+                } else {
+                    state.undo_step();
+                }
+            }
+            true
+        }
         Key::Text(typed) if typed.eq_ignore_ascii_case("z") && event.mods.shift && no_command => {
             if !tx.key_repeat() {
                 state.zoom_to_selection();
+            }
+            true
+        }
+        Key::Text(typed) if typed.eq_ignore_ascii_case("t") && no_command => {
+            if !tx.key_repeat() {
+                run_action(state, EditAction::Trim, tx);
+            }
+            true
+        }
+        Key::Text(typed) if typed.eq_ignore_ascii_case("f") && no_command => {
+            if !tx.key_repeat() {
+                let action = if event.mods.shift {
+                    EditAction::FadeOut
+                } else {
+                    EditAction::FadeIn
+                };
+                run_action(state, action, tx);
+            }
+            true
+        }
+        Key::Text(typed) if typed.eq_ignore_ascii_case("n") && no_command => {
+            if !tx.key_repeat() {
+                run_action(state, EditAction::Normalize, tx);
+            }
+            true
+        }
+        Key::Delete if bare => {
+            if !tx.key_repeat() {
+                run_action(state, EditAction::Delete, tx);
+            }
+            true
+        }
+        Key::Backspace if bare => {
+            if !tx.key_repeat() {
+                run_action(state, EditAction::Silence, tx);
             }
             true
         }
@@ -671,7 +1111,29 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
             .child(zoom_scrim::<S>(&theme))
             .child(zoom_popover::<S>(state, &theme));
     }
+    if let Some(toast) = &state.toast {
+        // Bottom-left over the canvas, clear of the transport bar so the timecode stays visible.
+        root = root.child(
+            el().pin(
+                Some(space::XL),
+                None,
+                None,
+                Some(TRANSPORT_HEIGHT + space::MD),
+            )
+            .child(toast_notice::<S>(&theme, &toast.message)),
+        );
+    }
     root
+}
+
+/// The bottom-left edit toast: its Undo action is a real button that undoes the action that
+/// raised it; the message itself is inert (GLB-02).
+fn toast_notice<S: Host>(t: &Theme, message: &str) -> El {
+    toast_action(t, message, "Undo", Some("Ctrl+Z"), |s: &mut S| {
+        if let Some(state) = s.edit_state_mut() {
+            state.undo_step();
+        }
+    })
 }
 
 /// The loaded screen: toolbar, timeline (ruler + waveform) and transport.
@@ -693,6 +1155,7 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
         t.dark,
         state.sample_rate,
         state.duration_secs.to_bits(),
+        state.take_version,
         state.path.as_os_str(),
         view.start_secs.to_bits(),
         view.end_secs.to_bits(),
@@ -712,6 +1175,7 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
             t.dark,
             view.start_secs.to_bits(),
             view.end_secs.to_bits(),
+            state.take_version,
             state.path.as_os_str(),
         ),
         || ruler_strip::<S>(t, view, width),
@@ -842,9 +1306,9 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
     .child(transport_bar::<S>(state, t))
 }
 
-/// The docked toolbar: take name, format chip, the selection readout, zoom controls, the edit
-/// actions (disabled until a selection exists, EDT-12/13/14) and the way back to Record
-/// (EDT-23, EDT-25). Disabled actions have no handler.
+/// The docked toolbar: take name, format chip, the selection readout, zoom, undo/redo, the
+/// edit actions (EDT-12/13/14/26) and the way back to Record (EDT-23, EDT-25). Disabled
+/// actions have no handler, so nothing looks live that is not.
 fn toolbar<S: Host>(state: &State, t: &Theme) -> El {
     let mut bar = row()
         .w_full()
@@ -926,26 +1390,91 @@ fn toolbar<S: Host>(state: &State, t: &Theme) -> El {
     )
     .child(el().grow(1.0))
     .child(
-        button_with_icon(t, "✂", "Trim", true)
-            .help("Select a range first")
-            .help_keys(["T"]),
+        row()
+            .gap(space::XS)
+            .items_center()
+            .child(history_button::<S>(
+                t,
+                "↶",
+                "Undo",
+                "Ctrl+Z",
+                state.can_undo(),
+                false,
+            ))
+            .child(history_button::<S>(
+                t,
+                "↷",
+                "Redo",
+                "Ctrl+Shift+Z",
+                state.can_redo(),
+                true,
+            )),
     )
+    .child(el().w(1.0).h(20.0).fill(t.hairline))
     .child(
-        button_with_icon(t, "◐", "Fade", true)
-            .help("Select a range first")
-            .help_keys(["F"]),
+        row()
+            .gap(space::XS)
+            .items_center()
+            .child(action_button::<S>(t, state, EditAction::Trim))
+            .child(action_button::<S>(t, state, EditAction::FadeIn))
+            .child(action_button::<S>(t, state, EditAction::FadeOut))
+            .child(action_button::<S>(t, state, EditAction::Normalize))
+            .child(action_button::<S>(t, state, EditAction::Delete))
+            .child(action_button::<S>(t, state, EditAction::Silence)),
     )
-    .child(
-        button_with_icon(t, "≈", "Normalize", true)
-            .help("Select a range first")
-            .help_keys(["N"]),
-    )
+    .child(el().w(1.0).h(20.0).fill(t.hairline))
     .child(
         button_with_icon(t, "●", "Record", false)
             .help("Start a new recording — this take stays saved")
             .help_keys(["R"])
             .on_press(|s: &mut S| s.leave_edit()),
     )
+}
+
+/// One compact toolbar action. A disabled trim/delete/silence says why (EDT-12, EDT-26).
+fn action_button<S: Host>(t: &Theme, state: &State, action: EditAction) -> El {
+    let enabled = state.action_enabled(action);
+    let mut button = button_icon(
+        t,
+        action.glyph(),
+        action.label(),
+        Some(action.shortcut()),
+        !enabled,
+    );
+    if enabled {
+        button = button.on_press_tx(move |s: &mut S, tx| {
+            if let Some(state) = s.edit_state_mut() {
+                run_action(state, action, tx);
+            }
+        });
+    } else if action.needs_selection() {
+        button = button.help("Select a range first");
+    }
+    button
+}
+
+/// A toolbar undo or redo button, live only when the history has a step (EDT-28).
+fn history_button<S: Host>(
+    t: &Theme,
+    glyph: &str,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    redo: bool,
+) -> El {
+    let mut button = button_icon(t, glyph, label, Some(shortcut), !enabled);
+    if enabled {
+        button = button.on_press_tx(move |s: &mut S, _tx| {
+            if let Some(state) = s.edit_state_mut() {
+                if redo {
+                    state.redo_step();
+                } else {
+                    state.undo_step();
+                }
+            }
+        });
+    }
+    button
 }
 
 /// One row of the zoom popover. Disabled rows have no handler, so nothing looks live that is not.
@@ -1087,7 +1616,8 @@ fn ruler_strip<S: Host>(t: &Theme, view: View, width: f32) -> El {
     rail
 }
 
-/// The bottom transport bar: play/pause and the mono timecode. Zoom lives in the toolbar.
+/// The bottom transport bar: play/pause, the mono timecode and clip gain (EDT-19). Zoom lives
+/// in the toolbar.
 fn transport_bar<S: Host>(state: &State, t: &Theme) -> El {
     row()
         .w_full()
@@ -1105,6 +1635,118 @@ fn transport_bar<S: Host>(state: &State, t: &Theme) -> El {
                 .color(t.text),
         )
         .child(el().grow(1.0))
+        .child(gain_control::<S>(state, t))
+}
+
+/// The clip-gain control (EDT-19): a 120 pt rail from −24 to +12 dB, a mono readout and a
+/// tooltip. Dragging commits once on release; the wheel nudges 0.5 dB; double-click resets to
+/// 0 dB. Every commit is one undo step.
+fn gain_control<S: Host>(state: &State, t: &Theme) -> El {
+    const WIDTH: f32 = 120.0;
+    const KNOB: f32 = 12.0;
+    let enabled = state.has_take();
+    let fraction = gain_fraction(state.gain_db);
+    let knob_x = fraction * (WIDTH - KNOB);
+
+    let mut track = el()
+        .size(WIDTH, 20.0)
+        .fill(t.surface.alpha(0.0))
+        .role("slider")
+        .label("Clip gain")
+        .help("Clip gain")
+        .range_value(state.gain_db as f64, GAIN_MIN_DB as f64, GAIN_MAX_DB as f64)
+        .range_step(GAIN_STEP_DB as f64)
+        .child(
+            el().size(WIDTH, 4.0)
+                .absolute(0.0, 8.0)
+                .radius(radius::FULL)
+                .fill(t.surface_subtle),
+        )
+        .child(
+            el().size((fraction * WIDTH).max(0.0), 4.0)
+                .absolute(0.0, 8.0)
+                .radius(radius::FULL)
+                .fill(t.text)
+                .motion(MOTION),
+        )
+        .child(
+            el().size(KNOB, KNOB)
+                .absolute(knob_x, 4.0)
+                .radius(radius::FULL)
+                .fill(t.surface)
+                .border(1.0, t.text)
+                .motion(MOTION),
+        );
+
+    if enabled {
+        track = track
+            .focusable(true)
+            .focus_ring(2.0, 2.0, t.text)
+            .on_drag(move |s: &mut S, d, tx| {
+                let Some(state) = s.edit_state_mut() else {
+                    return;
+                };
+                let fraction = ((d.x - KNOB * 0.5) / (WIDTH - KNOB)).clamp(0.0, 1.0);
+                match d.phase {
+                    Phase::Down => {
+                        state.begin_gain_drag();
+                        state.preview_gain(fraction);
+                    }
+                    Phase::Move => state.preview_gain(fraction),
+                    Phase::Up => {
+                        if let Some(message) = state.finish_gain_drag(d.cancelled()) {
+                            state.show_toast(message, tx.clock() + TOAST_SECS);
+                            tx.wake_after(Duration::from_secs(6));
+                        }
+                    }
+                }
+            })
+            .on_double_press_tx(move |s: &mut S, tx| {
+                let Some(state) = s.edit_state_mut() else {
+                    return;
+                };
+                state.gain_db = 0.0;
+                if let Some(message) = state.commit_gain() {
+                    state.show_toast(message, tx.clock() + TOAST_SECS);
+                    tx.wake_after(Duration::from_secs(6));
+                }
+            })
+            .on_wheel(move |s: &mut S, e, tx| {
+                let Some(state) = s.edit_state_mut() else {
+                    return true;
+                };
+                let notches = if e.dy < 0.0 { 1.0 } else { -1.0 };
+                if e.dy != 0.0 {
+                    state.gain_db = nudge_gain_db(state.gain_db, notches);
+                    if let Some(message) = state.commit_gain() {
+                        state.show_toast(message, tx.clock() + TOAST_SECS);
+                        tx.wake_after(Duration::from_secs(6));
+                    }
+                }
+                true
+            });
+    } else {
+        track = track.disabled(true).opacity(0.4);
+    }
+
+    row()
+        .gap(space::SM)
+        .items_center()
+        .child(
+            text("Gain")
+                .nowrap()
+                .font(t.ui(12.0, 500.0))
+                .color(t.text_muted),
+        )
+        .child(track)
+        .child(
+            text(format_gain_db(state.gain_db))
+                .nowrap()
+                .w(56.0)
+                .align(Align::End)
+                .font(t.mono(12.0, 500.0))
+                .color(t.text),
+        )
 }
 
 /// The ink play/pause control (design: ink fill, paper glyph).
@@ -1279,6 +1921,152 @@ impl Selection {
     pub fn center_secs(&self, sample_rate: u32) -> f64 {
         (self.start_secs(sample_rate) + self.end_secs(sample_rate)) * 0.5
     }
+}
+
+/// An edit action from the toolbar or the keyboard (EDT-12/14/26).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditAction {
+    Trim,
+    FadeIn,
+    FadeOut,
+    Normalize,
+    Delete,
+    Silence,
+}
+
+impl EditAction {
+    /// Whether the action needs a selection (EDT-12, EDT-26); fade and normalize also run on
+    /// the whole take (EDT-14).
+    pub fn needs_selection(self) -> bool {
+        matches!(self, Self::Trim | Self::Delete | Self::Silence)
+    }
+
+    /// Whether the action can run: every action needs a take, and these need a selection too.
+    pub fn enabled(self, has_take: bool, selection: Option<Selection>) -> bool {
+        if !has_take {
+            return false;
+        }
+        let has_selection = selection.is_some_and(|selection| !selection.is_empty());
+        !self.needs_selection() || has_selection
+    }
+
+    /// The action's name, used by the tooltip and accessibility label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Trim => "Trim",
+            Self::FadeIn => "Fade in",
+            Self::FadeOut => "Fade out",
+            Self::Normalize => "Normalize",
+            Self::Delete => "Delete",
+            Self::Silence => "Silence",
+        }
+    }
+
+    /// The compact toolbar glyph.
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Self::Trim => "✂",
+            Self::FadeIn => "In",
+            Self::FadeOut => "Out",
+            Self::Normalize => "N",
+            Self::Delete => "Del",
+            Self::Silence => "Sil",
+        }
+    }
+
+    /// The keyboard shortcut shown in the tooltip.
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Self::Trim => "T",
+            Self::FadeIn => "F",
+            Self::FadeOut => "Shift+F",
+            Self::Normalize => "N",
+            Self::Delete => "Delete",
+            Self::Silence => "Backspace",
+        }
+    }
+}
+
+/// The two ripple deletes that trim a take to `start..end` (EDT-12), in the order the edit list
+/// applies them: the head first (later frames shift left), then the tail. The result is exactly
+/// the selected frames.
+pub fn trim_edits(start: usize, end: usize, total: usize) -> Vec<Edit> {
+    let start = start.min(total);
+    let end = end.min(total);
+    if end <= start {
+        return Vec::new();
+    }
+    let mut edits = Vec::new();
+    if start > 0 {
+        edits.push(Edit::Delete {
+            range: Range::new(0, start),
+        });
+    }
+    // After the head delete, the kept selection ends at `end - start` in the shrunken take.
+    let kept_end = end - start;
+    let remaining = total - start;
+    if kept_end < remaining {
+        edits.push(Edit::Delete {
+            range: Range::new(kept_end, remaining),
+        });
+    }
+    edits
+}
+
+/// Clamp clip gain to EDT-19's range and round it to a tenth of a dB so the slider and the
+/// readout agree. A non-finite value falls back to the 0 dB default.
+pub fn clamp_gain_db(db: f32) -> f32 {
+    if !db.is_finite() {
+        return 0.0;
+    }
+    round_gain_db(db).clamp(GAIN_MIN_DB, GAIN_MAX_DB)
+}
+
+/// Round a gain to a tenth of a dB without clamping (used for deltas, which may exceed the
+/// slider's own range while two in-range values differ).
+pub fn round_gain_db(db: f32) -> f32 {
+    if !db.is_finite() {
+        return 0.0;
+    }
+    (db * 10.0).round() / 10.0
+}
+
+/// Nudge `current` by `notches` wheel steps of [`GAIN_STEP_DB`], clamped to EDT-19's range.
+pub fn nudge_gain_db(current: f32, notches: f32) -> f32 {
+    clamp_gain_db(clamp_gain_db(current) + notches * GAIN_STEP_DB)
+}
+
+/// `0.0 dB`, `+3.0 dB` or `−6.5 dB` for the clip-gain readout.
+pub fn format_gain_db(db: f32) -> String {
+    let db = clamp_gain_db(db);
+    if db.abs() < 0.05 {
+        "0.0 dB".to_owned()
+    } else if db > 0.0 {
+        format!("+{db:.1} dB")
+    } else {
+        format!("{db:.1} dB")
+    }
+}
+
+/// Where clip gain sits on a 0–1 slider track (EDT-19).
+pub fn gain_fraction(db: f32) -> f32 {
+    let db = clamp_gain_db(db);
+    ((db - GAIN_MIN_DB) / (GAIN_MAX_DB - GAIN_MIN_DB)).clamp(0.0, 1.0)
+}
+
+/// The clip gain at `fraction` of the slider track (EDT-19).
+pub fn gain_from_fraction(fraction: f32) -> f32 {
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    clamp_gain_db(GAIN_MIN_DB + fraction * (GAIN_MAX_DB - GAIN_MIN_DB))
+}
+
+/// dBFS to linear amplitude, e.g. −1.0 dBFS → 0.891.
+fn db_to_linear(db: f32) -> f32 {
+    10.0_f32.powf(db / 20.0)
 }
 
 /// The visible window at `zoom_percent`, keeping the time at `anchor_secs` under the same
@@ -2190,6 +2978,443 @@ mod tests {
             View::full(state.duration_secs),
             "100% is exactly the whole take, with no blank space"
         );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // --- S7c: edit actions, clip gain, undo/redo (EDT-12/14/19/26/28) --------------------
+
+    /// Write a mono test take and open it as a headless Edit screen.
+    fn edit_state(samples: Vec<f32>, rate: u32, label: &str) -> (State, PathBuf) {
+        use aura_io::{WavFormat, write_wav};
+
+        let path =
+            std::env::temp_dir().join(format!("aura-ui-s7c-{label}-{}.wav", std::process::id()));
+        let wav = Wav {
+            sample_rate: rate,
+            channels: 1,
+            samples,
+        };
+        write_wav(&path, &wav, WavFormat::Pcm16).expect("write the test take");
+        (State::open(&path, true), path)
+    }
+
+    /// The project's current render, for exact before/after comparisons.
+    fn rendered_samples(state: &State) -> Vec<f32> {
+        state
+            .loaded
+            .as_ref()
+            .expect("the take loads")
+            .project
+            .render()
+            .samples
+    }
+
+    #[test]
+    fn edit_action_enabling_needs_a_take_and_a_selection() {
+        let selection = Some(Selection { start: 10, end: 20 });
+        let empty_selection = Some(Selection { start: 10, end: 10 });
+
+        for action in [EditAction::Trim, EditAction::Delete, EditAction::Silence] {
+            assert!(action.needs_selection());
+            assert!(!action.enabled(false, selection), "{action:?} needs a take");
+            assert!(!action.enabled(true, None), "{action:?} needs a selection");
+            assert!(
+                !action.enabled(true, empty_selection),
+                "an empty selection is no selection"
+            );
+            assert!(action.enabled(true, selection));
+        }
+
+        for action in [
+            EditAction::FadeIn,
+            EditAction::FadeOut,
+            EditAction::Normalize,
+        ] {
+            assert!(!action.needs_selection());
+            assert!(action.enabled(true, None), "works on the whole take");
+            assert!(action.enabled(true, selection));
+            assert!(!action.enabled(false, None));
+        }
+    }
+
+    #[test]
+    fn trim_edits_keep_exactly_the_selected_frames() {
+        let source: Vec<f32> = (0..100).map(|index| index as f32 / 100.0).collect();
+
+        let render = |start: usize, end: usize| {
+            let mut project = Project::new(Wav {
+                sample_rate: 48_000,
+                channels: 1,
+                samples: source.clone(),
+            });
+            let edits = trim_edits(start, end, 100);
+            for edit in &edits {
+                project.push(*edit);
+            }
+            (edits.len(), project.render().samples)
+        };
+
+        let (edits, kept) = render(20, 60);
+        assert_eq!(edits, 2, "head and tail are two ripple deletes");
+        assert_eq!(kept, source[20..60]);
+
+        let (edits, kept) = render(0, 40);
+        assert_eq!(edits, 1, "a selection at the start only deletes the tail");
+        assert_eq!(kept, source[0..40]);
+
+        let (edits, kept) = render(60, 100);
+        assert_eq!(edits, 1, "a selection at the end only deletes the head");
+        assert_eq!(kept, source[60..]);
+
+        assert!(
+            trim_edits(0, 100, 100).is_empty(),
+            "the whole take is a no-op"
+        );
+        assert!(
+            trim_edits(40, 20, 100).is_empty(),
+            "an inverted range is a no-op"
+        );
+    }
+
+    #[test]
+    fn trim_clears_selection_resets_playhead_and_refits() {
+        let (mut state, path) = edit_state(vec![0.2; 8_000 * 30], 8_000, "trim");
+        state.set_scene_selection();
+        let before_version = state.take_version;
+        let before = rendered_samples(&state);
+
+        let message = state.trim().expect("a selection trims");
+        assert_eq!(message, "Trimmed 16.2 s");
+
+        assert!(state.selection.is_none(), "EDT-12 clears the selection");
+        assert_eq!(state.position_frames(), 0, "EDT-12 moves the playhead to 0");
+        assert_eq!(state.zoom_percent, 100.0);
+        assert_eq!(state.view, View::full(state.duration_secs));
+        assert!((state.duration_secs - 16.2).abs() < 1e-9);
+        assert_eq!(state.take_frames(), (16.2 * 8_000.0) as usize);
+        assert!(state.take_version > before_version, "the take changed");
+        assert!(state.can_undo());
+        let trimmed = rendered_samples(&state);
+
+        assert!(state.undo_step());
+        assert!((state.duration_secs - 30.0).abs() < 1e-9);
+        assert_eq!(state.take_frames(), 8_000 * 30);
+        assert_eq!(
+            rendered_samples(&state),
+            before,
+            "undo restores the samples"
+        );
+
+        assert!(state.redo_step());
+        assert_eq!(rendered_samples(&state), trimmed, "redo restores the trim");
+        assert!((state.duration_secs - 16.2).abs() < 1e-9);
+        assert!(!state.can_redo());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn delete_ripples_and_silence_keeps_time() {
+        let (mut state, path) = edit_state(vec![0.25; 8_000 * 2], 8_000, "delete-silence");
+        let total = state.take_frames();
+        let original = rendered_samples(&state);
+
+        assert!(
+            state.apply_action(EditAction::Delete).is_none(),
+            "Delete needs a selection"
+        );
+        assert!(
+            state.apply_action(EditAction::Silence).is_none(),
+            "Silence needs a selection"
+        );
+
+        state.selection = Some(Selection::new(4_000, 8_000, total));
+        let message = state.apply_action(EditAction::Delete).expect("delete runs");
+        assert_eq!(message, "Deleted 0.5 s");
+        assert_eq!(state.take_frames(), total - 4_000, "Delete removes time");
+        assert!(state.selection.is_none());
+
+        assert!(state.undo_step());
+        assert_eq!(state.take_frames(), total);
+        assert_eq!(rendered_samples(&state), original, "delete undo is exact");
+
+        state.selection = Some(Selection::new(4_000, 8_000, total));
+        let message = state
+            .apply_action(EditAction::Silence)
+            .expect("silence runs");
+        assert_eq!(message, "Silenced 0.5 s");
+        assert_eq!(state.take_frames(), total, "Silence keeps time");
+        assert_eq!(
+            state.selection,
+            Some(Selection::new(4_000, 8_000, total)),
+            "Silence keeps the selection (EDT-26)"
+        );
+        let samples = rendered_samples(&state);
+        assert!(samples[4_000..8_000].iter().all(|sample| *sample == 0.0));
+        assert!(samples[..4_000].iter().any(|sample| *sample != 0.0));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clip_gain_clamps_rounds_and_nudges() {
+        assert_eq!(clamp_gain_db(20.0), GAIN_MAX_DB);
+        assert_eq!(clamp_gain_db(-30.0), GAIN_MIN_DB);
+        assert_eq!(clamp_gain_db(3.14159), 3.1);
+        assert_eq!(clamp_gain_db(f32::NAN), 0.0);
+        assert_eq!(clamp_gain_db(f32::INFINITY), 0.0);
+
+        assert_eq!(nudge_gain_db(0.0, 1.0), 0.5);
+        assert_eq!(nudge_gain_db(0.0, -1.0), -0.5);
+        assert_eq!(nudge_gain_db(11.8, 1.0), 12.0, "the top clamps");
+        assert_eq!(nudge_gain_db(-23.8, -1.0), -24.0, "the floor clamps");
+
+        assert_eq!(format_gain_db(0.0), "0.0 dB");
+        assert_eq!(format_gain_db(3.0), "+3.0 dB");
+        assert_eq!(format_gain_db(-6.5), "-6.5 dB");
+
+        assert_eq!(gain_fraction(GAIN_MIN_DB), 0.0);
+        assert_eq!(gain_fraction(GAIN_MAX_DB), 1.0);
+        assert_eq!(gain_from_fraction(0.0), GAIN_MIN_DB);
+        assert_eq!(gain_from_fraction(1.0), GAIN_MAX_DB);
+        assert_eq!(gain_from_fraction(0.5), -6.0, "the middle is −6 dB");
+    }
+
+    #[test]
+    fn clip_gain_applies_over_selection_or_take_and_undoes_exactly() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000 * 2], 8_000, "clip-gain");
+        let total = state.take_frames();
+        let original = rendered_samples(&state);
+
+        state.gain_db = 6.0;
+        let message = state.commit_gain().expect("gain commits");
+        assert_eq!(message, "Clip gain +6.0 dB");
+        assert_eq!(state.gain_db, 6.0);
+        let gained = rendered_samples(&state);
+        let peak = gained
+            .iter()
+            .fold(0.0_f32, |max, sample| max.max(sample.abs()));
+        assert!(
+            (peak - 0.2).abs() < 0.01,
+            "6 dB is about double, got {peak}"
+        );
+
+        assert!(state.undo_step());
+        assert_eq!(rendered_samples(&state), original, "gain undo is exact");
+        assert_eq!(state.gain_db, 0.0, "the whole-take readout returns to 0");
+        assert!(state.redo_step());
+        assert_eq!(rendered_samples(&state), gained, "gain redo is exact");
+        assert_eq!(state.gain_db, 6.0);
+        assert!(state.undo_step());
+
+        // A selection scopes the same edit, and the readout follows the range.
+        state.selection = Some(Selection::new(0, 4_000, total));
+        state.sync_gain_readout();
+        assert_eq!(state.gain_db, 0.0, "this range has no gain yet");
+        state.gain_db = -6.0;
+        state
+            .commit_gain()
+            .expect("gain commits over the selection");
+        assert_eq!(state.gain_db, -6.0, "the readout is the scoped gain");
+        let scoped = rendered_samples(&state);
+        assert!(scoped[..4_000].iter().all(|sample| sample.abs() < 0.06));
+        assert!(scoped[4_000..].iter().all(|sample| sample.abs() > 0.09));
+
+        state.clear_selection();
+        assert_eq!(
+            state.gain_db, 0.0,
+            "the whole-take readout ignores a scoped gain"
+        );
+        assert!(state.undo_step());
+        assert_eq!(rendered_samples(&state), original, "scoped undo is exact");
+        assert!(state.redo_step());
+        assert_eq!(rendered_samples(&state), scoped, "scoped redo is exact");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn undo_and_redo_restore_the_rendered_samples_exactly() {
+        let samples: Vec<f32> = (0..8_000 * 2)
+            .map(|index| (index as f32 * 0.01).sin() * 0.4)
+            .collect();
+        let (mut state, path) = edit_state(samples, 8_000, "undo-exact");
+        let before = rendered_samples(&state);
+
+        state.selection = Some(Selection::new(2_000, 6_000, state.take_frames()));
+        state.apply_action(EditAction::FadeIn).expect("fade runs");
+        state.selection = None;
+        state
+            .apply_action(EditAction::Normalize)
+            .expect("normalize runs");
+        let after = rendered_samples(&state);
+        assert_ne!(before, after, "the edits changed the audio");
+
+        assert!(state.undo_step());
+        assert!(state.undo_step());
+        assert_eq!(rendered_samples(&state), before, "undo is exact");
+
+        assert!(state.redo_step());
+        assert!(state.redo_step());
+        assert_eq!(rendered_samples(&state), after, "redo is exact");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn deleting_everything_leaves_an_empty_take() {
+        let (mut state, path) = edit_state(vec![0.3; 8_000], 8_000, "delete-all");
+        let total = state.take_frames();
+        let original = rendered_samples(&state);
+        state.selection = Some(Selection::new(0, total, total));
+
+        let message = state.apply_action(EditAction::Delete).expect("delete runs");
+        assert_eq!(message, "Deleted 1.0 s");
+        assert_eq!(state.take_frames(), 0);
+        assert_eq!(state.duration_secs, 0.0);
+        assert_eq!(state.position_frames(), 0);
+        assert!(!state.is_playing());
+        assert!(
+            waveform_rects_view(state.peaks().expect("peaks"), View::full(0.0), 200.0, 100.0)
+                .is_empty(),
+            "an empty take draws no waveform"
+        );
+
+        assert!(state.undo_step(), "an empty take is still undoable");
+        assert_eq!(state.take_frames(), total);
+        assert_eq!(
+            rendered_samples(&state),
+            original,
+            "undoing delete-all restores the samples exactly"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_edit_refreshes_the_waveform_from_the_new_take() {
+        let (mut state, path) = edit_state(vec![0.5; 8_000], 8_000, "wave-refresh");
+        let version = state.take_version;
+        state.selection = Some(Selection::new(0, 8_000, 8_000));
+
+        state
+            .apply_action(EditAction::Silence)
+            .expect("silence runs");
+
+        assert!(state.take_version > version, "the memo key changes");
+        assert_eq!(state.take_frames(), 8_000, "silence keeps the length");
+        let (min, max) = state
+            .peaks()
+            .expect("peaks")
+            .columns(0, 8_000, 1)
+            .into_iter()
+            .next()
+            .expect("one column");
+        assert_eq!((min, max), (0.0, 0.0), "the peaks show silence now");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn trimming_the_whole_take_is_a_no_op() {
+        let (mut state, path) = edit_state(vec![0.2; 8_000], 8_000, "whole-trim");
+        let total = state.take_frames();
+        state.selection = Some(Selection::new(0, total, total));
+        let version = state.take_version;
+        let before = rendered_samples(&state);
+
+        assert!(state.trim().is_none(), "there is nothing to remove");
+        assert_eq!(state.take_version, version, "the take did not change");
+        assert_eq!(rendered_samples(&state), before);
+        assert_eq!(
+            state.selection,
+            Some(Selection::new(0, total, total)),
+            "the selection stays"
+        );
+        assert_eq!(state.take_frames(), total);
+        assert!(!state.can_undo(), "no undo step was created");
+        assert!(!state.undo_step());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gain_drag_commits_one_step_and_cancels_cleanly() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000], 8_000, "gain-drag");
+        let before = rendered_samples(&state);
+        let version = state.take_version;
+
+        state.begin_gain_drag();
+        state.preview_gain(1.0);
+        state.preview_gain(0.75);
+        assert!(
+            state.finish_gain_drag(true).is_none(),
+            "a cancelled drag commits nothing"
+        );
+        assert_eq!(state.gain_db, 0.0, "the start value comes back");
+        assert_eq!(state.take_version, version);
+
+        state.begin_gain_drag();
+        state.preview_gain(0.75);
+        let message = state.finish_gain_drag(false).expect("the drag commits");
+        assert_eq!(message, "Clip gain +3.0 dB");
+        assert_eq!(
+            state.loaded.as_ref().expect("take").project.edits().len(),
+            1,
+            "one Edit::Gain for the whole gesture"
+        );
+        let gained = rendered_samples(&state);
+        assert_ne!(gained, before);
+
+        assert!(state.undo_step());
+        assert_eq!(
+            rendered_samples(&state),
+            before,
+            "one undo reverts the whole drag"
+        );
+        assert!(state.redo_step());
+        assert_eq!(rendered_samples(&state), gained);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_empty_take_keeps_actions_and_transport_safe() {
+        let (mut state, path) = edit_state(vec![0.2; 4_000], 8_000, "empty-safe");
+        let total = state.take_frames();
+        state.selection = Some(Selection::new(0, total, total));
+        state
+            .apply_action(EditAction::Delete)
+            .expect("delete everything");
+        assert_eq!(state.take_frames(), 0);
+
+        for action in [
+            EditAction::Trim,
+            EditAction::FadeIn,
+            EditAction::FadeOut,
+            EditAction::Normalize,
+            EditAction::Delete,
+            EditAction::Silence,
+        ] {
+            assert!(
+                state.apply_action(action).is_none(),
+                "{action:?} must be disabled on an empty take"
+            );
+        }
+        assert!(state.trim().is_none());
+        assert!(state.commit_gain().is_none());
+
+        state.toggle();
+        assert!(!state.is_playing(), "an empty take never starts");
+        state.advance(1.0);
+        state.seek_frames(500);
+        assert_eq!(state.position_frames(), 0);
+        assert_eq!(state.position_secs(), 0.0);
+        assert_eq!(state.selection_readout(), None);
+
+        assert!(state.undo_step());
+        assert_eq!(state.take_frames(), total);
 
         let _ = std::fs::remove_file(&path);
     }

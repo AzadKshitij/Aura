@@ -132,11 +132,23 @@ impl Project {
 
     /// Commit `edit`, saving the previous list for undo and clearing redo.
     pub fn push(&mut self, edit: Edit) {
+        self.push_group(std::slice::from_ref(&edit));
+    }
+
+    /// Commit several edits as **one undo step** (EDT-12): one snapshot covers the whole
+    /// group, so a single [`Project::undo`] restores the list from before the first edit.
+    ///
+    /// An empty group is a no-op. The 100-state cap applies to snapshots, not edits, so a
+    /// group counts once no matter how many entries it appends.
+    pub fn push_group(&mut self, edits: &[Edit]) {
+        if edits.is_empty() {
+            return;
+        }
         if self.undo.len() == UNDO_LIMIT {
             self.undo.remove(0);
         }
         self.undo.push(self.edits.clone());
-        self.edits.push(edit);
+        self.edits.extend_from_slice(edits);
         self.redo.clear();
     }
 
@@ -685,6 +697,87 @@ mod tests {
             steps, UNDO_LIMIT,
             "history keeps exactly the last 100 states"
         );
+    }
+
+    #[test]
+    fn push_group_undoes_all_edits_as_one_step() {
+        let mut project = mono(&[1.0, 2.0, 3.0, 4.0]);
+        let initial = rendered(&project);
+
+        project.push_group(&[
+            Edit::Silence {
+                range: Range::new(0, 1),
+            },
+            Edit::Delete {
+                range: Range::new(2, 3),
+            },
+        ]);
+        assert_eq!(rendered(&project), [0.0, 2.0, 4.0]);
+
+        assert!(project.undo());
+        assert_eq!(
+            rendered(&project),
+            initial,
+            "one undo restores the whole group"
+        );
+        assert!(!project.can_undo(), "the group counted as one state");
+        assert!(project.can_redo());
+    }
+
+    #[test]
+    fn push_group_redo_restores_the_whole_group() {
+        let mut project = mono(&[1.0, 2.0, 3.0, 4.0]);
+        project.push_group(&[
+            Edit::Silence {
+                range: Range::new(0, 1),
+            },
+            Edit::Delete {
+                range: Range::new(2, 3),
+            },
+        ]);
+        let after = rendered(&project);
+
+        assert!(project.undo());
+        assert!(project.redo());
+        assert_eq!(rendered(&project), after, "redo restores the whole group");
+        assert!(!project.can_redo());
+    }
+
+    #[test]
+    fn push_group_respects_the_one_hundred_state_cap() {
+        let mut project = mono(&[1.0, 1.0]);
+        for step in 0..150 {
+            project.push_group(&[
+                Edit::Gain {
+                    range: Range::new(0, 1),
+                    db: step as f32 * 0.1,
+                },
+                Edit::Gain {
+                    range: Range::new(1, 2),
+                    db: step as f32 * 0.1,
+                },
+            ]);
+        }
+
+        let mut steps = 0;
+        while project.undo() {
+            steps += 1;
+        }
+        assert_eq!(steps, UNDO_LIMIT, "the cap counts snapshots, one per group");
+        assert_eq!(
+            project.edits().len(),
+            (150 - UNDO_LIMIT) * 2,
+            "each unreachable group still holds both of its edits"
+        );
+    }
+
+    #[test]
+    fn an_empty_push_group_is_a_noop() {
+        let mut project = mono(&[1.0, 2.0]);
+        project.push_group(&[]);
+        assert!(!project.can_undo());
+        assert!(!project.can_redo());
+        assert_eq!(rendered(&project), [1.0, 2.0]);
     }
 
     #[test]

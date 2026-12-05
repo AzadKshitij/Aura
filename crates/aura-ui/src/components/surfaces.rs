@@ -3,7 +3,7 @@
 use rune::{El, Shadow, col, el, row, text};
 
 use crate::components::buttons::button_icon;
-use crate::theme::{Theme, radius, space};
+use crate::theme::{MOTION, Theme, radius, space};
 
 fn ambient(t: &Theme) -> Shadow {
     Shadow {
@@ -66,6 +66,57 @@ pub fn toast(t: &Theme, message: &str, action: Option<&str>) -> El {
         );
     }
     body
+}
+
+/// A toast whose action is a real button (GLB-02). The message is inert text; only the action
+/// takes focus and runs `on_action`, so clicking near the notice never performs the action.
+pub fn toast_action<S: 'static>(
+    t: &Theme,
+    message: &str,
+    action: &str,
+    shortcut: Option<&str>,
+    on_action: impl Fn(&mut S) + 'static,
+) -> El {
+    let mut button = row()
+        .h(24.0)
+        .px(space::SM)
+        .center()
+        .radius(radius::SM)
+        .role("button")
+        .label(action)
+        .help(action)
+        .child(
+            text(action)
+                .nowrap()
+                .font(t.ui(14.0, 500.0))
+                .color(t.signal),
+        )
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.canvas)
+        .hover_fill(t.canvas.alpha(0.10))
+        .press_fill(t.canvas.alpha(0.18))
+        .hover_motion(MOTION, MOTION)
+        .press_motion(MOTION, MOTION)
+        .on_press(move |s: &mut S| on_action(s));
+    if let Some(shortcut) = shortcut {
+        button = button.help_keys([shortcut]);
+    }
+
+    row()
+        .padding(space::SM + 4.0)
+        .gap(space::MD)
+        .radius(radius::MD)
+        .items_center()
+        .fill(t.text)
+        .role("status")
+        .label(format!("{message}. {action}"))
+        .child(
+            text(message)
+                .nowrap()
+                .font(t.ui(14.0, 500.0))
+                .color(t.canvas),
+        )
+        .child(button)
 }
 
 /// The tooltip pill: 12 pt paper text on ink, with an optional mono shortcut at the right.
