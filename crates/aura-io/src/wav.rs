@@ -181,6 +181,10 @@ pub enum IoError {
     TooLarge { bytes: usize },
     /// A derived header field does not fit its 32-bit WAV field.
     FieldOverflow { field: &'static str },
+    /// The export was cancelled; its partial file has been removed.
+    Cancelled,
+    /// An audio encoder failed.
+    Encoder(String),
 }
 
 impl fmt::Display for IoError {
@@ -221,6 +225,8 @@ impl fmt::Display for IoError {
             IoError::FieldOverflow { field } => {
                 write!(f, "{field} does not fit its 32-bit WAV field")
             }
+            IoError::Cancelled => write!(f, "export cancelled"),
+            IoError::Encoder(message) => write!(f, "encoder error: {message}"),
         }
     }
 }
