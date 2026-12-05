@@ -71,6 +71,13 @@ impl State {
             edit.scene_cleanup();
         }
     }
+
+    /// A `--scene export` hook: open the Export sheet on its idle form for a snapshot.
+    pub fn scene_export(&mut self) {
+        if let Screen::Edit(edit) = &mut self.screen {
+            edit.scene_export();
+        }
+    }
 }
 
 impl record::Host for State {

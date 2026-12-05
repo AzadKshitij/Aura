@@ -100,6 +100,21 @@ pub fn segmented<S: 'static>(
     disabled: bool,
     on_pick: impl Fn(&mut S, usize) + 'static,
 ) -> El {
+    segmented_with_disabled(t, options, &[], selected, label, disabled, on_pick)
+}
+
+/// A segmented switch where individual options can be unavailable. A per-option disabled
+/// segment stays visible but dims to 40% and takes no press, which is how Export shows MP3
+/// before its encoder exists (EXP-04). `options_disabled[i]` is ignored past the last option.
+pub fn segmented_with_disabled<S: 'static>(
+    t: &Theme,
+    options: &[&str],
+    options_disabled: &[bool],
+    selected: usize,
+    label: &str,
+    disabled: bool,
+    on_pick: impl Fn(&mut S, usize) + 'static,
+) -> El {
     let pick: PickFn<S> = Rc::new(on_pick);
     let mut track = row()
         .h(40.0)
@@ -111,6 +126,7 @@ pub fn segmented<S: 'static>(
 
     for (i, option) in options.iter().enumerate() {
         let active = i == selected;
+        let option_off = options_disabled.get(i).copied().unwrap_or(false);
         let mut segment = row()
             .h(34.0)
             .grow(1.0)
@@ -130,12 +146,16 @@ pub fn segmented<S: 'static>(
             segment = segment.fill(t.text);
         } else {
             segment = segment.fill(t.surface.alpha(0.0));
-            if !disabled {
+            if !disabled && !option_off {
                 segment = segment.hover_fill(t.neutral_90);
             }
         }
-        if disabled {
+        if disabled || option_off {
             segment = segment.disabled(true);
+            // The whole track dims below; a single unavailable option dims on its own.
+            if !disabled {
+                segment = segment.opacity(0.4);
+            }
         } else {
             let pick = Rc::clone(&pick);
             segment = segment

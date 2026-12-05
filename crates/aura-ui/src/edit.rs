@@ -16,24 +16,28 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aura_audio::{Output, Player};
 use aura_doc::{Edit, Project, Range};
 use aura_dsp::{CleanupSettings, DeEssSettings, DeHumSettings, HumTarget};
-use aura_io::{Wav, read_wav};
+use aura_io::{ExportFormat, ExportReport, Wav, WavFormat, export, read_wav};
 use aura_wave::{Peaks, Timeline};
 use rune::color::Color;
 use rune::{
-    Align, Cursor, Cx, El, Key, KeyEvent, Phase, ScrollSpec, Shadow, Shape, Side, Tx, canvas, col,
-    el, memo, row, text,
+    Align, Cursor, Cx, El, Key, KeyEvent, Phase, ScrollSpec, Shadow, Shape, Side, TextEdit, Tx,
+    canvas, col, el, memo, row, text,
 };
 
 use crate::components::{
     ChipTone, SliderSpec, button_icon, button_primary, button_secondary, button_with_icon, chip,
-    popover, segmented, slider, title_bar, toast_action, toggle,
+    input_field, popover, segmented, segmented_with_disabled, slider, title_bar, toast_action,
+    toggle,
 };
 use crate::theme::{MOTION, Theme, radius, space};
 use crate::timecode::{format_khz, format_timecode, seconds_to_tenths};
@@ -100,6 +104,12 @@ pub const CLEANUP_DEESS_MAX_HZ: f32 = 9_000.0;
 pub const CLEANUP_DEESS_DEFAULT_HZ: f32 = 4_500.0;
 /// De-ess's default amount (CLN-06).
 pub const CLEANUP_DEESS_DEFAULT_AMOUNT: f32 = 40.0;
+/// The Export sheet's width (EXP-02, design contract § Components).
+pub const EXPORT_SHEET_WIDTH: f32 = 440.0;
+/// The environment override for the export folder, used by tests and headless runs.
+pub const EXPORT_DIR_ENV: &str = "AURA_EXPORT_DIR";
+/// How often the UI polls a running export for progress and completion.
+const EXPORT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Where playback comes from: a silent local player (headless, or before the device opens) or
 /// the real output device.
@@ -117,6 +127,9 @@ struct Loaded {
     peaks: Peaks,
     /// Kept so a failed device open can rebuild the transport at the same position.
     project: Project,
+    /// The current render of the edit list, shared with Export so its worker only encodes and
+    /// never blocks on a cleanup render (EXP-09). One copy, held behind an `Arc`.
+    rendered: Arc<Wav>,
     playback: Playback,
     /// The real device error from the last open attempt, shown inline.
     device_error: Option<String>,
@@ -175,6 +188,25 @@ pub struct State {
     cleanup_divider: f32,
     /// The cleaned peaks for the current draft, memoized by settings + take version.
     cleanup_preview: RefCell<Option<CleanupPreview>>,
+    /// Whether the Edit overflow menu is open (EXP-01).
+    menu_open: bool,
+    /// Whether the Export sheet is open (EXP-02).
+    export_open: bool,
+    /// The sheet's chosen container: `false` is WAV, `true` is FLAC (EXP-04).
+    export_flac: bool,
+    /// The WAV encoding the sheet will write (EXP-04: the two formats the writer supports).
+    export_wav_format: WavFormat,
+    /// The file stem field, without an extension; the extension follows the format.
+    export_name: TextEdit,
+    /// Where the exported file goes: `Documents\Aura Recordings`, or `AURA_EXPORT_DIR`.
+    export_dir: PathBuf,
+    /// The sheet's current state (idle, exporting, done, cancelled or error).
+    export_phase: ExportPhase,
+    /// Set when the sheet opens: focus the name field on the next poll, so the keystroke that
+    /// opened the sheet never edits the fresh field.
+    export_focus_pending: bool,
+    /// A real message from the last `Open folder` attempt, shown inline in the done state.
+    export_open_error: Option<String>,
 }
 
 /// One Cleanup pass row (CLN-03).
@@ -377,6 +409,100 @@ struct Toast {
     until: f64,
 }
 
+/// Shared with one export worker: progress, the cancel flag, and the finished outcome.
+///
+/// The UI thread never joins the worker. [`poll`] reads `finished` with acquire ordering and
+/// takes the outcome once, so the worker can outlive a closed sheet without the UI blocking.
+struct ExportShared {
+    /// The reported fraction as `f32` bits, monotonic in `0.0..=1.0` (EXP-09).
+    progress: AtomicU32,
+    /// Set by `Cancel export`; the worker turns it into a cancelled export that removes `.part`.
+    cancel: AtomicBool,
+    /// Set once, after the outcome is stored.
+    finished: AtomicBool,
+    /// The worker's result; present exactly when `finished` is set.
+    outcome: Mutex<Option<Result<ExportReport, ExportFailure>>>,
+}
+
+impl ExportShared {
+    fn new() -> Self {
+        Self {
+            progress: AtomicU32::new(0.0f32.to_bits()),
+            cancel: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            outcome: Mutex::new(None),
+        }
+    }
+
+    fn set_progress(&self, fraction: f32) {
+        self.progress.store(fraction.to_bits(), Ordering::Relaxed);
+    }
+
+    fn progress(&self) -> f32 {
+        f32::from_bits(self.progress.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    fn is_cancelling(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    /// Take the worker's result, if it has one. Only called after `is_finished`.
+    fn take_outcome(&self) -> Option<Result<ExportReport, ExportFailure>> {
+        self.outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+/// Why a background export did not produce a file (EXP-11).
+enum ExportFailure {
+    /// The cancel flag was set; `.part` was removed.
+    Cancelled,
+    /// The real encoder or file-system message.
+    Message(String),
+}
+
+/// A running background export: the shared state, the file it will write, and when it started
+/// so the sheet can show the EXP-09 time left.
+struct ExportRun {
+    shared: Arc<ExportShared>,
+    path: PathBuf,
+    started: f64,
+    /// Seconds left, refreshed on each poll from the elapsed time and current progress.
+    eta_secs: Option<f64>,
+}
+
+/// A finished export, with what the done state shows (EXP-10).
+struct ExportDone {
+    path: PathBuf,
+    file_name: String,
+    bytes: u64,
+    duration_secs: f64,
+}
+
+/// The Export sheet's state machine (EXP-02, EXP-09/10/11).
+enum ExportPhase {
+    /// The form is editable and `Export audio` can start.
+    Idle,
+    /// A worker is encoding; the form is locked.
+    Running(ExportRun),
+    /// The file exists; the sheet shows its name, size and duration.
+    Done(ExportDone),
+    /// The worker was cancelled and removed the partial file.
+    Cancelled,
+    /// The real failure message, shown inline with one recovery action.
+    Failed(String),
+}
+
 /// What the UI does to selection, zoom and playhead after a committed edit. None of these is
 /// undoable (MOD-05, EDT-28).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -441,22 +567,34 @@ impl State {
             cleanup_expanded: Some(CleanupPass::Noise),
             cleanup_divider: 0.5,
             cleanup_preview: RefCell::new(None),
+            menu_open: false,
+            export_open: false,
+            export_flac: false,
+            export_wav_format: WavFormat::Pcm16,
+            export_name: TextEdit::new(String::new()),
+            export_dir: export_dir(),
+            export_phase: ExportPhase::Idle,
+            export_focus_pending: false,
+            export_open_error: None,
         };
 
         match read_wav(path) {
             Ok(wav) => {
                 // Build the peaks from the loaded samples before the Wav moves into the
-                // project, so no sample buffer is cloned.
+                // project. The render is kept for Export, so a freshly opened take is
+                // exportable without re-rendering.
                 let peaks = Peaks::build(mono_samples(&wav).as_ref(), wav.sample_rate);
                 state.sample_rate = wav.sample_rate;
                 state.channels = wav.channels;
                 state.duration_secs = wav.duration_secs();
                 state.view = View::full(state.duration_secs);
+                let rendered = Arc::new(wav.clone());
                 let project = Project::new(wav);
                 let player = Player::new(&project);
                 state.loaded = Ok(Loaded {
                     peaks,
                     project,
+                    rendered,
                     playback: Playback::Silent(player),
                     device_error: None,
                 });
@@ -816,6 +954,8 @@ impl State {
         self.take_version = self.take_version.wrapping_add(1);
         if let Ok(loaded) = &mut self.loaded {
             loaded.peaks = Peaks::build(mono.as_ref(), rendered.sample_rate);
+            // Keep this render for Export: the worker then only encodes (EXP-09).
+            loaded.rendered = Arc::new(rendered);
             let Loaded {
                 project, playback, ..
             } = loaded;
@@ -919,6 +1059,7 @@ impl State {
         self.cleanup_open = true;
         self.cleanup_applying = false;
         self.zoom_menu = false;
+        self.menu_open = false;
         self.cleanup_draft = CleanupDraft::from_settings(self.applied_cleanup());
         self.cleanup_expanded = Some(CleanupPass::Noise);
         self.cleanup_preview.borrow_mut().take();
@@ -1036,6 +1177,204 @@ impl State {
         self.cleanup_draft.deess_on = true;
         self.cleanup_expanded = Some(CleanupPass::Noise);
         self.cleanup_divider = 0.44;
+    }
+
+    // --- Export (EXP-01..EXP-11) -----------------------------------------------------------
+
+    /// The container the sheet would write: WAV in the chosen encoding, or FLAC.
+    fn export_format(&self) -> ExportFormat {
+        if self.export_flac {
+            ExportFormat::Flac
+        } else {
+            ExportFormat::Wav(self.export_wav_format)
+        }
+    }
+
+    /// The full file name, extension included, from the current stem and format.
+    fn export_file_name(&self) -> String {
+        export_file_name(&self.export_name.text, self.export_format())
+    }
+
+    /// The destination file. An empty stem makes the path just the folder (the action is
+    /// disabled in that state, so this is only ever displayed).
+    fn export_path(&self) -> PathBuf {
+        let name = self.export_file_name();
+        if name.is_empty() {
+            self.export_dir.clone()
+        } else {
+            self.export_dir.join(name)
+        }
+    }
+
+    /// Whether the action may start (EXP-03: an empty take or an empty sanitized name disables it).
+    fn export_can_start(&self) -> bool {
+        !self.export_is_running() && export_enabled(self.has_take(), &self.export_name.text)
+    }
+
+    fn export_is_running(&self) -> bool {
+        matches!(self.export_phase, ExportPhase::Running(_))
+    }
+
+    /// Open the Export sheet with the take's stem selected and WAV 16-bit chosen (EXP-01..04).
+    pub fn open_export(&mut self) {
+        if !self.has_take() || self.export_is_running() {
+            return;
+        }
+        self.menu_open = false;
+        self.zoom_menu = false;
+        self.cleanup_open = false;
+        self.cleanup_applying = false;
+        self.export_open = true;
+        self.export_phase = ExportPhase::Idle;
+        self.export_open_error = None;
+        self.export_flac = false;
+        self.export_wav_format = WavFormat::Pcm16;
+        let mut name = TextEdit::new(default_export_stem(&self.name));
+        // Selected on open (EXP-03). Focus is deferred one poll: grabbing it in the same
+        // keystroke that opened the sheet lets that keystroke edit the fresh field.
+        name.set_selection(0, name.text.len());
+        self.export_name = name;
+        self.export_focus_pending = true;
+    }
+
+    /// Close the sheet, unless a worker is still running (EXP-02: Esc cancels only when idle).
+    pub fn close_export(&mut self) {
+        if self.export_is_running() {
+            return;
+        }
+        self.export_open = false;
+        self.export_phase = ExportPhase::Idle;
+        self.export_focus_pending = false;
+        self.export_open_error = None;
+    }
+
+    /// The single close path used by X, Esc and click-outside.
+    fn request_export_close(&mut self) {
+        self.close_export();
+    }
+
+    /// Start the background export. The editor's cached render (`Loaded::rendered`) is handed to
+    /// the worker, which only encodes; nothing heavy runs between the press and the first
+    /// cancellation check (EXP-09).
+    fn request_export_start(&mut self, tx: &mut Tx) {
+        if !self.export_can_start() {
+            return;
+        }
+        let file_name = self.export_file_name();
+        if file_name.is_empty() {
+            return;
+        }
+        if let Err(error) = std::fs::create_dir_all(&self.export_dir) {
+            self.export_phase = ExportPhase::Failed(format!(
+                "Could not create {}: {error}",
+                self.export_dir.display()
+            ));
+            return;
+        }
+        // A killed process cannot clean up after itself; any `.part` left in this folder is a
+        // stale half-file from an earlier run (our writers only create `<name>.<ext>.part`).
+        remove_stale_parts(&self.export_dir);
+        let rendered = match &self.loaded {
+            Ok(loaded) => Arc::clone(&loaded.rendered),
+            Err(_) => return,
+        };
+        let path = unique_export_path(&self.export_dir, &file_name);
+        self.stop_playback();
+        self.export_open_error = None;
+        let shared = spawn_export(rendered, path.clone(), self.export_format());
+        self.export_phase = ExportPhase::Running(ExportRun {
+            shared,
+            path,
+            started: tx.clock(),
+            eta_secs: None,
+        });
+        tx.wake_after(EXPORT_POLL_INTERVAL);
+    }
+
+    /// Refresh the running export's time-left estimate from the wall clock and progress.
+    fn update_export_eta(&mut self, now: f64) {
+        let ExportPhase::Running(run) = &mut self.export_phase else {
+            return;
+        };
+        let progress = f64::from(run.shared.progress());
+        let elapsed = (now - run.started).max(0.0);
+        run.eta_secs = (progress > 0.02 && progress < 1.0 && elapsed > 0.0)
+            .then(|| (elapsed * (1.0 - progress) / progress).max(0.0));
+    }
+
+    /// `Cancel export`: set the worker's flag. The worker removes the `.part` before it ends.
+    fn cancel_export(&mut self) {
+        if let ExportPhase::Running(run) = &self.export_phase {
+            run.shared.request_cancel();
+        }
+    }
+
+    /// Swap a finished worker's outcome into the sheet. Returns whether the phase changed.
+    fn finish_export(&mut self) -> bool {
+        let ExportPhase::Running(run) = &self.export_phase else {
+            return false;
+        };
+        if !run.shared.is_finished() {
+            return false;
+        }
+        let path = run.path.clone();
+        let outcome = run.shared.take_outcome();
+        self.export_phase = match outcome {
+            Some(Ok(report)) => {
+                let file_name = path
+                    .file_name()
+                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+                ExportPhase::Done(ExportDone {
+                    path,
+                    file_name,
+                    bytes: report.bytes,
+                    duration_secs: report.duration_secs,
+                })
+            }
+            Some(Err(ExportFailure::Cancelled)) => ExportPhase::Cancelled,
+            Some(Err(ExportFailure::Message(message))) => ExportPhase::Failed(message),
+            None => ExportPhase::Failed("The export ended without a result".to_owned()),
+        };
+        self.export_open_error = None;
+        true
+    }
+
+    /// `Open folder`: Explorer at the destination (EXP-10).
+    fn open_export_folder(&mut self) {
+        let dir = match &self.export_phase {
+            ExportPhase::Done(done) => done
+                .path
+                .parent()
+                .map_or_else(|| self.export_dir.clone(), Path::to_path_buf),
+            _ => self.export_dir.clone(),
+        };
+        match open_in_explorer(&dir) {
+            Ok(()) => self.export_open_error = None,
+            Err(message) => self.export_open_error = Some(message),
+        }
+    }
+
+    /// Stop playback without moving the playhead (EXP-08: the form locks and playback stops).
+    fn stop_playback(&mut self) {
+        let Ok(loaded) = &mut self.loaded else {
+            return;
+        };
+        match &mut loaded.playback {
+            Playback::Device(output) => output.pause(),
+            Playback::Silent(player) => player.transport_mut().pause(),
+            Playback::Unavailable => {}
+        }
+        self.last_poll = None;
+    }
+
+    /// A `--scene export` hook: open the Export sheet on its idle form for a snapshot.
+    pub fn scene_export(&mut self) {
+        if !self.has_take() {
+            return;
+        }
+        self.open_export();
+        self.export_flac = false;
+        self.export_wav_format = WavFormat::Pcm16;
     }
 
     fn can_undo(&self) -> bool {
@@ -1321,6 +1660,17 @@ impl State {
     }
 }
 
+/// Dropping the Edit screen (window close or leaving the take) cancels a running export so its
+/// worker can remove the `.part`. A force-killed process cannot run this, so the next export
+/// removes any stale `.part` in the destination before it starts.
+impl Drop for State {
+    fn drop(&mut self) {
+        if let ExportPhase::Running(run) = &self.export_phase {
+            run.shared.request_cancel();
+        }
+    }
+}
+
 /// A window that can show the Edit screen: the edit state itself, or the app shell.
 pub trait Host: 'static {
     /// The edit state, when the Edit screen owns the window.
@@ -1350,6 +1700,22 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         return true;
     }
     let mut changed = false;
+    if state.export_focus_pending && state.export_open {
+        // Apply the deferred focus now that the sheet has been laid out (see `open_export`).
+        state.export_focus_pending = false;
+        state.export_name.focused = true;
+        changed = true;
+    }
+    if state.export_is_running() {
+        if state.finish_export() {
+            changed = true;
+        } else {
+            // Progress lives in an atomic the worker updates; poll it while it runs (EXP-09).
+            state.update_export_eta(now);
+            tx.wake_after(EXPORT_POLL_INTERVAL);
+            changed = true;
+        }
+    }
     if state.toast.as_ref().is_some_and(|toast| now >= toast.until) {
         state.toast = None;
         changed = true;
@@ -1376,52 +1742,83 @@ fn run_action(state: &mut State, action: EditAction, tx: &mut Tx) {
     }
 }
 
+/// Whether `event` is the platform command chord on `ch`: Ctrl on Windows, Cmd on macOS. Rune
+/// sends it as `Key::Command`; a headless script may instead send `Key::Text` with `ctrl` set.
+fn is_command_key(event: &KeyEvent, ch: char) -> bool {
+    let command = event.mods.cmd || event.mods.ctrl;
+    if !command || event.mods.alt || event.mods.logo {
+        return false;
+    }
+    match &event.key {
+        Key::Command(sent) => *sent == ch,
+        Key::Text(text) => text.eq_ignore_ascii_case(&ch.to_string()),
+        _ => false,
+    }
+}
+
 /// `Space` toggles playback (EDT-21); `R` asks the shell to return to Record (EDT-23). Editing
 /// shortcuts follow the map in 03 § Keyboard.
 pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    let bare = !event.mods.cmd
+        && !event.mods.ctrl
+        && !event.mods.alt
+        && !event.mods.logo
+        && !event.mods.shift;
+    // The Export sheet is modal too (EXP-02): Esc closes it only while idle, Enter exports, and
+    // canvas shortcuts stay off. Typed keys still reach the name field.
+    if state.export_open {
+        if matches!(event.key, Key::Escape) && bare {
+            if !tx.key_repeat() {
+                state.request_export_close();
+            }
+            return true;
+        }
+        if matches!(event.key, Key::Enter) && bare {
+            if !tx.key_repeat() {
+                state.request_export_start(tx);
+            }
+            return true;
+        }
+        return !tx.text_focused();
+    }
     if tx.text_focused() {
         return false;
     }
     // The Cleanup sheet is modal (CLN-01): Esc closes it first and the canvas shortcuts stay
     // off while it is up (GLB-01).
     if state.cleanup_open {
-        if matches!(event.key, Key::Escape)
-            && !event.mods.cmd
-            && !event.mods.ctrl
-            && !event.mods.alt
-            && !event.mods.logo
-            && !event.mods.shift
-        {
+        if matches!(event.key, Key::Escape) && bare {
             state.close_cleanup();
         }
         return true;
     }
-    let bare = !event.mods.cmd
-        && !event.mods.ctrl
-        && !event.mods.alt
-        && !event.mods.logo
-        && !event.mods.shift;
     let no_command = !event.mods.cmd && !event.mods.ctrl && !event.mods.alt && !event.mods.logo;
+
+    // Rune reports Ctrl+letter as `Key::Command` (Ctrl is the platform's command modifier off
+    // macOS), so these chords are matched there; a headless script may send `Text` + ctrl.
+    if is_command_key(event, 'e') {
+        if !tx.key_repeat() {
+            state.open_export();
+            // Focus lands on the next poll so this keystroke cannot edit the fresh name field.
+            tx.wake_after(Duration::from_millis(16));
+        }
+        return true;
+    }
+    if is_command_key(event, 'z') {
+        if !tx.key_repeat() {
+            if event.mods.shift {
+                state.redo_step();
+            } else {
+                state.undo_step();
+            }
+        }
+        return true;
+    }
 
     match &event.key {
         Key::Text(typed) if typed == " " && bare => {
             if !tx.key_repeat() {
                 state.toggle();
-            }
-            true
-        }
-        Key::Text(typed)
-            if typed.eq_ignore_ascii_case("z")
-                && event.mods.ctrl
-                && !event.mods.alt
-                && !event.mods.logo =>
-        {
-            if !tx.key_repeat() {
-                if event.mods.shift {
-                    state.redo_step();
-                } else {
-                    state.undo_step();
-                }
             }
             true
         }
@@ -1500,6 +1897,8 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             if !tx.key_repeat() {
                 if state.zoom_menu {
                     state.zoom_menu = false;
+                } else if state.menu_open {
+                    state.menu_open = false;
                 } else {
                     state.clear_selection();
                 }
@@ -1535,8 +1934,34 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
         .child(bar)
         .child(body);
     // EDT-15 / design delta 5: the cleanup action sits at the bottom-right of the canvas, not
-    // in the top toolbar.
-    if state.loaded.is_ok() && !state.cleanup_open {
+    // in the top toolbar. EXP-01: once a cleanup is applied the primary action is Export.
+    if state.loaded.is_ok() && !state.cleanup_open && !state.export_open {
+        let primary = if state.has_applied_cleanup() {
+            let mut button = button_primary(&theme, "Export audio →", !state.has_take())
+                .help("Export the rendered edit list")
+                .help_keys(["Ctrl+E"]);
+            if state.has_take() {
+                button = button.on_press_tx(|s: &mut S, tx| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.open_export();
+                        tx.wake_after(Duration::from_millis(16));
+                    }
+                });
+            }
+            button
+        } else {
+            let mut button = button_primary(&theme, "Clean up audio →", !state.has_take())
+                .help("Clean up audio")
+                .help_keys(["C"]);
+            if state.has_take() {
+                button = button.on_press(|s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.open_cleanup();
+                    }
+                });
+            }
+            button
+        };
         root = root.child(
             el().pin(
                 None,
@@ -1544,22 +1969,18 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
                 Some(space::LG),
                 Some(TRANSPORT_HEIGHT + space::MD),
             )
-            .child(
-                button_primary(&theme, "Clean up audio →", !state.has_take())
-                    .help("Clean up audio")
-                    .help_keys(["C"])
-                    .on_press(|s: &mut S| {
-                        if let Some(state) = s.edit_state_mut() {
-                            state.open_cleanup();
-                        }
-                    }),
-            ),
+            .child(primary),
         );
     }
     if state.zoom_menu {
         root = root
             .child(zoom_scrim::<S>(&theme))
             .child(zoom_popover::<S>(state, &theme));
+    }
+    if state.menu_open {
+        root = root
+            .child(menu_scrim::<S>(&theme))
+            .child(overflow_menu::<S>(state, &theme));
     }
     if let Some(toast) = &state.toast {
         // Bottom-left over the canvas, clear of the transport bar so the timecode stays visible.
@@ -1577,6 +1998,11 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
         root = root
             .child(cleanup_scrim())
             .child(cleanup_sheet::<S>(state, &theme));
+    }
+    if state.export_open {
+        root = root
+            .child(export_scrim())
+            .child(export_layer::<S>(state, &theme));
     }
     root
 }
@@ -1832,6 +2258,7 @@ fn toolbar<S: Host>(state: &State, t: &Theme) -> El {
         .on_press(|s: &mut S| {
             if let Some(state) = s.edit_state_mut() {
                 state.zoom_menu = !state.zoom_menu;
+                state.menu_open = false;
             }
         });
 
@@ -1878,6 +2305,16 @@ fn toolbar<S: Host>(state: &State, t: &Theme) -> El {
             .child(action_button::<S>(t, state, EditAction::Silence)),
     )
     .child(el().w(1.0).h(20.0).fill(t.hairline))
+    .child(
+        button_icon(t, "⋯", "More actions", None, false)
+            .key("edit-overflow")
+            .on_press(|s: &mut S| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.menu_open = !state.menu_open;
+                    state.zoom_menu = false;
+                }
+            }),
+    )
     .child(
         button_with_icon(t, "●", "Record", false)
             .help("Start a new recording — this take stays saved")
@@ -2003,11 +2440,496 @@ fn zoom_scrim<S: Host>(t: &Theme) -> El {
         })
 }
 
+/// The Edit overflow menu (EXP-01): the toolbar's second entry point for Export.
+fn overflow_menu<S: Host>(state: &State, t: &Theme) -> El {
+    let has_take = state.has_take();
+    popover(
+        t,
+        col()
+            .w(200.0)
+            .gap(2.0)
+            .child(overflow_row::<S>(t, "Export…", has_take, |state, tx| {
+                state.open_export();
+                tx.wake_after(Duration::from_millis(16));
+            }))
+            .child(overflow_row::<S>(
+                t,
+                "Clean up audio…",
+                has_take,
+                |state, _tx| state.open_cleanup(),
+            )),
+    )
+    .w(216.0)
+    .anchored("edit-overflow", Side::Bottom, Align::End, 6.0)
+}
+
+/// One overflow row. It closes the menu whether the action ran or the row was disabled.
+fn overflow_row<S: Host>(
+    t: &Theme,
+    label: &str,
+    enabled: bool,
+    action: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let mut row = row()
+        .h(32.0)
+        .w_full()
+        .px(space::SM)
+        .items_center()
+        .radius(radius::SM)
+        .fill(t.surface.alpha(0.0))
+        .role("button")
+        .label(label)
+        .child(text(label).nowrap().font(t.ui(14.0, 500.0)).color(t.text));
+    if enabled {
+        row = row
+            .hover_fill(t.surface_subtle)
+            .press_fill(t.neutral_90)
+            .hover_motion(MOTION, MOTION)
+            .press_motion(MOTION, MOTION)
+            .focusable(true)
+            .focus_ring(2.0, 2.0, t.text)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.menu_open = false;
+                    action(state, tx);
+                }
+            });
+    } else {
+        row = row.disabled(true).opacity(0.4);
+    }
+    row
+}
+
+/// A transparent cover that closes the overflow menu on a click anywhere else.
+fn menu_scrim<S: Host>(t: &Theme) -> El {
+    el().absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(t.canvas.alpha(0.0))
+        .on_background_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.menu_open = false;
+            }
+        })
+}
+
 /// The 8% dim over the canvas while the Cleanup sheet is open (CLN-01). Black dims in both
 /// themes; the ink token would brighten the dark canvas instead.
 fn cleanup_scrim() -> El {
     el().pin(Some(0.0), Some(56.0), Some(0.0), Some(TRANSPORT_HEIGHT))
         .fill(Color::BLACK.alpha(0.08))
+}
+
+/// The 20% dim over the canvas while the Export sheet is open (EXP-02). Like the Cleanup scrim
+/// it leaves the top bar and transport readable; black dims in both themes.
+fn export_scrim() -> El {
+    el().pin(Some(0.0), Some(56.0), Some(0.0), Some(TRANSPORT_HEIGHT))
+        .fill(Color::BLACK.alpha(0.20))
+}
+
+/// A full-window layer that centers the 440 pt Export sheet (EXP-02).
+fn export_layer<S: Host>(state: &State, t: &Theme) -> El {
+    col()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .child(export_sheet::<S>(state, t))
+}
+
+/// The Export sheet: 440 pt, centered, the standard header close control, and one body per
+/// state (EXP-02, EXP-09/10/11).
+fn export_sheet<S: Host>(state: &State, t: &Theme) -> El {
+    let running = state.export_is_running();
+    let mut close = button_icon(t, "✕", "Close export", None, running);
+    if !running {
+        close = close.on_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.request_export_close();
+            }
+        });
+    }
+    let header = row()
+        .w_full()
+        .items_center()
+        .gap(space::SM)
+        .child(
+            text("Export audio")
+                .nowrap()
+                .font(t.ui(22.0, 600.0))
+                .color(t.text),
+        )
+        .child(el().grow(1.0))
+        .child(close);
+
+    col()
+        .w(EXPORT_SHEET_WIDTH)
+        .padding(space::LG)
+        .gap(space::MD)
+        .radius(radius::LG)
+        .fill(t.surface)
+        .border(1.0, t.hairline)
+        .box_shadow(Shadow {
+            y: 12.0,
+            blur: 32.0,
+            color: t.shadow,
+            ..Shadow::default()
+        })
+        .role("dialog")
+        .label("Export audio")
+        // EXP-02: X, Esc and click-outside close; a running worker blocks all three.
+        .modal(true, |s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.request_export_close();
+            }
+        })
+        .child(header)
+        .child(export_content::<S>(state, t))
+        .child(export_footer::<S>(state, t))
+}
+
+/// What the sheet shows for its current phase.
+fn export_content<S: Host>(state: &State, t: &Theme) -> El {
+    match &state.export_phase {
+        ExportPhase::Idle => export_form::<S>(state, t),
+        ExportPhase::Running(run) => {
+            let cancelling = run.shared.is_cancelling();
+            let status = if cancelling {
+                "Cancelling…".to_owned()
+            } else {
+                format_export_progress(run.shared.progress(), run.eta_secs)
+            };
+            col()
+                .w_full()
+                .gap(space::MD)
+                .child(text(status).nowrap().font(t.ui(14.0, 500.0)).color(t.text))
+                .child(export_progress_bar(t, run.shared.progress()))
+                .child(
+                    text(run.path.display().to_string())
+                        .wrap()
+                        .font(t.mono(12.0, 500.0))
+                        .color(t.text_muted),
+                )
+        }
+        ExportPhase::Done(done) => export_done_body(state, done, t),
+        ExportPhase::Cancelled => col()
+            .w_full()
+            .gap(space::SM)
+            .child(
+                text("Export cancelled")
+                    .nowrap()
+                    .font(t.ui(14.0, 500.0))
+                    .color(t.text),
+            )
+            .child(
+                text("No file was written.")
+                    .nowrap()
+                    .font(t.ui(12.0, 500.0))
+                    .color(t.text_muted),
+            ),
+        ExportPhase::Failed(message) => export_error_body(t, message),
+    }
+}
+
+/// The idle form: format, the format-dependent second row, the file name and the destination.
+fn export_form<S: Host>(state: &State, t: &Theme) -> El {
+    let format_index = if state.export_flac { 2 } else { 0 };
+    let format = segmented_with_disabled::<S>(
+        t,
+        &["WAV", "MP3", "FLAC"],
+        &[false, true, false],
+        format_index,
+        "Format",
+        false,
+        |s: &mut S, index| {
+            if let Some(state) = s.edit_state_mut() {
+                match index {
+                    2 => state.export_flac = true,
+                    0 => state.export_flac = false,
+                    _ => {}
+                }
+            }
+        },
+    );
+
+    let second = if state.export_flac {
+        // Keep flacenc's defaults rather than invent a level picker: the writer fixes 16-bit
+        // and uses the encoder's stock configuration (EXP-04).
+        row()
+            .w_full()
+            .h(40.0)
+            .px(space::SM + 4.0)
+            .center_y()
+            .radius(radius::MD)
+            .fill(t.surface_subtle)
+            .child(
+                text("16-bit FLAC · encoder defaults")
+                    .nowrap()
+                    .font(t.ui(14.0, 400.0))
+                    .color(t.text_muted),
+            )
+    } else {
+        let depth_index = match state.export_wav_format {
+            WavFormat::Pcm16 => 0,
+            WavFormat::F32 => 1,
+        };
+        col()
+            .w_full()
+            .gap(space::SM)
+            .child(control_label(t, "Bit depth"))
+            .child(segmented::<S>(
+                t,
+                &["16-bit", "32-bit float"],
+                depth_index,
+                "Bit depth",
+                false,
+                |s: &mut S, index| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.export_wav_format = if index == 1 {
+                            WavFormat::F32
+                        } else {
+                            WavFormat::Pcm16
+                        };
+                    }
+                },
+            ))
+    };
+
+    let extension = export_extension(state.export_format());
+    let name = input_field::<S>(
+        t,
+        &state.export_name,
+        "File name",
+        "Take name",
+        None,
+        false,
+        |s: &mut S| {
+            let state = s
+                .edit_state_mut()
+                .expect("the Export sheet owns its name field");
+            &mut state.export_name
+        },
+    )
+    .grow(1.0)
+    .on_input_key(|s: &mut S, event: &KeyEvent, tx: &mut Tx| {
+        if matches!(event.key, Key::Enter) {
+            if let Some(state) = s.edit_state_mut() {
+                state.request_export_start(tx);
+            }
+            true
+        } else {
+            false
+        }
+    });
+    let name_row = row()
+        .w_full()
+        .gap(space::SM)
+        .items_center()
+        .child(name)
+        .child(
+            text(format!(".{extension}"))
+                .nowrap()
+                .font(t.mono(14.0, 500.0))
+                .color(t.text_muted),
+        );
+
+    let raw = state.export_name.text.as_str();
+    let sanitized = sanitize_file_stem(raw);
+    let mut body = col()
+        .w_full()
+        .gap(space::MD)
+        .child(control_label(t, "Format"))
+        .child(format)
+        .child(
+            text("MP3 encoder not available yet")
+                .nowrap()
+                .font(t.ui(12.0, 500.0))
+                .color(t.text_muted),
+        )
+        .child(second)
+        .child(control_label(t, "File name"))
+        .child(name_row);
+    if sanitized.is_empty() && !raw.is_empty() {
+        body = body.child(
+            text("That name has no usable characters.")
+                .wrap()
+                .font(t.ui(12.0, 500.0))
+                .color(t.error),
+        );
+    } else if sanitized != raw {
+        body = body.child(
+            text(format!("Saved as “{sanitized}”."))
+                .wrap()
+                .font(t.ui(12.0, 500.0))
+                .color(t.text_muted),
+        );
+    }
+    body.child(control_label(t, "Destination")).child(
+        text(state.export_path().display().to_string())
+            .wrap()
+            .font(t.mono(12.0, 500.0))
+            .color(t.text_muted),
+    )
+}
+
+/// The done state: moss check, `Exported`, the name, size and duration (EXP-10).
+fn export_done_body(state: &State, done: &ExportDone, t: &Theme) -> El {
+    let mut body = col().w_full().gap(space::MD).child(
+        row()
+            .w_full()
+            .gap(space::MD)
+            .items_center()
+            .child(text("✓").nowrap().font(t.ui(28.0, 600.0)).color(t.ready))
+            .child(
+                col()
+                    .gap(2.0)
+                    .child(
+                        text("Exported")
+                            .nowrap()
+                            .font(t.ui(22.0, 600.0))
+                            .color(t.text),
+                    )
+                    .child(
+                        text(&done.file_name)
+                            .wrap()
+                            .font(t.ui(14.0, 500.0))
+                            .color(t.text),
+                    )
+                    .child(
+                        text(format!(
+                            "{} · {} s",
+                            format_bytes(done.bytes),
+                            format_duration(done.duration_secs, 1)
+                        ))
+                        .nowrap()
+                        .font(t.mono(12.0, 500.0))
+                        .color(t.text_muted),
+                    ),
+            ),
+    );
+    if let Some(message) = state.export_open_error.as_deref() {
+        body = body.child(export_error_body(t, message));
+    }
+    body
+}
+
+/// An error row with the real message and no dismissal of its own (EXP-11); the footer carries
+/// `Try again` and `Close`.
+fn export_error_body(t: &Theme, message: &str) -> El {
+    row()
+        .w_full()
+        .padding(space::SM + 4.0)
+        .gap(space::MD)
+        .items_center()
+        .fill(t.error_tint)
+        .border(1.0, t.error)
+        .radius(radius::MD)
+        .role("alert")
+        .label(message)
+        .child(
+            text(message)
+                .wrap()
+                .grow(1.0)
+                .font(t.ui(14.0, 400.0))
+                .color(t.error),
+        )
+}
+
+/// The 2 pt progress line under the sheet content (EXP-09).
+fn export_progress_bar(t: &Theme, fraction: f32) -> El {
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    el().w_full()
+        .h(2.0)
+        .radius(radius::FULL)
+        .fill(t.surface_subtle)
+        .child(
+            el().h(2.0)
+                .w_frac(fraction)
+                .radius(radius::FULL)
+                .fill(t.signal),
+        )
+}
+
+/// One footer per phase: the form's actions, `Cancel export`, or the done/cancel/error paths.
+fn export_footer<S: Host>(state: &State, t: &Theme) -> El {
+    let mut footer = row().w_full().gap(space::SM).justify_end();
+    match &state.export_phase {
+        ExportPhase::Idle => {
+            let cancel = button_secondary(t, "Cancel", false).on_press(|s: &mut S| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.request_export_close();
+                }
+            });
+            footer =
+                footer
+                    .child(cancel)
+                    .child(export_action_button::<S>(state, t, "Export audio"));
+        }
+        ExportPhase::Running(run) => {
+            let cancelling = run.shared.is_cancelling();
+            let mut cancel = button_secondary(t, "Cancel export", cancelling);
+            if !cancelling {
+                cancel = cancel.on_press(|s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.cancel_export();
+                    }
+                });
+            }
+            footer = footer.child(cancel);
+        }
+        ExportPhase::Done(_) => {
+            footer = footer
+                .child(
+                    button_secondary(t, "Show in Explorer", false).on_press(|s: &mut S| {
+                        if let Some(state) = s.edit_state_mut() {
+                            state.open_export_folder();
+                        }
+                    }),
+                )
+                .child(button_primary(t, "Done", false).on_press(|s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.request_export_close();
+                    }
+                }));
+        }
+        ExportPhase::Cancelled => {
+            footer = footer
+                .child(button_secondary(t, "Close", false).on_press(|s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.request_export_close();
+                    }
+                }))
+                .child(export_action_button::<S>(state, t, "Export audio"));
+        }
+        ExportPhase::Failed(_) => {
+            footer = footer
+                .child(button_secondary(t, "Close", false).on_press(|s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.request_export_close();
+                    }
+                }))
+                .child(export_action_button::<S>(state, t, "Try again"));
+        }
+    }
+    footer
+}
+
+/// The primary export action, disabled by EXP-03's rules.
+fn export_action_button<S: Host>(state: &State, t: &Theme, label: &str) -> El {
+    let enabled = state.export_can_start();
+    let mut button = button_primary(t, label, !enabled);
+    if enabled {
+        button = button.on_press_tx(|s: &mut S, tx| {
+            if let Some(state) = s.edit_state_mut() {
+                state.request_export_start(tx);
+            }
+        });
+    } else {
+        button = button.help("Enter a file name and load a take");
+    }
+    button
 }
 
 /// The Cleanup sheet: 360 pt, right-hand, 16 pt radius and the ambient shadow (CLN-01,
@@ -2884,6 +3806,227 @@ fn error_body<S: Host>(state: &State, t: &Theme, message: &str) -> El {
 
 // --- Pure helpers (unit tested without a device) -------------------------------------------
 
+/// Strip everything Windows cannot put in a file name (EXP-03): the reserved characters
+/// `< > : " / \ | ? *`, control characters, and trailing dots or spaces. A reserved device
+/// name gets a trailing `_` so the export can still be written. An all-invalid name is empty;
+/// the action is disabled in that state.
+pub fn sanitize_file_stem(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let reserved =
+            matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || ch.is_control();
+        if !reserved {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim_end_matches(['.', ' ']).trim().to_owned();
+    if is_reserved_device_name(&trimmed) {
+        format!("{trimmed}_")
+    } else {
+        trimmed
+    }
+}
+
+/// `CON`, `PRN`, `AUX`, `NUL`, `COM1..9` and `LPT1..9` are device names on Windows, not files.
+fn is_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    let name = upper.split('.').next().unwrap_or("");
+    matches!(name, "CON" | "PRN" | "AUX" | "NUL")
+        || (name.len() == 4
+            && (name.starts_with("COM") || name.starts_with("LPT"))
+            && name.as_bytes()[3].is_ascii_digit()
+            && name.as_bytes()[3] != b'0')
+}
+
+/// The extension the writer uses for `format`, without the dot.
+pub fn export_extension(format: ExportFormat) -> &'static str {
+    match format {
+        ExportFormat::Wav(_) => "wav",
+        ExportFormat::Flac => "flac",
+    }
+}
+
+/// The full file name for `stem` in `format`; empty when the sanitized stem is empty.
+pub fn export_file_name(stem: &str, format: ExportFormat) -> String {
+    let stem = sanitize_file_stem(stem);
+    if stem.is_empty() {
+        String::new()
+    } else {
+        format!("{stem}.{}", export_extension(format))
+    }
+}
+
+/// The default export stem (EXP-03): the take's file stem plus ` cleaned`, sanitized.
+pub fn default_export_stem(take_name: &str) -> String {
+    let stem = Path::new(take_name)
+        .file_stem()
+        .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
+    let stem = sanitize_file_stem(&stem);
+    if stem.is_empty() {
+        String::new()
+    } else {
+        format!("{stem} cleaned")
+    }
+}
+
+/// The export folder (EXP-06): `AURA_EXPORT_DIR` when set, otherwise
+/// `<profile>\Documents\Aura Recordings`. Splitting the inputs out keeps the resolution testable
+/// without touching the environment. `05-decisions.md` says nothing about the path, so the
+/// interaction spec wins.
+pub fn resolve_export_dir(override_dir: Option<&OsStr>, profile: Option<&OsStr>) -> PathBuf {
+    if let Some(dir) = override_dir.filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let base = profile
+        .filter(|value| !value.is_empty())
+        .map_or_else(PathBuf::new, PathBuf::from);
+    base.join("Documents").join("Aura Recordings")
+}
+
+/// The destination this process uses. Read once when the Edit screen opens.
+fn export_dir() -> PathBuf {
+    let override_dir = std::env::var_os(EXPORT_DIR_ENV);
+    let profile = std::env::var_os("USERPROFILE");
+    resolve_export_dir(override_dir.as_deref(), profile.as_deref())
+}
+
+/// Whether Export may run: a loaded take and a name with at least one usable character.
+pub fn export_enabled(has_take: bool, raw_name: &str) -> bool {
+    has_take && !sanitize_file_stem(raw_name).is_empty()
+}
+
+/// The progress line's text (EXP-09): a whole percentage and, once known, `M:SS left`.
+pub fn format_export_progress(fraction: f32, eta_secs: Option<f64>) -> String {
+    let percent = if fraction.is_finite() {
+        (fraction.clamp(0.0, 1.0) * 100.0).round() as u32
+    } else {
+        0
+    };
+    match eta_secs.filter(|secs| secs.is_finite() && *secs >= 1.0) {
+        Some(secs) => {
+            let secs = secs.ceil() as u64;
+            format!("Rendering {percent}% · {}:{:02} left", secs / 60, secs % 60)
+        }
+        None => format!("Rendering {percent}%"),
+    }
+}
+
+/// Binary file sizes with one decimal where it helps.
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let size = bytes as f64;
+    if size >= GB {
+        format!("{:.1} GB", size / GB)
+    } else if size >= MB {
+        format!("{:.1} MB", size / MB)
+    } else if size >= KB {
+        format!("{:.0} KB", size / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// The first free name: `take.wav`, then `take (2).wav` (EXP-03's auto-suffix).
+fn unique_export_path(dir: &Path, file_name: &str) -> PathBuf {
+    let first = dir.join(file_name);
+    if !first.exists() {
+        return first;
+    }
+    let path = Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
+    let extension = path.extension().map_or_else(String::new, |extension| {
+        extension.to_string_lossy().into_owned()
+    });
+    for suffix in 2..10_000u32 {
+        let candidate = if extension.is_empty() {
+            format!("{stem} ({suffix})")
+        } else {
+            format!("{stem} ({suffix}).{extension}")
+        };
+        let candidate = dir.join(candidate);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
+/// Start the export worker over the editor's cached render. The worker only encodes; the
+/// samples were rendered when the edit list last changed, so Cancel is live from the first
+/// block and nothing heavy runs before the encoder's first cancellation check.
+///
+/// The body is caught with `catch_unwind`, so a panic still records an error outcome and the
+/// sheet cannot stay stuck in `Running`. A panic hook prints the payload to stderr as usual.
+fn spawn_export(rendered: Arc<Wav>, path: PathBuf, format: ExportFormat) -> Arc<ExportShared> {
+    let shared = Arc::new(ExportShared::new());
+    let worker = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let result = caught_outcome(|| {
+            let mut progress = |fraction: f32| worker.set_progress(fraction);
+            export(&path, &rendered, format, &mut progress, &worker.cancel)
+        });
+        *worker
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+        worker.finished.store(true, Ordering::Release);
+    });
+    shared
+}
+
+/// Map the encoder's result or a caught panic to the sheet's outcome. Keeping this separate
+/// makes the panic path testable without a real panicking export.
+fn caught_outcome(
+    body: impl FnOnce() -> Result<ExportReport, aura_io::IoError>,
+) -> Result<ExportReport, ExportFailure> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(Ok(report)) => Ok(report),
+        Ok(Err(aura_io::IoError::Cancelled)) => Err(ExportFailure::Cancelled),
+        Ok(Err(error)) => Err(ExportFailure::Message(error.to_string())),
+        Err(payload) => Err(ExportFailure::Message(panic_message(payload))),
+    }
+}
+
+/// The real message from a caught panic payload (`&str`, `String`, or an unknown type).
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    let detail = payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic payload".to_owned());
+    format!("Export worker panicked: {detail}")
+}
+
+/// Remove `<name>.<ext>.part` files left by a killed process. Only the export folder is swept,
+/// and our writer is the only thing that creates that suffix there.
+fn remove_stale_parts(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().ends_with(".part"))
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Open Explorer at `dir` (EXP-10). The spawn error is the real message, not a generic one.
+fn open_in_explorer(dir: &Path) -> Result<(), String> {
+    std::process::Command::new("explorer.exe")
+        .arg(dir)
+        .spawn()
+        .map(|_child| ())
+        .map_err(|error| format!("Could not open Explorer: {error}"))
+}
+
 /// The take's visible time window, in seconds. Zoom and selection are view state, never saved
 /// (04-engineering § Data model).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3563,6 +4706,333 @@ mod tests {
     use super::*;
 
     #[test]
+    fn export_names_strip_windows_reserved_characters() {
+        assert_eq!(sanitize_file_stem(r#"a<b>c:d"e/f\g|h?i*j"#), "abcdefghij");
+        assert_eq!(sanitize_file_stem("tab\tname"), "tabname");
+        assert_eq!(sanitize_file_stem("  padded  "), "padded");
+    }
+
+    #[test]
+    fn export_names_strip_trailing_dots_and_spaces() {
+        assert_eq!(sanitize_file_stem("take..."), "take");
+        assert_eq!(sanitize_file_stem("take. . "), "take");
+        assert_eq!(sanitize_file_stem("take.5"), "take.5");
+    }
+
+    #[test]
+    fn an_empty_or_all_invalid_name_is_empty() {
+        assert_eq!(sanitize_file_stem(""), "");
+        assert_eq!(sanitize_file_stem("..."), "");
+        assert_eq!(sanitize_file_stem(r#"/\\:*?"<>|"#), "");
+        assert_eq!(
+            export_file_name("", ExportFormat::Wav(WavFormat::Pcm16)),
+            ""
+        );
+        assert!(!export_enabled(true, "..."));
+        assert!(!export_enabled(false, "take"));
+    }
+
+    #[test]
+    fn export_extensions_follow_the_format() {
+        assert_eq!(export_extension(ExportFormat::Wav(WavFormat::Pcm16)), "wav");
+        assert_eq!(export_extension(ExportFormat::Wav(WavFormat::F32)), "wav");
+        assert_eq!(export_extension(ExportFormat::Flac), "flac");
+        assert_eq!(
+            export_file_name("take", ExportFormat::Wav(WavFormat::F32)),
+            "take.wav"
+        );
+        assert_eq!(export_file_name("take", ExportFormat::Flac), "take.flac");
+    }
+
+    #[test]
+    fn the_default_name_is_the_take_stem_plus_cleaned() {
+        assert_eq!(default_export_stem("take-0001.wav"), "take-0001 cleaned");
+        assert_eq!(default_export_stem("my: take?.wav"), "my take cleaned");
+        assert_eq!(default_export_stem("take"), "take cleaned");
+        assert_eq!(default_export_stem(""), "");
+    }
+
+    #[test]
+    fn the_destination_uses_the_env_override_or_documents() {
+        let dir = resolve_export_dir(
+            Some(OsStr::new(r"D:\Aura Out")),
+            Some(OsStr::new(r"C:\Users\ada")),
+        );
+        assert_eq!(dir, PathBuf::from(r"D:\Aura Out"));
+
+        let dir = resolve_export_dir(None, Some(OsStr::new(r"C:\Users\ada")));
+        assert_eq!(
+            dir,
+            PathBuf::from(r"C:\Users\ada\Documents\Aura Recordings")
+        );
+
+        let dir = resolve_export_dir(Some(OsStr::new("")), Some(OsStr::new("")));
+        assert_eq!(dir, PathBuf::from("Documents").join("Aura Recordings"));
+    }
+
+    #[test]
+    fn export_is_enabled_only_with_a_take_and_a_usable_name() {
+        assert!(export_enabled(true, "take"));
+        assert!(export_enabled(true, "  take  "));
+        assert!(!export_enabled(true, ""));
+        assert!(!export_enabled(true, " \t "));
+        assert!(!export_enabled(true, ".."));
+        assert!(!export_enabled(false, "take"));
+    }
+
+    #[test]
+    fn progress_text_rounds_and_clamps() {
+        assert_eq!(format_export_progress(0.0, None), "Rendering 0%");
+        assert_eq!(format_export_progress(0.426, None), "Rendering 43%");
+        assert_eq!(format_export_progress(1.0, None), "Rendering 100%");
+        assert_eq!(format_export_progress(2.0, None), "Rendering 100%");
+        assert_eq!(format_export_progress(f32::NAN, None), "Rendering 0%");
+        assert_eq!(
+            format_export_progress(0.42, Some(18.0)),
+            "Rendering 42% · 0:18 left"
+        );
+        assert_eq!(
+            format_export_progress(0.5, Some(59.2)),
+            "Rendering 50% · 1:00 left",
+            "the estimate rounds up to a whole second"
+        );
+        assert_eq!(
+            format_export_progress(0.5, Some(0.4)),
+            "Rendering 50%",
+            "under a second left shows no estimate"
+        );
+    }
+
+    #[test]
+    fn reserved_device_names_get_a_suffix() {
+        assert_eq!(sanitize_file_stem("CON"), "CON_");
+        assert_eq!(sanitize_file_stem("lpt1"), "lpt1_");
+        assert_eq!(sanitize_file_stem("console"), "console");
+    }
+
+    #[test]
+    fn an_existing_export_name_auto_suffixes() {
+        let dir = std::env::temp_dir().join(format!("aura-ui-export-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the directory");
+        let first = dir.join("take.wav");
+        std::fs::write(&first, b"x").expect("write the first file");
+
+        assert_eq!(
+            unique_export_path(&dir, "take.wav"),
+            dir.join("take (2).wav")
+        );
+        assert_eq!(unique_export_path(&dir, "free.wav"), dir.join("free.wav"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_chords_match_both_rune_representations() {
+        let command = rune::Mods {
+            ctrl: true,
+            cmd: true,
+            ..Default::default()
+        };
+        assert!(is_command_key(
+            &KeyEvent {
+                key: Key::Command('e'),
+                mods: command
+            },
+            'e'
+        ));
+        let ctrl_text = rune::Mods {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert!(is_command_key(
+            &KeyEvent {
+                key: Key::Text("E".into()),
+                mods: ctrl_text
+            },
+            'e'
+        ));
+        assert!(!is_command_key(
+            &KeyEvent {
+                key: Key::Text("e".into()),
+                mods: Default::default()
+            },
+            'e'
+        ));
+        assert!(!is_command_key(
+            &KeyEvent {
+                key: Key::Command('z'),
+                mods: command
+            },
+            'e'
+        ));
+    }
+
+    #[test]
+    fn the_worker_writes_the_export_and_reports_completion() {
+        let dir =
+            std::env::temp_dir().join(format!("aura-ui-export-worker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the export directory");
+        let path = dir.join("take.wav");
+
+        let wav = Wav {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.25; 4_800],
+        };
+        let shared = spawn_export(
+            Arc::new(wav),
+            path.clone(),
+            ExportFormat::Wav(WavFormat::Pcm16),
+        );
+
+        let mut waited = 0;
+        while !shared.is_finished() && waited < 500 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        assert!(shared.is_finished(), "the worker must finish");
+        let report = match shared.take_outcome() {
+            Some(Ok(report)) => report,
+            Some(Err(ExportFailure::Message(message))) => panic!("export failed: {message}"),
+            Some(Err(ExportFailure::Cancelled)) => panic!("export was cancelled"),
+            None => panic!("the worker finished without an outcome"),
+        };
+        assert_eq!(report.bytes, 44 + 4_800 * 2, "16-bit mono WAV size");
+        assert!(path.exists(), "the finished file exists");
+        assert_eq!(
+            shared.progress(),
+            1.0,
+            "the final 1.0 is reported after the rename"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_panicking_worker_becomes_an_error_outcome() {
+        let outcome = caught_outcome(|| panic!("worker exploded"));
+        match outcome {
+            Err(ExportFailure::Message(message)) => {
+                assert!(message.contains("panicked"), "{message}");
+                assert!(message.contains("worker exploded"), "{message}");
+            }
+            _ => panic!("a panic must become an error outcome"),
+        }
+    }
+
+    #[test]
+    fn a_finished_worker_with_an_error_closes_the_running_sheet() {
+        use aura_io::{WavFormat, write_wav};
+
+        let dir = std::env::temp_dir().join(format!("aura-ui-export-error-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the directory");
+        let take = dir.join("take.wav");
+        let wav = Wav {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.1; 4_800],
+        };
+        write_wav(&take, &wav, WavFormat::Pcm16).expect("write the take");
+
+        let mut state = State::open(&take, true);
+        state.open_export();
+        let shared = Arc::new(ExportShared::new());
+        *shared
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(Err(ExportFailure::Message("encoder exploded".to_owned())));
+        shared.finished.store(true, Ordering::Release);
+        state.export_phase = ExportPhase::Running(ExportRun {
+            shared,
+            path: dir.join("out.wav"),
+            started: 0.0,
+            eta_secs: None,
+        });
+
+        assert!(state.finish_export(), "the finished worker is taken once");
+        match &state.export_phase {
+            ExportPhase::Failed(message) => assert_eq!(message, "encoder exploded"),
+            _ => panic!("the sheet must land on the error state"),
+        }
+        state.close_export();
+        assert!(!state.export_open, "error no longer blocks closing");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelling_mid_export_removes_the_partial_file() {
+        let dir =
+            std::env::temp_dir().join(format!("aura-ui-export-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the directory");
+        let path = dir.join("take.flac");
+        let part = dir.join("take.flac.part");
+
+        // FLAC of ten seconds is slow enough to observe progress and cancel while encoding.
+        let wav = Wav {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.2; 480_000],
+        };
+        let shared = spawn_export(Arc::new(wav), path.clone(), ExportFormat::Flac);
+
+        let mut cancelled = false;
+        for _ in 0..5_000 {
+            let progress = shared.progress();
+            if shared.is_finished() {
+                break;
+            }
+            if progress > 0.0 && progress < 1.0 {
+                shared.request_cancel();
+                cancelled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(cancelled, "the export must be running to cancel it");
+
+        for _ in 0..5_000 {
+            if shared.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(shared.is_finished(), "the cancelled worker must end");
+        match shared.take_outcome() {
+            Some(Err(ExportFailure::Cancelled)) => {}
+            Some(Err(ExportFailure::Message(message))) => panic!("export failed: {message}"),
+            Some(Ok(_)) => panic!("the export finished before the cancel"),
+            None => panic!("the worker finished without an outcome"),
+        }
+        assert!(!path.exists(), "a cancelled export writes no file");
+        assert!(!part.exists(), "the partial file is removed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_part_files_are_removed_at_start() {
+        let dir = std::env::temp_dir().join(format!("aura-ui-export-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the directory");
+        let stale = dir.join("take.wav.part");
+        let keep = dir.join("keep.wav");
+        std::fs::write(&stale, b"half").expect("write the stale part");
+        std::fs::write(&keep, b"done").expect("write the finished file");
+
+        remove_stale_parts(&dir);
+        assert!(!stale.exists(), "the stale partial file is gone");
+        assert!(keep.exists(), "finished exports are untouched");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_triangle_stays_inside_the_lane_at_both_edges() {
         assert_eq!(playhead_triangle_x(0.0, 1000.0), 0.0);
         assert_eq!(playhead_triangle_x(500.0, 1000.0), 494.5);
@@ -4223,7 +5693,7 @@ mod tests {
     fn clip_gain_clamps_rounds_and_nudges() {
         assert_eq!(clamp_gain_db(20.0), GAIN_MAX_DB);
         assert_eq!(clamp_gain_db(-30.0), GAIN_MIN_DB);
-        assert_eq!(clamp_gain_db(3.14159), 3.1);
+        assert_eq!(clamp_gain_db(3.128), 3.1);
         assert_eq!(clamp_gain_db(f32::NAN), 0.0);
         assert_eq!(clamp_gain_db(f32::INFINITY), 0.0);
 
@@ -4498,9 +5968,11 @@ mod tests {
 
     #[test]
     fn toggling_a_pass_keeps_its_parameters_for_the_next_toggle() {
-        let mut draft = CleanupDraft::default();
-        draft.noise_on = true;
-        draft.noise_db = -27.0;
+        let mut draft = CleanupDraft {
+            noise_on: true,
+            noise_db: -27.0,
+            ..CleanupDraft::default()
+        };
         draft.set_pass(CleanupPass::Noise, false);
         assert!(!draft.noise_on);
         assert_eq!(draft.noise_db, -27.0, "the amount survives an off toggle");
