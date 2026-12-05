@@ -9,6 +9,7 @@ rust-version.workspace = true
 rune = { workspace = true }
 aura-audio = { path = "../aura-audio" }
 aura-doc = { path = "../aura-doc" }
+aura-dsp = { path = "../aura-dsp" }
 aura-io = { path = "../aura-io" }
 aura-record = { path = "../aura-record" }
 aura-wave = { path = "../aura-wave" }

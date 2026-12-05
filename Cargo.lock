@@ -468,6 +468,7 @@ version = "0.0.1"
 dependencies = [
  "aura-audio",
  "aura-doc",
+ "aura-dsp",
  "aura-io",
  "aura-record",
  "aura-wave",

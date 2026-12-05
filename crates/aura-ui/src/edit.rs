@@ -9,23 +9,31 @@
 //! Playback does not open an output device. [`Player`] renders the project and the poll loop
 //! pulls realtime-sized blocks from the cached render, so the playhead reads exactly the frames
 //! the transport has advanced and a headless snapshot renders the same screen as a window.
+//!
+//! Known CLN-10 deviation: `Applying…` is shown for one frame before the cleanup render runs.
+//! The render is synchronous, so a true "over 300 ms" indicator would need an async render; the
+//! one-frame label is the documented compromise until that exists.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use aura_audio::{Output, Player};
 use aura_doc::{Edit, Project, Range};
+use aura_dsp::{CleanupSettings, DeEssSettings, DeHumSettings, HumTarget};
 use aura_io::{Wav, read_wav};
 use aura_wave::{Peaks, Timeline};
 use rune::color::Color;
 use rune::{
-    Align, Cursor, Cx, El, Key, KeyEvent, Phase, Shape, Side, Tx, canvas, col, el, memo, row, text,
+    Align, Cursor, Cx, El, Key, KeyEvent, Phase, ScrollSpec, Shadow, Shape, Side, Tx, canvas, col,
+    el, memo, row, text,
 };
 
 use crate::components::{
-    ChipTone, button_icon, button_secondary, button_with_icon, chip, popover, title_bar,
-    toast_action,
+    ChipTone, SliderSpec, button_icon, button_primary, button_secondary, button_with_icon, chip,
+    popover, segmented, slider, title_bar, toast_action, toggle,
 };
 use crate::theme::{MOTION, Theme, radius, space};
 use crate::timecode::{format_khz, format_timecode, seconds_to_tenths};
@@ -66,6 +74,32 @@ pub const GAIN_MAX_DB: f32 = 12.0;
 pub const GAIN_STEP_DB: f32 = 0.5;
 /// Normalize's default peak target, −1.0 dBFS (EDT-14).
 const NORMALIZE_TARGET_DB: f32 = -1.0;
+/// The Cleanup sheet's width (CLN-01, design contract § Components).
+pub const CLEANUP_SHEET_WIDTH: f32 = 360.0;
+/// The sheet's inner width: its width less the 24 pt padding on each side.
+const CLEANUP_INNER_WIDTH: f32 = CLEANUP_SHEET_WIDTH - 2.0 * space::LG;
+/// How tall the before/after waveform preview is.
+const CLEANUP_PREVIEW_HEIGHT: f32 = 132.0;
+/// The divider's hit area, and the round handle drawn inside it (CLN-09).
+const CLEANUP_DIVIDER_HIT: f32 = 24.0;
+/// Dragging the divider this close to an end snaps it to 0 or 100% (CLN-09).
+pub const CLEANUP_DIVIDER_SNAP: f32 = 0.02;
+/// Noise removal's floor, in dB (CLN-04).
+pub const CLEANUP_NOISE_MIN_DB: f32 = -30.0;
+/// Noise removal's ceiling, in dB (CLN-04).
+pub const CLEANUP_NOISE_MAX_DB: f32 = -6.0;
+/// Noise removal's default amount, in dB (CLN-04).
+pub const CLEANUP_NOISE_DEFAULT_DB: f32 = -18.0;
+/// De-hum's default harmonic count (CLN-05).
+pub const CLEANUP_HUM_DEFAULT_HARMONICS: u8 = 3;
+/// De-ess's centre range, in Hz (CLN-06).
+pub const CLEANUP_DEESS_MIN_HZ: f32 = 4_000.0;
+/// De-ess's centre range, in Hz (CLN-06).
+pub const CLEANUP_DEESS_MAX_HZ: f32 = 9_000.0;
+/// De-ess's default centre, in Hz (CLN-06).
+pub const CLEANUP_DEESS_DEFAULT_HZ: f32 = 4_500.0;
+/// De-ess's default amount (CLN-06).
+pub const CLEANUP_DEESS_DEFAULT_AMOUNT: f32 = 40.0;
 
 /// Where playback comes from: a silent local player (headless, or before the device opens) or
 /// the real output device.
@@ -129,6 +163,211 @@ pub struct State {
     gain_drag_start: f32,
     /// The bottom-left toast, replaced by each new one and cleared after six seconds.
     toast: Option<Toast>,
+    /// Whether the Cleanup sheet is open (CLN-01).
+    cleanup_open: bool,
+    /// One frame of `Applying…` before the synchronous cleanup render runs (CLN-10).
+    cleanup_applying: bool,
+    /// The pending sheet values. Apply maps this to [`CleanupSettings`].
+    cleanup_draft: CleanupDraft,
+    /// The one expanded pass row, if any (CLN-03).
+    cleanup_expanded: Option<CleanupPass>,
+    /// The before/after divider, 0..=1. Session view state, never saved (CLN-09).
+    cleanup_divider: f32,
+    /// The cleaned peaks for the current draft, memoized by settings + take version.
+    cleanup_preview: RefCell<Option<CleanupPreview>>,
+}
+
+/// One Cleanup pass row (CLN-03).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanupPass {
+    Noise,
+    Hum,
+    DeEss,
+}
+
+/// The sheet's pending values, including each pass's off switch. Keeping the parameters while a
+/// pass is off is what makes toggling it back on restore what the user had (CLN-03).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CleanupDraft {
+    pub noise_on: bool,
+    pub noise_db: f32,
+    pub hum_on: bool,
+    pub hum_target: HumTarget,
+    pub hum_harmonics: u8,
+    /// Kept for a reapply; the sheet does not expose it yet.
+    pub hum_amount: f32,
+    pub deess_on: bool,
+    pub deess_center_hz: f32,
+    pub deess_amount: f32,
+}
+
+impl Default for CleanupDraft {
+    fn default() -> Self {
+        Self {
+            noise_on: false,
+            noise_db: CLEANUP_NOISE_DEFAULT_DB,
+            hum_on: false,
+            hum_target: HumTarget::Auto,
+            hum_harmonics: CLEANUP_HUM_DEFAULT_HARMONICS,
+            hum_amount: 100.0,
+            deess_on: false,
+            deess_center_hz: CLEANUP_DEESS_DEFAULT_HZ,
+            deess_amount: CLEANUP_DEESS_DEFAULT_AMOUNT,
+        }
+    }
+}
+
+impl CleanupDraft {
+    /// Load the applied settings back into the sheet, so reopening shows what ran (CLN-11).
+    pub fn from_settings(settings: CleanupSettings) -> Self {
+        let defaults = Self::default();
+        let hum = settings.de_hum.unwrap_or(DeHumSettings {
+            target: defaults.hum_target,
+            harmonics: defaults.hum_harmonics,
+            amount: defaults.hum_amount,
+        });
+        let deess = settings.de_ess.unwrap_or(DeEssSettings {
+            center_hz: defaults.deess_center_hz,
+            amount: defaults.deess_amount,
+        });
+        Self {
+            noise_on: settings.noise_removal.is_some(),
+            noise_db: settings.noise_removal.unwrap_or(defaults.noise_db),
+            hum_on: settings.de_hum.is_some(),
+            hum_target: hum.target,
+            hum_harmonics: hum.harmonics.clamp(1, 4),
+            hum_amount: hum.amount,
+            deess_on: settings.de_ess.is_some(),
+            deess_center_hz: deess.center_hz,
+            deess_amount: deess.amount,
+        }
+    }
+
+    /// The settings Apply would run. An off pass is `None`, which is what makes all-off empty.
+    pub fn to_settings(self) -> CleanupSettings {
+        CleanupSettings {
+            noise_removal: self.noise_on.then(|| {
+                self.noise_db
+                    .clamp(CLEANUP_NOISE_MIN_DB, CLEANUP_NOISE_MAX_DB)
+            }),
+            de_hum: self.hum_on.then_some(DeHumSettings {
+                target: self.hum_target,
+                harmonics: self.hum_harmonics.clamp(1, 4),
+                amount: self.hum_amount,
+            }),
+            de_ess: self.deess_on.then_some(DeEssSettings {
+                center_hz: self
+                    .deess_center_hz
+                    .clamp(CLEANUP_DEESS_MIN_HZ, CLEANUP_DEESS_MAX_HZ),
+                amount: self.deess_amount.clamp(0.0, 100.0),
+            }),
+        }
+    }
+
+    /// Whether at least one pass is on.
+    pub fn any_on(self) -> bool {
+        self.noise_on || self.hum_on || self.deess_on
+    }
+
+    /// Whether `pass` is on.
+    pub fn pass_on(self, pass: CleanupPass) -> bool {
+        match pass {
+            CleanupPass::Noise => self.noise_on,
+            CleanupPass::Hum => self.hum_on,
+            CleanupPass::DeEss => self.deess_on,
+        }
+    }
+
+    /// Turn `pass` on or off without touching its parameters.
+    pub fn set_pass(&mut self, pass: CleanupPass, on: bool) {
+        match pass {
+            CleanupPass::Noise => self.noise_on = on,
+            CleanupPass::Hum => self.hum_on = on,
+            CleanupPass::DeEss => self.deess_on = on,
+        }
+    }
+}
+
+/// Whether Apply may run: something is on and the result differs from what is already applied
+/// (CLN-10). An all-off sheet never enables Apply; `Remove cleanup` removes instead (CLN-11).
+pub fn cleanup_apply_enabled(draft: CleanupDraft, applied: CleanupSettings) -> bool {
+    let proposed = draft.to_settings();
+    !proposed.is_empty() && proposed != applied
+}
+
+/// Snap a raw divider fraction: the outer 2% becomes exactly 0 or 1 so the labels read 0/100
+/// (CLN-09).
+pub fn snap_divider(fraction: f32) -> f32 {
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    if fraction <= CLEANUP_DIVIDER_SNAP {
+        0.0
+    } else if fraction >= 1.0 - CLEANUP_DIVIDER_SNAP {
+        1.0
+    } else {
+        fraction
+    }
+}
+
+/// The divider fraction for a pointer at `x` across `width` (CLN-09).
+pub fn divider_from_x(x: f32, width: f32) -> f32 {
+    if !(width.is_finite() && width > 0.0) || x.is_nan() {
+        return 0.5;
+    }
+    snap_divider(x / width)
+}
+
+/// The Original and Cleaned percentages at `fraction`; the left region is Original and the
+/// right region Cleaned, so the labels read 0/100 at the snapped ends (CLN-09).
+pub fn divider_labels(fraction: f32) -> (u8, u8) {
+    let original = (snap_divider(fraction) * 100.0).round().clamp(0.0, 100.0) as u8;
+    (original, 100 - original)
+}
+
+/// A memo key over the pending settings plus the take version. [`CleanupSettings`] holds floats
+/// and no `Hash`, so the key compares each value's bits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CleanupPreviewKey {
+    noise: Option<u32>,
+    hum: Option<(u8, u8, u32)>,
+    deess: Option<(u32, u32)>,
+    take_version: u64,
+}
+
+impl CleanupPreviewKey {
+    fn new(settings: CleanupSettings, take_version: u64) -> Self {
+        Self {
+            noise: settings.noise_removal.map(f32::to_bits),
+            hum: settings.de_hum.map(|hum| {
+                (
+                    hum_target_code(hum.target),
+                    hum.harmonics,
+                    hum.amount.to_bits(),
+                )
+            }),
+            deess: settings
+                .de_ess
+                .map(|deess| (deess.center_hz.to_bits(), deess.amount.to_bits())),
+            take_version,
+        }
+    }
+}
+
+fn hum_target_code(target: HumTarget) -> u8 {
+    match target {
+        HumTarget::Auto => 0,
+        HumTarget::Hz50 => 1,
+        HumTarget::Hz60 => 2,
+    }
+}
+
+/// The cleaned peaks for a draft, reused until the settings or the take change (CLN-08/CLN-09).
+struct CleanupPreview {
+    key: CleanupPreviewKey,
+    peaks: Rc<Peaks>,
 }
 
 /// The bottom-left notice after an edit (GLB-02, EDT-12).
@@ -196,6 +435,12 @@ impl State {
             gain_db: 0.0,
             gain_drag_start: 0.0,
             toast: None,
+            cleanup_open: false,
+            cleanup_applying: false,
+            cleanup_draft: CleanupDraft::default(),
+            cleanup_expanded: Some(CleanupPass::Noise),
+            cleanup_divider: 0.5,
+            cleanup_preview: RefCell::new(None),
         };
 
         match read_wav(path) {
@@ -635,6 +880,164 @@ impl State {
         self.gain_db = self.current_gain_db();
     }
 
+    /// The Cleanup edit's settings, or all-off when the project has none (CLN-11).
+    fn applied_cleanup(&self) -> CleanupSettings {
+        self.loaded
+            .as_ref()
+            .ok()
+            .and_then(|loaded| {
+                loaded.project.edits().iter().find_map(|edit| match edit {
+                    Edit::Cleanup { settings } => Some(*settings),
+                    _ => None,
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether the take already carries a cleanup operation (CLN-11: `Applied`).
+    fn has_applied_cleanup(&self) -> bool {
+        self.loaded.as_ref().is_ok_and(|loaded| {
+            loaded
+                .project
+                .edits()
+                .iter()
+                .any(|edit| matches!(edit, Edit::Cleanup { .. }))
+        })
+    }
+
+    /// Whether Apply may run now (CLN-10).
+    fn cleanup_can_apply(&self) -> bool {
+        cleanup_apply_enabled(self.cleanup_draft, self.applied_cleanup())
+    }
+
+    /// Open the sheet with the applied settings loaded (CLN-01, CLN-11). The first row opens so
+    /// its amount is immediately visible; pending changes never survive a close.
+    pub fn open_cleanup(&mut self) {
+        if !self.has_take() {
+            return;
+        }
+        self.cleanup_open = true;
+        self.cleanup_applying = false;
+        self.zoom_menu = false;
+        self.cleanup_draft = CleanupDraft::from_settings(self.applied_cleanup());
+        self.cleanup_expanded = Some(CleanupPass::Noise);
+        self.cleanup_preview.borrow_mut().take();
+    }
+
+    /// Close the sheet and discard pending changes (CLN-01).
+    pub fn close_cleanup(&mut self) {
+        self.cleanup_open = false;
+        self.cleanup_applying = false;
+    }
+
+    /// Toggle one pass, keeping its parameters for the next toggle-on (CLN-03).
+    fn set_cleanup_pass(&mut self, pass: CleanupPass, on: bool) {
+        self.cleanup_draft.set_pass(pass, on);
+    }
+
+    /// Expand one pass row, or collapse it when it is already open (CLN-03: one at a time).
+    fn toggle_cleanup_row(&mut self, pass: CleanupPass) {
+        self.cleanup_expanded = (self.cleanup_expanded != Some(pass)).then_some(pass);
+    }
+
+    /// The cleaned peaks for the pending settings, recomputed only when the settings or the take
+    /// change (CLN-08, GLB-07).
+    fn cleanup_preview_peaks(&self) -> Option<Rc<Peaks>> {
+        let settings = self.cleanup_draft.to_settings();
+        if settings.is_empty() {
+            return None;
+        }
+        let key = CleanupPreviewKey::new(settings, self.take_version);
+        if let Some(cached) = self.cleanup_preview.borrow().as_ref()
+            && cached.key == key
+        {
+            return Some(Rc::clone(&cached.peaks));
+        }
+        let Ok(loaded) = &self.loaded else {
+            return None;
+        };
+        // Reuse the project's own per-channel cleanup path, exactly as Apply will.
+        let mut preview = loaded.project.clone();
+        preview.set_cleanup(settings);
+        let rendered = preview.render();
+        let mono = mono_samples(&rendered);
+        let peaks = Rc::new(Peaks::build(mono.as_ref(), rendered.sample_rate));
+        *self.cleanup_preview.borrow_mut() = Some(CleanupPreview {
+            key,
+            peaks: Rc::clone(&peaks),
+        });
+        Some(peaks)
+    }
+
+    /// Ask Apply to run: paint `Applying…`, then render on the next poll (CLN-10). The DSP render
+    /// is synchronous there; the extra frame is what makes the label visible.
+    fn request_cleanup_apply(&mut self, tx: &mut Tx) {
+        if !self.cleanup_can_apply() {
+            return;
+        }
+        self.cleanup_applying = true;
+        tx.wake_after(Duration::from_millis(16));
+    }
+
+    /// Apply the pending cleanup as one undo step, close the sheet, refresh the take and toast
+    /// `Cleanup applied` with Undo (CLN-10). Runs synchronously; the sheet showed `Applying…`
+    /// on the previous frame.
+    fn apply_cleanup_now(&mut self, now: f64) {
+        if !self.cleanup_can_apply() {
+            self.cleanup_applying = false;
+            return;
+        }
+        let settings = self.cleanup_draft.to_settings();
+        let Ok(loaded) = &mut self.loaded else {
+            self.cleanup_applying = false;
+            return;
+        };
+        // CLN-11: replacing the existing Cleanup edit keeps exactly one operation.
+        loaded.project.set_cleanup(settings);
+        self.cleanup_preview.borrow_mut().take();
+        self.refresh_take();
+        self.cleanup_open = false;
+        self.cleanup_applying = false;
+        self.show_toast("Cleanup applied".to_owned(), now + TOAST_SECS);
+    }
+
+    /// Remove the applied cleanup, keeping one undo step (CLN-11).
+    fn remove_cleanup(&mut self, now: f64) {
+        if !self.has_applied_cleanup() {
+            return;
+        }
+        let Ok(loaded) = &mut self.loaded else {
+            return;
+        };
+        loaded.project.set_cleanup(CleanupSettings::default());
+        self.cleanup_preview.borrow_mut().take();
+        self.refresh_take();
+        self.cleanup_draft = CleanupDraft::default();
+        self.cleanup_open = false;
+        self.cleanup_applying = false;
+        self.show_toast("Cleanup removed".to_owned(), now + TOAST_SECS);
+    }
+
+    /// Drag the before/after divider to `fraction` (CLN-09). Session view state only.
+    fn set_cleanup_divider(&mut self, fraction: f32) {
+        self.cleanup_divider = snap_divider(fraction);
+    }
+
+    /// A `--scene cleanup` hook: open the sheet with a pass on and a divider that shows both
+    /// sides, for the light-theme snapshot.
+    pub fn scene_cleanup(&mut self) {
+        if !self.has_take() {
+            return;
+        }
+        self.open_cleanup();
+        self.cleanup_draft.noise_on = true;
+        self.cleanup_draft.noise_db = -22.0;
+        self.cleanup_draft.hum_on = true;
+        self.cleanup_draft.deess_on = true;
+        self.cleanup_expanded = Some(CleanupPass::Noise);
+        self.cleanup_divider = 0.44;
+    }
+
     fn can_undo(&self) -> bool {
         self.loaded
             .as_ref()
@@ -941,6 +1344,11 @@ impl Host for State {
 /// Poll the transport: while playing, pull the frames that elapsed so the playhead follows
 /// [`aura_audio::Transport::position_frames`] rather than a wall clock (EDT-07).
 pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if state.cleanup_applying {
+        state.apply_cleanup_now(now);
+        tx.wake_after(Duration::from_secs(6));
+        return true;
+    }
     let mut changed = false;
     if state.toast.as_ref().is_some_and(|toast| now >= toast.until) {
         state.toast = None;
@@ -973,6 +1381,20 @@ fn run_action(state: &mut State, action: EditAction, tx: &mut Tx) {
 pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.text_focused() {
         return false;
+    }
+    // The Cleanup sheet is modal (CLN-01): Esc closes it first and the canvas shortcuts stay
+    // off while it is up (GLB-01).
+    if state.cleanup_open {
+        if matches!(event.key, Key::Escape)
+            && !event.mods.cmd
+            && !event.mods.ctrl
+            && !event.mods.alt
+            && !event.mods.logo
+            && !event.mods.shift
+        {
+            state.close_cleanup();
+        }
+        return true;
     }
     let bare = !event.mods.cmd
         && !event.mods.ctrl
@@ -1029,6 +1451,12 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(typed) if typed.eq_ignore_ascii_case("n") && no_command => {
             if !tx.key_repeat() {
                 run_action(state, EditAction::Normalize, tx);
+            }
+            true
+        }
+        Key::Text(typed) if typed.eq_ignore_ascii_case("c") && no_command => {
+            if !tx.key_repeat() {
+                state.open_cleanup();
             }
             true
         }
@@ -1106,6 +1534,28 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
         .fill(theme.canvas)
         .child(bar)
         .child(body);
+    // EDT-15 / design delta 5: the cleanup action sits at the bottom-right of the canvas, not
+    // in the top toolbar.
+    if state.loaded.is_ok() && !state.cleanup_open {
+        root = root.child(
+            el().pin(
+                None,
+                None,
+                Some(space::LG),
+                Some(TRANSPORT_HEIGHT + space::MD),
+            )
+            .child(
+                button_primary(&theme, "Clean up audio →", !state.has_take())
+                    .help("Clean up audio")
+                    .help_keys(["C"])
+                    .on_press(|s: &mut S| {
+                        if let Some(state) = s.edit_state_mut() {
+                            state.open_cleanup();
+                        }
+                    }),
+            ),
+        );
+    }
     if state.zoom_menu {
         root = root
             .child(zoom_scrim::<S>(&theme))
@@ -1122,6 +1572,11 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
             )
             .child(toast_notice::<S>(&theme, &toast.message)),
         );
+    }
+    if state.cleanup_open {
+        root = root
+            .child(cleanup_scrim())
+            .child(cleanup_sheet::<S>(state, &theme));
     }
     root
 }
@@ -1546,6 +2001,613 @@ fn zoom_scrim<S: Host>(t: &Theme) -> El {
                 state.zoom_menu = false;
             }
         })
+}
+
+/// The 8% dim over the canvas while the Cleanup sheet is open (CLN-01). Black dims in both
+/// themes; the ink token would brighten the dark canvas instead.
+fn cleanup_scrim() -> El {
+    el().pin(Some(0.0), Some(56.0), Some(0.0), Some(TRANSPORT_HEIGHT))
+        .fill(Color::BLACK.alpha(0.08))
+}
+
+/// The Cleanup sheet: 360 pt, right-hand, 16 pt radius and the ambient shadow (CLN-01,
+/// design contract § Components). Its custom header carries the close control the design
+/// delta asks for; everything else uses the shared controls.
+fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
+    let applied = state.has_applied_cleanup();
+    let mut chips =
+        row()
+            .gap(space::SM)
+            .items_center()
+            .child(chip(t, ChipTone::Ready, "On device", true));
+    if applied {
+        chips = chips.child(chip(t, ChipTone::Ready, "Applied", true));
+    }
+
+    let header = col()
+        .w_full()
+        .gap(space::SM)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(space::SM)
+                .child(
+                    text("Cleanup")
+                        .nowrap()
+                        .font(t.ui(22.0, 600.0))
+                        .color(t.text),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    button_icon(t, "✕", "Close cleanup", None, false).on_press(|s: &mut S| {
+                        if let Some(state) = s.edit_state_mut() {
+                            state.close_cleanup();
+                        }
+                    }),
+                ),
+        )
+        .child(chips);
+
+    let rows = col()
+        .w_full()
+        .border_sides([1.0, 0.0, 1.0, 0.0], t.hairline)
+        .child(cleanup_row::<S>(
+            t,
+            state,
+            CleanupPass::Noise,
+            "Noise removal",
+            "Suppresses room tone",
+            &noise_value(state.cleanup_draft),
+            cleanup_noise_controls::<S>(t, state),
+        ))
+        .child(cleanup_row::<S>(
+            t,
+            state,
+            CleanupPass::Hum,
+            "De-hum",
+            "Removes mains buzz",
+            &hum_value(state.cleanup_draft),
+            cleanup_hum_controls::<S>(t, state),
+        ))
+        .child(cleanup_row::<S>(
+            t,
+            state,
+            CleanupPass::DeEss,
+            "De-ess",
+            "Softens sharp sibilance",
+            &deess_value(state.cleanup_draft),
+            cleanup_deess_controls::<S>(t, state),
+        ));
+
+    let mut footer = col().w_full().gap(space::SM);
+    if applied {
+        footer = footer.child(
+            row()
+                .h(28.0)
+                .px(space::SM)
+                .center_y()
+                .radius(radius::SM)
+                .role("button")
+                .label("Remove cleanup")
+                .child(
+                    text("Remove cleanup")
+                        .nowrap()
+                        .font(t.ui(14.0, 500.0))
+                        .color(t.text_muted),
+                )
+                .hover_fill(t.surface_subtle)
+                .hover_motion(MOTION, MOTION)
+                .focusable(true)
+                .focus_ring(2.0, 2.0, t.text)
+                .on_press_tx(|s: &mut S, tx| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.remove_cleanup(tx.clock());
+                        tx.wake_after(Duration::from_secs(6));
+                    }
+                }),
+        );
+    }
+    let cancel = if state.cleanup_applying {
+        button_secondary(t, "Cancel", true)
+    } else {
+        button_secondary(t, "Cancel", false).on_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.close_cleanup();
+            }
+        })
+    };
+    let apply = if state.cleanup_applying {
+        button_primary(t, "Applying…", true)
+    } else {
+        let enabled = state.cleanup_can_apply();
+        let mut button = button_primary(t, "Apply cleanup", !enabled);
+        if enabled {
+            button = button.on_press_tx(|s: &mut S, tx| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.request_cleanup_apply(tx);
+                }
+            });
+        }
+        button
+    };
+    footer = footer.child(
+        row()
+            .w_full()
+            .gap(space::SM)
+            .justify_end()
+            .child(cancel)
+            .child(apply),
+    );
+
+    col()
+        .w(CLEANUP_SHEET_WIDTH)
+        .padding(space::LG)
+        .gap(space::MD)
+        .radius(radius::LG)
+        .fill(t.surface)
+        .border(1.0, t.hairline)
+        .box_shadow(Shadow {
+            y: 12.0,
+            blur: 32.0,
+            color: t.shadow,
+            ..Shadow::default()
+        })
+        .role("dialog")
+        .label("Cleanup")
+        .pin(
+            None,
+            Some(56.0 + space::SM),
+            Some(space::MD),
+            Some(TRANSPORT_HEIGHT + space::SM),
+        )
+        // CLN-01: focus is trapped, the canvas is inert, and Esc / a click outside close it.
+        .modal(true, |s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.close_cleanup();
+            }
+        })
+        .child(header)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(space::MD)
+                .scroll(ScrollSpec::default())
+                .child(rows)
+                .child(cleanup_preview::<S>(state, t)),
+        )
+        .child(footer)
+}
+
+/// One 56 pt pass row: the label body expands it (one at a time), the toggle turns it on or off
+/// and an off row dims to 60% with `Off` in the value slot (CLN-03).
+fn cleanup_row<S: Host>(
+    t: &Theme,
+    state: &State,
+    pass: CleanupPass,
+    label: &str,
+    description: &str,
+    value: &str,
+    controls: El,
+) -> El {
+    let on = state.cleanup_draft.pass_on(pass);
+    let expanded = state.cleanup_expanded == Some(pass);
+    let dim = if on { 1.0 } else { 0.6 };
+
+    let body = col()
+        .grow(1.0)
+        .gap(2.0)
+        .opacity(dim)
+        .role("button")
+        .label(format!(
+            "{label}, {}",
+            if expanded { "expanded" } else { "collapsed" }
+        ))
+        .child(text(label).nowrap().font(t.ui(14.0, 500.0)).color(t.text))
+        .child(
+            text(description)
+                .nowrap()
+                .font(t.ui(12.0, 500.0))
+                .color(t.text_muted),
+        )
+        .hover_motion(MOTION, MOTION)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.text)
+        .on_press(move |s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.toggle_cleanup_row(pass);
+            }
+        });
+
+    let mut right = row().gap(space::SM).items_center().child(
+        text(value)
+            .nowrap()
+            .opacity(dim)
+            .font(t.mono(12.0, 500.0))
+            .color(if on { t.text } else { t.text_muted }),
+    );
+    right = right.child(toggle(t, on, None, None, false).label(label).on_press(
+        move |s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                let next = !state.cleanup_draft.pass_on(pass);
+                state.set_cleanup_pass(pass, next);
+            }
+        },
+    ));
+
+    let header = row()
+        .w_full()
+        .h(56.0)
+        .gap(space::MD)
+        .items_center()
+        .child(body)
+        .child(right);
+
+    if expanded {
+        col()
+            .w_full()
+            .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+            .child(header)
+            .child(
+                col()
+                    .w_full()
+                    .pb(space::MD)
+                    .gap(space::SM)
+                    .opacity(dim)
+                    .child(controls),
+            )
+    } else {
+        col()
+            .w_full()
+            .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+            .child(header)
+    }
+}
+
+/// The fixed set of controls for the noise row.
+fn cleanup_noise_controls<S: Host>(t: &Theme, state: &State) -> El {
+    let draft = state.cleanup_draft;
+    let display = noise_value(draft);
+    col()
+        .w_full()
+        .gap(space::SM)
+        .child(control_label(t, "Amount"))
+        .child(slider(
+            t,
+            draft.noise_db,
+            SliderSpec {
+                min: CLEANUP_NOISE_MIN_DB,
+                max: CLEANUP_NOISE_MAX_DB,
+                step: 1.0,
+                display: &display,
+                label: "Noise reduction amount",
+                disabled: !draft.noise_on,
+            },
+            |s: &mut S, value| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.cleanup_draft.noise_db = value;
+                }
+            },
+        ))
+        .child(
+            row().w_full().justify_end().child(
+                // CLN-04: Reset returns the amount to the default. `Learn noise` stays deferred.
+                row()
+                    .h(24.0)
+                    .px(space::SM)
+                    .center()
+                    .radius(radius::SM)
+                    .role("button")
+                    .label("Reset noise removal")
+                    .help("Reset noise removal")
+                    .child(
+                        text("Reset")
+                            .nowrap()
+                            .font(t.ui(12.0, 500.0))
+                            .color(t.text_muted),
+                    )
+                    .hover_fill(t.surface_subtle)
+                    .hover_motion(MOTION, MOTION)
+                    .focusable(true)
+                    .focus_ring(2.0, 2.0, t.text)
+                    .on_press(|s: &mut S| {
+                        if let Some(state) = s.edit_state_mut() {
+                            state.cleanup_draft.noise_db = CLEANUP_NOISE_DEFAULT_DB;
+                        }
+                    }),
+            ),
+        )
+}
+
+fn cleanup_hum_controls<S: Host>(t: &Theme, state: &State) -> El {
+    let draft = state.cleanup_draft;
+    let target = match draft.hum_target {
+        HumTarget::Hz50 => 0,
+        HumTarget::Hz60 => 1,
+        HumTarget::Auto => 2,
+    };
+    // CLN-05 offers 2/3/4 (default 3); a reapply keeps an out-of-range value harmless.
+    let harmonics = usize::from(draft.hum_harmonics.clamp(2, 4)) - 2;
+    let amount = format!("{:.0}%", draft.hum_amount);
+    col()
+        .w_full()
+        .gap(space::SM)
+        .child(control_label(t, "Mains"))
+        .child(segmented(
+            t,
+            &["50", "60", "Auto"],
+            target,
+            "Mains frequency",
+            !draft.hum_on,
+            |s: &mut S, index| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.cleanup_draft.hum_target = match index {
+                        0 => HumTarget::Hz50,
+                        1 => HumTarget::Hz60,
+                        _ => HumTarget::Auto,
+                    };
+                }
+            },
+        ))
+        .child(control_label(t, "Harmonics"))
+        .child(segmented(
+            t,
+            &["2", "3", "4"],
+            harmonics,
+            "Harmonics",
+            !draft.hum_on,
+            |s: &mut S, index| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.cleanup_draft.hum_harmonics = (index + 2) as u8;
+                }
+            },
+        ))
+        .child(control_label(t, "Amount"))
+        .child(slider(
+            t,
+            draft.hum_amount,
+            SliderSpec {
+                min: 0.0,
+                max: 100.0,
+                step: 1.0,
+                display: &amount,
+                label: "De-hum amount",
+                disabled: !draft.hum_on,
+            },
+            |s: &mut S, value| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.cleanup_draft.hum_amount = value;
+                }
+            },
+        ))
+}
+
+fn cleanup_deess_controls<S: Host>(t: &Theme, state: &State) -> El {
+    let draft = state.cleanup_draft;
+    let center = format!("{:.1} kHz", draft.deess_center_hz / 1000.0);
+    let amount = format!("{:.0}", draft.deess_amount);
+    col()
+        .w_full()
+        .gap(space::SM)
+        .child(control_label(t, "Center"))
+        .child(slider(
+            t,
+            draft.deess_center_hz,
+            SliderSpec {
+                min: CLEANUP_DEESS_MIN_HZ,
+                max: CLEANUP_DEESS_MAX_HZ,
+                step: 100.0,
+                display: &center,
+                label: "De-ess center",
+                disabled: !draft.deess_on,
+            },
+            |s: &mut S, value| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.cleanup_draft.deess_center_hz = value;
+                }
+            },
+        ))
+        .child(control_label(t, "Amount"))
+        .child(slider(
+            t,
+            draft.deess_amount,
+            SliderSpec {
+                min: 0.0,
+                max: 100.0,
+                step: 1.0,
+                display: &amount,
+                label: "De-ess amount",
+                disabled: !draft.deess_on,
+            },
+            |s: &mut S, value| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.cleanup_draft.deess_amount = value;
+                }
+            },
+        ))
+}
+
+fn control_label(t: &Theme, label: &str) -> El {
+    text(label)
+        .nowrap()
+        .font(t.ui(12.0, 500.0))
+        .color(t.text_muted)
+}
+
+/// The before/after preview: Original at 30% under a ghost, Cleaned in ink, split by a 24 pt
+/// draggable divider (CLN-09). The cleaned peaks are memoized by settings + take version.
+fn cleanup_preview<S: Host>(state: &State, t: &Theme) -> El {
+    let width = CLEANUP_INNER_WIDTH;
+    let height = CLEANUP_PREVIEW_HEIGHT;
+    let view = state.current_view();
+    let divider = snap_divider(state.cleanup_divider);
+    let labels = divider_labels(divider);
+    let original_x = divider * width;
+
+    let mut lane = el()
+        .w_full()
+        .h(height)
+        .radius(radius::SM)
+        .fill(t.surface_subtle)
+        .clip_rounded(radius::SM)
+        .role("img")
+        .label("Before and after cleanup preview");
+
+    if let Some(peaks) = state.peaks() {
+        if original_x > 0.0 {
+            lane = lane.child(
+                el().absolute(0.0, 0.0)
+                    .size(original_x, height)
+                    .clip_soft(0.0)
+                    .child(
+                        canvas(waveform_shape(
+                            peaks,
+                            view,
+                            width,
+                            height,
+                            t.waveform_ghost,
+                            t.hairline,
+                        ))
+                        .size(width, height)
+                        .opacity(0.30),
+                    ),
+            );
+        }
+        match state.cleanup_preview_peaks() {
+            Some(cleaned) => {
+                let right = width - original_x;
+                if right > 0.0 {
+                    lane = lane.child(
+                        el().absolute(original_x, 0.0)
+                            .size(right, height)
+                            .clip_soft(0.0)
+                            .child(
+                                canvas(waveform_shape(
+                                    &cleaned, view, width, height, t.waveform, t.hairline,
+                                ))
+                                .size(width, height)
+                                .absolute(-original_x, 0.0),
+                            ),
+                    );
+                }
+            }
+            None => {
+                lane = lane.child(
+                    canvas(waveform_shape(
+                        peaks, view, width, height, t.waveform, t.hairline,
+                    ))
+                    .size(width, height),
+                );
+            }
+        }
+    }
+
+    if state.cleanup_draft.to_settings().is_empty() {
+        // CLN-09: the split only exists once a pass is on.
+        return lane;
+    }
+
+    if labels.0 > 0 {
+        lane = lane.child(
+            text(format!("Original {}%", labels.0))
+                .nowrap()
+                .absolute(space::SM, space::SM)
+                .font(t.mono(12.0, 500.0))
+                .color(t.text_muted),
+        );
+    }
+    if labels.1 > 0 {
+        lane = lane.child(
+            text(format!("Cleaned {}%", labels.1))
+                .nowrap()
+                .w(120.0)
+                .align(Align::End)
+                .absolute(width - 120.0 - space::SM, space::SM)
+                .font(t.mono(12.0, 500.0))
+                .color(t.text),
+        );
+    }
+
+    let grab_x = (original_x - CLEANUP_DIVIDER_HIT * 0.5).clamp(0.0, width - CLEANUP_DIVIDER_HIT);
+    lane.child(
+        el().absolute(grab_x, 0.0)
+            .size(CLEANUP_DIVIDER_HIT, height)
+            .fill(t.clear())
+            .cursor(Cursor::ResizeEw)
+            .role("slider")
+            .label("Before and after divider")
+            .help("Drag to compare · double-click to reset")
+            .on_drag(move |s: &mut S, drag, _tx| {
+                let Some(state) = s.edit_state_mut() else {
+                    return;
+                };
+                match drag.phase {
+                    Phase::Down => {
+                        drag.data = state.cleanup_divider;
+                    }
+                    Phase::Move | Phase::Up => {
+                        let base = if drag.phase == Phase::Down {
+                            state.cleanup_divider
+                        } else {
+                            drag.data
+                        };
+                        state.set_cleanup_divider(base + drag.dx / width);
+                    }
+                }
+            })
+            .on_double_press(|s: &mut S| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.set_cleanup_divider(0.5);
+                }
+            })
+            .child(
+                el().absolute(CLEANUP_DIVIDER_HIT * 0.5, 0.0)
+                    .size(2.0, height)
+                    .fill(t.text),
+            )
+            .child(
+                el().size(24.0, 24.0)
+                    .absolute(0.0, height * 0.5 - 12.0)
+                    .radius(radius::FULL)
+                    .fill(t.surface)
+                    .border(1.0, t.text)
+                    .center()
+                    .child(text("⇔").nowrap().font(t.ui(12.0, 500.0)).color(t.text)),
+            ),
+    )
+}
+
+/// `−18 dB` with the typographic minus, or `Off`.
+fn noise_value(draft: CleanupDraft) -> String {
+    if !draft.noise_on {
+        return "Off".to_owned();
+    }
+    format!("−{:.0} dB", draft.noise_db.abs())
+}
+
+fn hum_value(draft: CleanupDraft) -> String {
+    if !draft.hum_on {
+        return "Off".to_owned();
+    }
+    let target = match draft.hum_target {
+        HumTarget::Auto => "Auto",
+        HumTarget::Hz50 => "50 Hz",
+        HumTarget::Hz60 => "60 Hz",
+    };
+    format!("{target} · {}", draft.hum_harmonics)
+}
+
+fn deess_value(draft: CleanupDraft) -> String {
+    if !draft.deess_on {
+        return "Off".to_owned();
+    }
+    format!(
+        "{:.1} kHz · {:.0}",
+        draft.deess_center_hz / 1000.0,
+        draft.deess_amount
+    )
 }
 
 /// The real output-device failure, shown inline with one recovery action (nothing pretends to
@@ -3415,6 +4477,270 @@ mod tests {
 
         assert!(state.undo_step());
         assert_eq!(state.take_frames(), total);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // --- S9b: the Cleanup sheet (CLN-01..CLN-11) -----------------------------------------
+
+    #[test]
+    fn cleanup_defaults_match_the_spec() {
+        let draft = CleanupDraft::default();
+        assert!(!draft.any_on(), "the sheet opens with nothing on");
+        assert_eq!(draft.noise_db, -18.0);
+        assert_eq!(draft.hum_target, HumTarget::Auto);
+        assert_eq!(draft.hum_harmonics, 3);
+        assert_eq!(draft.hum_amount, 100.0);
+        assert_eq!(draft.deess_center_hz, 4_500.0);
+        assert_eq!(draft.deess_amount, 40.0);
+        assert!(draft.to_settings().is_empty());
+    }
+
+    #[test]
+    fn toggling_a_pass_keeps_its_parameters_for_the_next_toggle() {
+        let mut draft = CleanupDraft::default();
+        draft.noise_on = true;
+        draft.noise_db = -27.0;
+        draft.set_pass(CleanupPass::Noise, false);
+        assert!(!draft.noise_on);
+        assert_eq!(draft.noise_db, -27.0, "the amount survives an off toggle");
+        draft.set_pass(CleanupPass::Noise, true);
+        assert_eq!(draft.to_settings().noise_removal, Some(-27.0));
+    }
+
+    #[test]
+    fn apply_needs_a_pass_on_and_a_change_since_the_last_apply() {
+        let applied = CleanupSettings::default();
+        assert!(
+            !cleanup_apply_enabled(CleanupDraft::default(), applied),
+            "nothing on never enables Apply"
+        );
+
+        let mut draft = CleanupDraft::default();
+        draft.set_pass(CleanupPass::Hum, true);
+        assert!(cleanup_apply_enabled(draft, applied));
+        assert!(
+            !cleanup_apply_enabled(draft, draft.to_settings()),
+            "unchanged since the last apply is disabled"
+        );
+
+        draft.hum_harmonics = 4;
+        assert!(cleanup_apply_enabled(
+            draft,
+            CleanupDraft {
+                hum_on: true,
+                ..CleanupDraft::default()
+            }
+            .to_settings()
+        ));
+    }
+
+    #[test]
+    fn the_draft_maps_to_cleanup_settings() {
+        let draft = CleanupDraft {
+            noise_on: true,
+            noise_db: -22.0,
+            hum_on: true,
+            hum_target: HumTarget::Hz60,
+            hum_harmonics: 4,
+            hum_amount: 100.0,
+            deess_on: true,
+            deess_center_hz: 6_500.0,
+            deess_amount: 55.0,
+        };
+        let settings = draft.to_settings();
+        assert_eq!(settings.noise_removal, Some(-22.0));
+        assert_eq!(
+            settings.de_hum,
+            Some(DeHumSettings {
+                target: HumTarget::Hz60,
+                harmonics: 4,
+                amount: 100.0,
+            })
+        );
+        assert_eq!(
+            settings.de_ess,
+            Some(DeEssSettings {
+                center_hz: 6_500.0,
+                amount: 55.0,
+            })
+        );
+
+        let all_off = CleanupDraft {
+            noise_on: false,
+            hum_on: false,
+            deess_on: false,
+            ..draft
+        };
+        assert!(all_off.to_settings().is_empty());
+    }
+
+    #[test]
+    fn applied_settings_load_back_into_the_sheet() {
+        let draft = CleanupDraft {
+            noise_on: true,
+            noise_db: -12.0,
+            hum_on: true,
+            hum_target: HumTarget::Hz50,
+            hum_harmonics: 2,
+            hum_amount: 80.0,
+            deess_on: true,
+            deess_center_hz: 7_000.0,
+            deess_amount: 30.0,
+        };
+        assert_eq!(CleanupDraft::from_settings(draft.to_settings()), draft);
+    }
+
+    #[test]
+    fn divider_snaps_to_the_ends_and_resets_to_the_middle() {
+        assert_eq!(snap_divider(0.5), 0.5);
+        assert_eq!(snap_divider(0.01), 0.0);
+        assert_eq!(snap_divider(0.0), 0.0);
+        assert_eq!(snap_divider(0.99), 1.0);
+        assert_eq!(snap_divider(f32::NAN), 0.5);
+        assert_eq!(divider_from_x(0.0, 300.0), 0.0);
+        assert_eq!(divider_from_x(300.0, 300.0), 1.0);
+        assert_eq!(divider_from_x(150.0, 300.0), 0.5);
+        assert_eq!(divider_from_x(298.0, 300.0), 1.0);
+        assert_eq!(divider_labels(0.0), (0, 100));
+        assert_eq!(divider_labels(0.5), (50, 50));
+        assert_eq!(divider_labels(1.0), (100, 0));
+    }
+
+    #[test]
+    fn applying_cleanup_is_one_undo_step_and_reopening_shows_it() {
+        let (mut state, path) = edit_state(vec![0.2; 4_000], 8_000, "cleanup-apply");
+        state.open_cleanup();
+        assert!(state.cleanup_open);
+        assert!(!state.cleanup_can_apply(), "nothing on cannot apply");
+
+        state.cleanup_draft.noise_on = true;
+        state.cleanup_draft.noise_db = -22.0;
+        assert!(state.cleanup_can_apply());
+        let proposed = state.cleanup_draft.to_settings();
+        state.apply_cleanup_now(0.0);
+
+        assert!(!state.cleanup_open, "apply closes the sheet");
+        assert!(state.has_applied_cleanup());
+        assert_eq!(state.applied_cleanup(), proposed);
+        assert_eq!(
+            state.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("Cleanup applied")
+        );
+
+        state.open_cleanup();
+        assert!(state.has_applied_cleanup());
+        assert_eq!(state.cleanup_draft, CleanupDraft::from_settings(proposed));
+        assert!(!state.cleanup_can_apply(), "reopening is unchanged");
+
+        assert!(state.undo_step());
+        assert!(!state.has_applied_cleanup(), "Undo removes the cleanup");
+        state.open_cleanup();
+        assert_eq!(state.cleanup_draft, CleanupDraft::default());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn removing_cleanup_is_undoable() {
+        let (mut state, path) = edit_state(vec![0.2; 4_000], 8_000, "cleanup-remove");
+        state.open_cleanup();
+        state.cleanup_draft.deess_on = true;
+        state.cleanup_draft.deess_amount = 55.0;
+        let proposed = state.cleanup_draft.to_settings();
+        state.apply_cleanup_now(0.0);
+        assert!(state.has_applied_cleanup());
+
+        state.remove_cleanup(1.0);
+        assert!(!state.has_applied_cleanup(), "remove deletes the operation");
+        assert_eq!(
+            state.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("Cleanup removed")
+        );
+
+        assert!(state.undo_step());
+        assert!(state.has_applied_cleanup(), "Undo restores the cleanup");
+        assert_eq!(state.applied_cleanup(), proposed);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_preview_cache_is_rebuilt_after_a_take_change_and_after_undo() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000], 8_000, "preview-cache");
+        state.open_cleanup();
+        state.cleanup_draft.noise_on = true;
+        let first = state.cleanup_preview_peaks().expect("cleaned peaks");
+        assert_eq!(
+            state
+                .cleanup_preview
+                .borrow()
+                .as_ref()
+                .expect("cache")
+                .key
+                .take_version,
+            state.take_version
+        );
+
+        let total = state.take_frames();
+        state.commit(
+            vec![Edit::Silence {
+                range: Range::new(0, total),
+            }],
+            KEEP_VIEW,
+        );
+        let second = state.cleanup_preview_peaks().expect("rebuilt peaks");
+        assert!(!Rc::ptr_eq(&first, &second), "a new take invalidates it");
+        assert_eq!(
+            state
+                .cleanup_preview
+                .borrow()
+                .as_ref()
+                .expect("cache")
+                .key
+                .take_version,
+            state.take_version
+        );
+
+        assert!(state.undo_step());
+        let third = state.cleanup_preview_peaks().expect("peaks after undo");
+        assert!(!Rc::ptr_eq(&second, &third), "undo invalidates it too");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn applying_unchanged_settings_does_nothing() {
+        let (mut state, path) = edit_state(vec![0.2; 4_000], 8_000, "cleanup-noop");
+        state.open_cleanup();
+        state.cleanup_draft.hum_on = true;
+        state.apply_cleanup_now(0.0);
+
+        state.open_cleanup();
+        assert!(
+            !state.cleanup_can_apply(),
+            "reopening shows the applied settings as unchanged"
+        );
+        state.toast = None;
+        state.apply_cleanup_now(1.0);
+        assert!(
+            state.cleanup_open,
+            "an unchanged Apply keeps the sheet open"
+        );
+        assert!(state.toast.is_none(), "and raises no toast");
+        assert_eq!(
+            state
+                .loaded
+                .as_ref()
+                .expect("take")
+                .project
+                .edits()
+                .iter()
+                .filter(|edit| matches!(edit, Edit::Cleanup { .. }))
+                .count(),
+            1,
+            "still exactly one cleanup operation"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

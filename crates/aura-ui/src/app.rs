@@ -64,6 +64,13 @@ impl State {
             edit.scene_trim();
         }
     }
+
+    /// A `--scene cleanup` hook: open the Cleanup sheet with a pass on for a snapshot.
+    pub fn scene_cleanup(&mut self) {
+        if let Screen::Edit(edit) = &mut self.screen {
+            edit.scene_cleanup();
+        }
+    }
 }
 
 impl record::Host for State {

@@ -20,11 +20,15 @@ const FONTS: &[&[u8]] = &[
 ];
 
 /// Snapshots: `--scene selection` opens a take with a selection set; `--scene trim` trims it
-/// and keeps the undo toast up.
+/// and keeps the undo toast up; `--scene cleanup` opens the Cleanup sheet with noise, de-hum and
+/// de-ess on for the light-theme sheet snapshot. Drive one with, for example:
+///
+/// `aura-app --open take.wav --theme light --scene cleanup --settle --snap cleanup-sheet-light.png`
 type Scene = (&'static str, fn(&mut app::State));
 const APP_SCENES: &[Scene] = &[
     ("selection", app::State::scene_selection),
     ("trim", app::State::scene_trim),
+    ("cleanup", app::State::scene_cleanup),
 ];
 
 /// Open the app window, or the component gallery with `--gallery`.
