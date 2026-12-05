@@ -31,6 +31,7 @@ use rune::{Align, Cx, El, Key, KeyEvent, Tx, col, el, row, text};
 
 use crate::components::{ChipTone, button_secondary, chip as chip_component, title_bar};
 use crate::theme::{MOTION, Theme, initial_dark, radius, space};
+use crate::timecode::{format_khz, format_timecode, seconds_to_tenths};
 
 /// Meter track width in points.
 const METER_WIDTH: f32 = 320.0;
@@ -50,8 +51,12 @@ enum Status {
     Idle,
     /// Frames are being written to the active take.
     Recording,
-    /// The take was finalized; the time and file name stay on screen.
-    Saved { seconds: f64, file: String },
+    /// The take was finalized; the time, file name and path stay on screen.
+    Saved {
+        seconds: f64,
+        file: String,
+        path: PathBuf,
+    },
     /// Input opening or writing failed. Carries the real message.
     Failed(String),
 }
@@ -254,11 +259,13 @@ impl State {
             return;
         }
 
+        let path = take.path.clone();
         match take.writer.finish() {
             Ok(()) => {
                 self.status = Status::Saved {
                     seconds,
                     file: take.name,
+                    path,
                 };
             }
             Err(error) => {
@@ -284,6 +291,14 @@ impl State {
         }
         self.status = Status::Failed(message);
         self.level = Level::default();
+    }
+
+    /// The path of the take just saved, so the app can open it on the Edit screen.
+    pub fn saved_take(&self) -> Option<&Path> {
+        match &self.status {
+            Status::Saved { path, .. } => Some(path),
+            _ => None,
+        }
     }
 
     /// Abandon the active take after a write failure and surface the message.
@@ -384,8 +399,29 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+/// A window that can show the Record screen: the record state itself, or the app shell.
+pub trait Host: 'static {
+    /// The record state, when the Record screen owns the window.
+    fn record_state(&self) -> Option<&State>;
+    /// The record state mutably, when the Record screen owns the window.
+    fn record_state_mut(&mut self) -> Option<&mut State>;
+}
+
+impl Host for State {
+    fn record_state(&self) -> Option<&State> {
+        Some(self)
+    }
+
+    fn record_state_mut(&mut self) -> Option<&mut State> {
+        Some(self)
+    }
+}
+
 /// One scroll-free Record page.
-pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+pub fn view<S: Host>(shell: &S, cx: &mut Cx<S>) -> El {
+    let Some(state) = shell.record_state() else {
+        return el();
+    };
     let dark = state.dark.unwrap_or(cx.system_dark());
     let theme = Theme::of(dark);
 
@@ -393,7 +429,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         Some(recorder) => format!("MONO · {}", format_khz(recorder.sample_rate())),
         None => "MONO".to_owned(),
     };
-    let bar = title_bar::<State>(
+    let bar = title_bar::<S>(
         &theme,
         cx.is_maximized(),
         chip_component(&theme, ChipTone::Neutral, &monitor, false),
@@ -419,8 +455,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 )
                 .child(level_meter(&theme, state.level.peak)),
         )
-        .child(record_button(&theme, state))
-        .child(status_area(&theme, state));
+        .child(record_button::<S>(&theme, state))
+        .child(status_area::<S>(&theme, state));
 
     col()
         .w_full()
@@ -495,7 +531,7 @@ fn level_meter(t: &Theme, peak: f32) -> El {
         )
 }
 
-fn record_button(t: &Theme, state: &State) -> El {
+fn record_button<S: Host>(t: &Theme, state: &State) -> El {
     let recording = matches!(state.status, Status::Recording);
     // A take already running can always be stopped, even after its input vanished. Otherwise the
     // button is live only while the device is running (REC-05).
@@ -540,7 +576,11 @@ fn record_button(t: &Theme, state: &State) -> El {
                 "Start recording"
             })
             .help_keys(["Space"])
-            .on_press(|s: &mut State| s.toggle());
+            .on_press(|s: &mut S| {
+                if let Some(state) = s.record_state_mut() {
+                    state.toggle();
+                }
+            });
     } else {
         // REC-05: 40% with "No input found".
         button = button
@@ -552,7 +592,7 @@ fn record_button(t: &Theme, state: &State) -> El {
     button
 }
 
-fn status_area(t: &Theme, state: &State) -> El {
+fn status_area<S: Host>(t: &Theme, state: &State) -> El {
     // REC-09: an input that vanished mid-take is a warning, not a save failure.
     if matches!(state.status, Status::Recording) && state.input_lost_since.is_some() {
         return warning_banner(t, INPUT_LOST);
@@ -567,15 +607,15 @@ fn status_area(t: &Theme, state: &State) -> El {
             "No input found",
         ));
         if let Status::Failed(message) = &state.status {
-            column = column.child(error_row(t, message));
+            column = column.child(error_row::<S>(t, message));
         }
         return column;
     }
 
     match &state.status {
-        Status::Failed(message) => error_row(t, message),
+        Status::Failed(message) => error_row::<S>(t, message),
         Status::Recording => status_line(t, t.signal, "Recording"),
-        Status::Saved { seconds, file } => status_line(
+        Status::Saved { seconds, file, .. } => status_line(
             t,
             t.ready,
             &format!("Saved {} · {file}", format_saved_time(*seconds)),
@@ -619,7 +659,7 @@ fn warning_banner(t: &Theme, label: &str) -> El {
         )
 }
 
-fn error_row(t: &Theme, message: &str) -> El {
+fn error_row<S: Host>(t: &Theme, message: &str) -> El {
     row()
         .w(560.0)
         .padding(space::MD)
@@ -637,20 +677,16 @@ fn error_row(t: &Theme, message: &str) -> El {
                 .font(t.ui(14.0, 400.0))
                 .color(t.error),
         )
-        .child(button_secondary(t, "Try again", false).on_press(|s: &mut State| s.retry()))
+        .child(
+            button_secondary(t, "Try again", false).on_press(|s: &mut S| {
+                if let Some(state) = s.record_state_mut() {
+                    state.retry();
+                }
+            }),
+        )
 }
 
 // --- Pure helpers (unit tested without a device) -------------------------------------------
-
-/// `HH:MM:SS.d`, tenths truncated so the display never runs ahead of the audio.
-fn format_timecode(seconds: f64) -> String {
-    let tenths = seconds_to_tenths(seconds);
-    let hours = tenths / 36_000;
-    let minutes = (tenths / 600) % 60;
-    let secs = (tenths / 10) % 60;
-    let tenth = tenths % 10;
-    format!("{hours:02}:{minutes:02}:{secs:02}.{tenth}")
-}
 
 /// The saved-status time: `M:SS.d`, as in `Saved 0:02.0 · take-0001.wav`.
 fn format_saved_time(seconds: f64) -> String {
@@ -659,13 +695,6 @@ fn format_saved_time(seconds: f64) -> String {
     let secs = (tenths / 10) % 60;
     let tenth = tenths % 10;
     format!("{minutes}:{secs:02}.{tenth}")
-}
-
-fn seconds_to_tenths(seconds: f64) -> u64 {
-    if !seconds.is_finite() || seconds <= 0.0 {
-        return 0;
-    }
-    (seconds * 10.0).floor() as u64
 }
 
 /// Seconds from the device frame delta. A zero rate has no duration.
@@ -709,16 +738,6 @@ fn format_level_db(peak: f32) -> String {
     }
     let db = 20.0 * peak.log10();
     format!("{db:.0} dB").replace('-', "−")
-}
-
-/// `48 kHz` or `44.1 kHz`.
-fn format_khz(sample_rate: u32) -> String {
-    let khz = f64::from(sample_rate) / 1000.0;
-    if (khz - khz.round()).abs() < 1e-9 {
-        format!("{khz:.0} kHz")
-    } else {
-        format!("{khz:.1} kHz")
-    }
 }
 
 /// `take-0001.wav`.
@@ -776,20 +795,6 @@ fn recordings_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn timecode_shows_hours_minutes_seconds_and_tenths() {
-        assert_eq!(format_timecode(0.0), "00:00:00.0");
-        assert_eq!(format_timecode(2.0), "00:00:02.0");
-        assert_eq!(format_timecode(61.29), "00:01:01.2");
-        assert_eq!(format_timecode(3661.0), "01:01:01.0");
-    }
-
-    #[test]
-    fn negative_and_non_finite_times_stay_at_zero() {
-        assert_eq!(format_timecode(-1.0), "00:00:00.0");
-        assert_eq!(format_timecode(f64::NAN), "00:00:00.0");
-    }
 
     #[test]
     fn saved_time_is_minutes_and_tenths() {
@@ -875,11 +880,5 @@ mod tests {
         assert_eq!(format_level_db(0.0), "−∞ dB");
         assert_eq!(format_level_db(0.5), "−6 dB");
         assert_eq!(format_level_db(1.0), "0 dB");
-    }
-
-    #[test]
-    fn sample_rate_reads_khz() {
-        assert_eq!(format_khz(48_000), "48 kHz");
-        assert_eq!(format_khz(44_100), "44.1 kHz");
     }
 }
