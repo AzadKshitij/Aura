@@ -51,11 +51,16 @@ pub struct Theme {
     pub neutral_95: Color,
     pub error: Color,
     pub error_tint: Color,
+    /// Amber for the REC-09 input-loss banner; a status colour, not a second accent.
+    pub warning: Color,
+    pub warning_tint: Color,
     /// Ambient sheet/popover shadow, already carrying its alpha.
     pub shadow: Color,
     /// Windows' close-caption hover, a system affordance rather than a second accent.
     pub caption_close: Color,
     pub on_caption_close: Color,
+    /// The record/stop glyph on the vermilion button; white reads on signal in both themes.
+    pub record_glyph: Color,
 }
 
 fn token(value: &str) -> Color {
@@ -84,9 +89,12 @@ impl Theme {
             neutral_95: token("#F5F0EC"),
             error: token("#B23A1E"),
             error_tint: token("#FFF3EF"),
+            warning: token("#8A5A00"),
+            warning_tint: token("#FBF1DC"),
             shadow: token("#171614").alpha(0.10),
             caption_close: token("#C42B1C"),
             on_caption_close: Color::WHITE,
+            record_glyph: Color::WHITE,
         }
     }
 
@@ -111,9 +119,12 @@ impl Theme {
             neutral_95: token("#201E1A"),
             error: token("#E2644A"),
             error_tint: token("#2A1814"),
+            warning: token("#E0AF5C"),
+            warning_tint: token("#2A2114"),
             shadow: Color::BLACK.alpha(0.45),
             caption_close: token("#C42B1C"),
             on_caption_close: Color::WHITE,
+            record_glyph: Color::WHITE,
         }
     }
 
@@ -138,4 +149,26 @@ impl Theme {
     pub fn clear(&self) -> Color {
         self.surface.alpha(0.0)
     }
+}
+
+/// The `--theme dark|light` choice, or `None` to follow the system.
+pub fn initial_dark() -> Option<bool> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--theme" {
+            return match args.next().as_deref() {
+                Some("dark") => Some(true),
+                Some("light") => Some(false),
+                _ => None,
+            };
+        }
+        if let Some(value) = arg.strip_prefix("--theme=") {
+            return match value {
+                "dark" => Some(true),
+                "light" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
 }

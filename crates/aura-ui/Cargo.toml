@@ -7,3 +7,5 @@ rust-version.workspace = true
 
 [dependencies]
 rune = { workspace = true }
+aura-io = { path = "../aura-io" }
+aura-record = { path = "../aura-record" }

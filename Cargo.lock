@@ -465,6 +465,8 @@ dependencies = [
 name = "aura-ui"
 version = "0.0.1"
 dependencies = [
+ "aura-io",
+ "aura-record",
  "rune",
 ]
 

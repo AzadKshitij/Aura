@@ -1,0 +1,885 @@
+//! The Record screen: one take, written straight to disk.
+//!
+//! Layout follows `docs/aura/02-design-contract.md` and the Stitch Record screen: the app-drawn
+//! title bar, an input pill naming the live device, a 64 pt mono timecode, a level meter, the
+//! vermilion record button and one quiet status line.
+//!
+//! # Stream lifetime
+//!
+//! The capture stream is opened **once**, at startup, and reused for every take. Opening at
+//! startup is what lets the input pill name the real device while idle; `Recorder` has no
+//! resume path, so reopening per take would also mean dropping and rebuilding the stream each
+//! time. A take therefore creates only a [`WavWriter`]; before it starts the ring is drained so
+//! audio captured between takes never leaks into the new file. `Recorder::stop` is never called
+//! between takes; dropping the window stops the stream.
+//!
+//! Elapsed time comes from the device's captured frame count (REC-07), not wall time, so a
+//! stalled input cannot make the timecode run ahead of the audio on disk.
+//!
+//! Takes land in `Documents\Aura Recordings` (MOD-01) as `take-NNNN.wav`, with the next free
+//! number chosen by scanning the folder. Automated runs can redirect the folder with the
+//! `AURA_RECORDINGS_DIR` environment variable, so they never write into a person's Documents.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use aura_io::{WavFormat, WavWriter};
+use aura_record::{Level, Recorder};
+use rune::color::Color;
+use rune::{Align, Cx, El, Key, KeyEvent, Tx, col, el, row, text};
+
+use crate::components::{ChipTone, button_secondary, chip as chip_component, title_bar};
+use crate::theme::{MOTION, Theme, initial_dark, radius, space};
+
+/// Meter track width in points.
+const METER_WIDTH: f32 = 320.0;
+/// Timecode refresh rate while recording.
+const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// REC-11: a shorter take is discarded.
+const MIN_TAKE_SECONDS: f64 = 0.5;
+/// REC-09: how long a lost input keeps the take open before the stream ends it.
+const INPUT_LOSS_GRACE: f64 = 5.0;
+/// REC-09 banner copy.
+const INPUT_LOST: &str = "Input disconnected — recording silence";
+
+/// Which part of a take's life the screen is showing.
+#[derive(Debug)]
+enum Status {
+    /// Nothing recorded in this window yet.
+    Idle,
+    /// Frames are being written to the active take.
+    Recording,
+    /// The take was finalized; the time and file name stay on screen.
+    Saved { seconds: f64, file: String },
+    /// Input opening or writing failed. Carries the real message.
+    Failed(String),
+}
+
+/// An in-flight take. The writer is created per take; the stream is not.
+struct Take {
+    writer: WavWriter,
+    path: PathBuf,
+    name: String,
+    sample_rate: u32,
+    /// Device frame count when the take started, so elapsed excludes stale audio.
+    start_frame: u64,
+}
+
+/// State for the Record window.
+pub struct State {
+    /// The clicked theme choice, or `None` to follow the system.
+    dark: Option<bool>,
+    recorder: Option<Recorder>,
+    take: Option<Take>,
+    status: Status,
+    level: Level,
+    /// Frame clock when `Recorder::is_running` first went false during the active take.
+    input_lost_since: Option<f64>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl State {
+    pub fn new() -> Self {
+        let mut state = Self {
+            dark: initial_dark(),
+            recorder: None,
+            take: None,
+            status: Status::Idle,
+            level: Level::default(),
+            input_lost_since: None,
+        };
+        // A headless snapshot has no one to record for and must not grab the microphone.
+        if !rune::is_headless() {
+            state.open_input();
+        }
+        state
+    }
+
+    /// Open the default input, or record the real failure for the inline error row.
+    fn open_input(&mut self) {
+        self.input_lost_since = None;
+        match Recorder::new() {
+            Ok(recorder) => {
+                self.recorder = Some(recorder);
+                if matches!(self.status, Status::Failed(_)) {
+                    self.status = Status::Idle;
+                }
+            }
+            Err(error) => {
+                self.recorder = None;
+                self.status = Status::Failed(error.to_string());
+            }
+        }
+    }
+
+    /// Recover from an inline error. A failed save with a live device just clears the error;
+    /// only a missing or stopped input reopens the stream.
+    fn retry(&mut self) {
+        if self.recorder.as_ref().is_some_and(Recorder::is_running) {
+            if matches!(self.status, Status::Failed(_)) {
+                self.status = Status::Idle;
+            }
+            return;
+        }
+        self.open_input();
+    }
+
+    /// The live device name, or an honest placeholder when no stream exists.
+    fn device_name(&self) -> &str {
+        self.recorder
+            .as_ref()
+            .map_or("No input device", Recorder::device_name)
+    }
+
+    /// Seconds captured in the active take, from device frames.
+    fn elapsed(&self) -> f64 {
+        let Some(take) = &self.take else {
+            return 0.0;
+        };
+        let captured = self
+            .recorder
+            .as_ref()
+            .map_or(take.start_frame, Recorder::captured_frames);
+        elapsed_seconds(captured, take.start_frame, take.sample_rate)
+    }
+
+    /// The timecode to draw: live while recording, the saved length after a stop, else zero.
+    fn display_seconds(&self) -> f64 {
+        match &self.status {
+            Status::Recording => self.elapsed(),
+            Status::Saved { seconds, .. } => *seconds,
+            Status::Idle | Status::Failed(_) => 0.0,
+        }
+    }
+
+    /// Space or the button: start a take, or finish the active one.
+    fn toggle(&mut self) {
+        match self.status {
+            Status::Recording => self.stop(),
+            _ => self.start(),
+        }
+    }
+
+    /// Begin a take: ensure the input, drain stale audio, then create the WAV.
+    fn start(&mut self) {
+        if self.take.is_some() {
+            return;
+        }
+        // A stream that died while idle cannot record: reopen it before the next take.
+        if !self.recorder.as_ref().is_some_and(Recorder::is_running) {
+            self.recorder = None;
+            self.open_input();
+        }
+        let Some(sample_rate) = self.recorder.as_ref().map(Recorder::sample_rate) else {
+            return;
+        };
+
+        // Discard anything captured while idle, and clear the held peak, so the take starts at
+        // its first frame.
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.poll(&mut |_| {});
+        }
+        let _ = self.recorder.as_ref().map(Recorder::level);
+        let start_frame = self.recorder.as_ref().map_or(0, Recorder::captured_frames);
+
+        let dir = recordings_dir();
+        let _ = fs::create_dir_all(&dir);
+        let number = next_take_number(existing_take_numbers(&dir));
+        let name = take_file_name(number);
+        let path = dir.join(&name);
+
+        match WavWriter::create(&path, sample_rate, 1, WavFormat::Pcm16) {
+            Ok(writer) => {
+                self.take = Some(Take {
+                    writer,
+                    path,
+                    name,
+                    sample_rate,
+                    start_frame,
+                });
+                self.status = Status::Recording;
+                self.level = Level::default();
+                self.input_lost_since = None;
+            }
+            Err(error) => {
+                // `create` may have made the file before the header write failed; remove it so
+                // the number is free again.
+                let _ = fs::remove_file(&path);
+                self.status =
+                    Status::Failed(format!("could not create {}: {error}", path.display()));
+            }
+        }
+    }
+
+    /// Finish the active take: drain the tail, patch the WAV sizes, then report it.
+    fn stop(&mut self) {
+        let Some(mut take) = self.take.take() else {
+            return;
+        };
+        self.input_lost_since = None;
+
+        let mut write_error = None;
+        if let Some(recorder) = self.recorder.as_mut() {
+            let writer = &mut take.writer;
+            recorder.poll(&mut |samples| {
+                if write_error.is_none()
+                    && let Err(error) = writer.write(samples)
+                {
+                    write_error = Some(error.to_string());
+                }
+            });
+        }
+
+        // The saved length is what reached the file, not what the device captured: dropped
+        // frames are not in the WAV.
+        let frames = take.writer.frames_written();
+        let seconds = written_seconds(frames, take.sample_rate);
+
+        if let Some(error) = write_error {
+            let message = format!("could not save {}: {error}", take.name);
+            self.abandon(take, message);
+            return;
+        }
+        if is_short_take(frames, take.sample_rate) {
+            drop(take.writer);
+            let _ = fs::remove_file(&take.path);
+            self.status = Status::Failed("Too short, try again".to_owned());
+            self.level = Level::default();
+            return;
+        }
+
+        match take.writer.finish() {
+            Ok(()) => {
+                self.status = Status::Saved {
+                    seconds,
+                    file: take.name,
+                };
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&take.path);
+                self.status = Status::Failed(format!("could not save {}: {error}", take.name));
+            }
+        }
+        self.level = Level::default();
+    }
+
+    /// Keep a valid partial take when possible, otherwise remove the file, then report the
+    /// failure. A removed file frees its number for the next take.
+    fn abandon(&mut self, take: Take, message: String) {
+        let frames = take.writer.frames_written();
+        let finished = if frames > 0 {
+            take.writer.finish().is_ok()
+        } else {
+            drop(take.writer);
+            false
+        };
+        if !finished {
+            let _ = fs::remove_file(&take.path);
+        }
+        self.status = Status::Failed(message);
+        self.level = Level::default();
+    }
+
+    /// Abandon the active take after a write failure and surface the message.
+    fn fail(&mut self, message: String) {
+        self.input_lost_since = None;
+        match self.take.take() {
+            Some(take) => self.abandon(take, message),
+            None => {
+                self.status = Status::Failed(message);
+                self.level = Level::default();
+            }
+        }
+    }
+}
+
+/// Poll the recorder every frame while recording (REC-06/REC-09).
+pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if !matches!(state.status, Status::Recording) {
+        return false;
+    }
+
+    let running = state.recorder.as_ref().is_some_and(Recorder::is_running);
+    if running {
+        state.input_lost_since = None;
+    } else if state.input_lost_since.is_none() {
+        state.input_lost_since = Some(now);
+    }
+
+    // REC-09: five seconds of a lost input, then stop and keep whatever was captured.
+    if let Some(since) = state.input_lost_since
+        && input_loss_expired(since, now)
+    {
+        state.stop();
+        return true;
+    }
+
+    let Some(take) = state.take.as_mut() else {
+        state.status = Status::Failed("the recording state was lost".to_owned());
+        return true;
+    };
+    let Some(recorder) = state.recorder.as_mut() else {
+        tx.wake_after(FRAME_INTERVAL);
+        return true;
+    };
+
+    state.level = if running {
+        recorder.level()
+    } else {
+        Level::default()
+    };
+
+    let mut write_error = None;
+    recorder.poll(&mut |samples| {
+        if write_error.is_none()
+            && let Err(error) = take.writer.write(samples)
+        {
+            write_error = Some(error.to_string());
+        }
+    });
+
+    if let Some(error) = write_error {
+        let message = format!("could not save {}: {error}", take.name);
+        state.fail(message);
+        return true;
+    }
+
+    tx.wake_after(FRAME_INTERVAL);
+    true
+}
+
+/// `Space` toggles recording; `Esc` stops and keeps the take (REC-07/REC-08).
+pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if tx.text_focused() {
+        return false;
+    }
+    let bare = !event.mods.cmd
+        && !event.mods.ctrl
+        && !event.mods.alt
+        && !event.mods.logo
+        && !event.mods.shift;
+
+    match &event.key {
+        Key::Text(typed) if typed == " " && bare => {
+            if !tx.key_repeat() {
+                state.toggle();
+            }
+            true
+        }
+        Key::Escape if bare => {
+            if matches!(state.status, Status::Recording) {
+                state.stop();
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// One scroll-free Record page.
+pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+    let dark = state.dark.unwrap_or(cx.system_dark());
+    let theme = Theme::of(dark);
+
+    let monitor = match &state.recorder {
+        Some(recorder) => format!("MONO · {}", format_khz(recorder.sample_rate())),
+        None => "MONO".to_owned(),
+    };
+    let bar = title_bar::<State>(
+        &theme,
+        cx.is_maximized(),
+        chip_component(&theme, ChipTone::Neutral, &monitor, false),
+        true,
+    );
+
+    let content = col()
+        .w_full()
+        .grow(1.0)
+        .items_center()
+        .justify_center()
+        .gap(space::XL)
+        .child(input_pill(&theme, state))
+        .child(
+            col()
+                .items_center()
+                .gap(space::MD)
+                .child(
+                    text(format_timecode(state.display_seconds()))
+                        .nowrap()
+                        .font(theme.mono(64.0, 500.0))
+                        .color(theme.text),
+                )
+                .child(level_meter(&theme, state.level.peak)),
+        )
+        .child(record_button(&theme, state))
+        .child(status_area(&theme, state));
+
+    col()
+        .w_full()
+        .h_full()
+        .fill(theme.canvas)
+        .child(bar)
+        .child(content)
+}
+
+fn input_pill(t: &Theme, state: &State) -> El {
+    let (dot, label) = match &state.recorder {
+        Some(_) => (t.ready, state.device_name().to_owned()),
+        None => (t.text_muted, state.device_name().to_owned()),
+    };
+
+    let mut pill = row()
+        .h(40.0)
+        .px(space::MD)
+        .gap(space::SM)
+        .items_center()
+        .radius(radius::MD)
+        .fill(t.surface)
+        .border(1.0, t.hairline)
+        .role("status")
+        .label(format!("Input: {label}"))
+        .child(el().size(8.0, 8.0).radius(radius::FULL).fill(dot))
+        .child(text(label).nowrap().font(t.ui(14.0, 500.0)).color(t.text));
+
+    if let Some(recorder) = &state.recorder {
+        pill = pill
+            .child(
+                text("·")
+                    .nowrap()
+                    .font(t.mono(12.0, 500.0))
+                    .color(t.text_muted),
+            )
+            .child(
+                text(format!("MONO · {}", format_khz(recorder.sample_rate())))
+                    .nowrap()
+                    .font(t.mono(12.0, 500.0))
+                    .color(t.text_muted),
+            );
+    }
+    pill
+}
+
+fn level_meter(t: &Theme, peak: f32) -> El {
+    let filled = METER_WIDTH * meter_fraction(peak);
+    row()
+        .items_center()
+        .gap(space::MD)
+        .child(
+            text("INPUT")
+                .nowrap()
+                .font(t.mono(12.0, 500.0))
+                .color(t.text_muted),
+        )
+        .child(
+            el().size(METER_WIDTH, 8.0)
+                .radius(radius::FULL)
+                .fill(t.hairline)
+                .clip_rounded(radius::FULL)
+                .child(el().size(filled, 8.0).radius(radius::FULL).fill(t.ready)),
+        )
+        .child(
+            text(format_level_db(peak))
+                .nowrap()
+                .w(64.0)
+                .align(Align::End)
+                .font(t.mono(12.0, 500.0))
+                .color(t.text_muted),
+        )
+}
+
+fn record_button(t: &Theme, state: &State) -> El {
+    let recording = matches!(state.status, Status::Recording);
+    // A take already running can always be stopped, even after its input vanished. Otherwise the
+    // button is live only while the device is running (REC-05).
+    let live = recording || state.recorder.as_ref().is_some_and(Recorder::is_running);
+    let (size, shape, glyph) = if recording {
+        // REC-06: the round record button becomes a 72 pt stop square.
+        (
+            72.0,
+            radius::MD,
+            el().size(24.0, 24.0).radius(4.0).fill(t.record_glyph),
+        )
+    } else {
+        (
+            80.0,
+            radius::FULL,
+            el().size(20.0, 20.0)
+                .radius(radius::FULL)
+                .fill(t.record_glyph),
+        )
+    };
+
+    let mut button = el()
+        .size(size, size)
+        .radius(shape)
+        .center()
+        .fill(t.signal)
+        .role("button")
+        .label(if recording { "Stop" } else { "Record" })
+        .child(glyph);
+
+    if live {
+        button = button
+            .hover_fill(t.signal_hover)
+            .press_fill(t.signal_hover)
+            .hover_motion(MOTION, MOTION)
+            .press_motion(MOTION, MOTION)
+            .focusable(true)
+            .focus_ring(2.0, 2.0, t.text)
+            .help(if recording {
+                "Stop recording"
+            } else {
+                "Start recording"
+            })
+            .help_keys(["Space"])
+            .on_press(|s: &mut State| s.toggle());
+    } else {
+        // REC-05: 40% with "No input found".
+        button = button
+            .opacity(0.4)
+            .disabled(true)
+            .focusable(false)
+            .help("No input found");
+    }
+    button
+}
+
+fn status_area(t: &Theme, state: &State) -> El {
+    // REC-09: an input that vanished mid-take is a warning, not a save failure.
+    if matches!(state.status, Status::Recording) && state.input_lost_since.is_some() {
+        return warning_banner(t, INPUT_LOST);
+    }
+
+    // REC-05: with no input the status reads "No input found"; the real opening error still
+    // gets its own inline row underneath.
+    if state.recorder.is_none() {
+        let mut column = col().items_center().gap(space::SM).child(status_line(
+            t,
+            t.text_muted,
+            "No input found",
+        ));
+        if let Status::Failed(message) = &state.status {
+            column = column.child(error_row(t, message));
+        }
+        return column;
+    }
+
+    match &state.status {
+        Status::Failed(message) => error_row(t, message),
+        Status::Recording => status_line(t, t.signal, "Recording"),
+        Status::Saved { seconds, file } => status_line(
+            t,
+            t.ready,
+            &format!("Saved {} · {file}", format_saved_time(*seconds)),
+        ),
+        Status::Idle => status_line(t, t.text_muted, "Ready"),
+    }
+}
+
+fn status_line(t: &Theme, dot: Color, label: &str) -> El {
+    row()
+        .h(24.0)
+        .gap(space::SM)
+        .items_center()
+        .role("status")
+        .label(label)
+        .child(el().size(6.0, 6.0).radius(radius::FULL).fill(dot))
+        .child(
+            text(label)
+                .nowrap()
+                .font(t.ui(14.0, 500.0))
+                .color(t.text_muted),
+        )
+}
+
+fn warning_banner(t: &Theme, label: &str) -> El {
+    row()
+        .padding(space::SM + 4.0)
+        .gap(space::SM)
+        .items_center()
+        .radius(radius::MD)
+        .fill(t.warning_tint)
+        .border(1.0, t.warning)
+        .role("status")
+        .label(label)
+        .child(el().size(6.0, 6.0).radius(radius::FULL).fill(t.warning))
+        .child(
+            text(label)
+                .nowrap()
+                .font(t.ui(14.0, 500.0))
+                .color(t.warning),
+        )
+}
+
+fn error_row(t: &Theme, message: &str) -> El {
+    row()
+        .w(560.0)
+        .padding(space::MD)
+        .gap(space::MD)
+        .items_center()
+        .radius(radius::MD)
+        .fill(t.error_tint)
+        .border(1.0, t.error)
+        .role("alert")
+        .label(message)
+        .child(
+            text(message)
+                .wrap()
+                .grow(1.0)
+                .font(t.ui(14.0, 400.0))
+                .color(t.error),
+        )
+        .child(button_secondary(t, "Try again", false).on_press(|s: &mut State| s.retry()))
+}
+
+// --- Pure helpers (unit tested without a device) -------------------------------------------
+
+/// `HH:MM:SS.d`, tenths truncated so the display never runs ahead of the audio.
+fn format_timecode(seconds: f64) -> String {
+    let tenths = seconds_to_tenths(seconds);
+    let hours = tenths / 36_000;
+    let minutes = (tenths / 600) % 60;
+    let secs = (tenths / 10) % 60;
+    let tenth = tenths % 10;
+    format!("{hours:02}:{minutes:02}:{secs:02}.{tenth}")
+}
+
+/// The saved-status time: `M:SS.d`, as in `Saved 0:02.0 · take-0001.wav`.
+fn format_saved_time(seconds: f64) -> String {
+    let tenths = seconds_to_tenths(seconds);
+    let minutes = tenths / 600;
+    let secs = (tenths / 10) % 60;
+    let tenth = tenths % 10;
+    format!("{minutes}:{secs:02}.{tenth}")
+}
+
+fn seconds_to_tenths(seconds: f64) -> u64 {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return 0;
+    }
+    (seconds * 10.0).floor() as u64
+}
+
+/// Seconds from the device frame delta. A zero rate has no duration.
+fn elapsed_seconds(captured: u64, start: u64, sample_rate: u32) -> f64 {
+    if sample_rate == 0 {
+        return 0.0;
+    }
+    captured.saturating_sub(start) as f64 / f64::from(sample_rate)
+}
+
+/// The saved length: frames that actually reached the file, at the negotiated rate.
+fn written_seconds(frames: usize, sample_rate: u32) -> f64 {
+    if sample_rate == 0 {
+        return 0.0;
+    }
+    frames as f64 / f64::from(sample_rate)
+}
+
+/// REC-11: a take under half a second (including no frames at all) is discarded.
+fn is_short_take(frames: usize, sample_rate: u32) -> bool {
+    written_seconds(frames, sample_rate) < MIN_TAKE_SECONDS
+}
+
+/// REC-09: whether the lost-input grace window has elapsed.
+fn input_loss_expired(since: f64, now: f64) -> bool {
+    now - since >= INPUT_LOSS_GRACE
+}
+
+/// The meter is drawn from `sqrt(peak)` so quiet speech still moves visibly.
+fn meter_fraction(peak: f32) -> f32 {
+    if !peak.is_finite() {
+        return 0.0;
+    }
+    peak.clamp(0.0, 1.0).sqrt()
+}
+
+/// Peak in dBFS, with the design's minus sign, or `−∞ dB` for silence.
+fn format_level_db(peak: f32) -> String {
+    if !peak.is_finite() || peak <= 1e-6 {
+        return "−∞ dB".to_owned();
+    }
+    let db = 20.0 * peak.log10();
+    format!("{db:.0} dB").replace('-', "−")
+}
+
+/// `48 kHz` or `44.1 kHz`.
+fn format_khz(sample_rate: u32) -> String {
+    let khz = f64::from(sample_rate) / 1000.0;
+    if (khz - khz.round()).abs() < 1e-9 {
+        format!("{khz:.0} kHz")
+    } else {
+        format!("{khz:.1} kHz")
+    }
+}
+
+/// `take-0001.wav`.
+fn take_file_name(number: u32) -> String {
+    format!("take-{number:04}.wav")
+}
+
+/// The next free number: one past the highest existing take.
+fn next_take_number(numbers: impl IntoIterator<Item = u32>) -> u32 {
+    numbers
+        .into_iter()
+        .max()
+        .map_or(1, |number| number.saturating_add(1).max(1))
+}
+
+/// The number in a canonical take file name.
+fn take_number(name: &str) -> Option<u32> {
+    name.strip_prefix("take-")?
+        .strip_suffix(".wav")?
+        .parse()
+        .ok()
+}
+
+/// Existing take numbers in `dir`, ignoring anything unreadable.
+fn existing_take_numbers(dir: &Path) -> Vec<u32> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str().and_then(take_number))
+        .collect()
+}
+
+/// Where takes are written: `Documents\Aura Recordings` (MOD-01).
+///
+/// `AURA_RECORDINGS_DIR` overrides the folder for tests and automated runs, so they never write
+/// into a person's Documents. Without a home directory, fall back to the process directory.
+fn recordings_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("AURA_RECORDINGS_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        return PathBuf::from(home)
+            .join("Documents")
+            .join("Aura Recordings");
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("Aura Recordings")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timecode_shows_hours_minutes_seconds_and_tenths() {
+        assert_eq!(format_timecode(0.0), "00:00:00.0");
+        assert_eq!(format_timecode(2.0), "00:00:02.0");
+        assert_eq!(format_timecode(61.29), "00:01:01.2");
+        assert_eq!(format_timecode(3661.0), "01:01:01.0");
+    }
+
+    #[test]
+    fn negative_and_non_finite_times_stay_at_zero() {
+        assert_eq!(format_timecode(-1.0), "00:00:00.0");
+        assert_eq!(format_timecode(f64::NAN), "00:00:00.0");
+    }
+
+    #[test]
+    fn saved_time_is_minutes_and_tenths() {
+        assert_eq!(format_saved_time(2.0), "0:02.0");
+        assert_eq!(format_saved_time(125.4), "2:05.4");
+    }
+
+    #[test]
+    fn elapsed_comes_from_captured_frames() {
+        assert_eq!(elapsed_seconds(96_000, 0, 48_000), 2.0);
+        assert_eq!(
+            elapsed_seconds(1_000, 500, 44_100),
+            500.0 / 44_100.0,
+            "the delta, not the absolute count"
+        );
+        assert_eq!(
+            elapsed_seconds(10, 20, 48_000),
+            0.0,
+            "a stale count is clamped"
+        );
+        assert_eq!(
+            elapsed_seconds(10, 0, 0),
+            0.0,
+            "a zero rate has no duration"
+        );
+    }
+
+    #[test]
+    fn take_names_pad_to_four_digits_and_stay_monotonic() {
+        assert_eq!(take_file_name(1), "take-0001.wav");
+        assert_eq!(take_file_name(12), "take-0012.wav");
+        assert_eq!(take_file_name(9_999), "take-9999.wav");
+        assert_eq!(take_file_name(10_000), "take-10000.wav");
+        assert_eq!(next_take_number(Vec::<u32>::new()), 1);
+        assert_eq!(next_take_number([1, 2, 3]), 4);
+        assert_eq!(next_take_number([7, 2]), 8);
+        assert_eq!(next_take_number([9_999]), 10_000);
+    }
+
+    #[test]
+    fn take_number_parses_only_canonical_names() {
+        assert_eq!(take_number("take-0012.wav"), Some(12));
+        assert_eq!(take_number("take-12.wav"), Some(12));
+        assert_eq!(take_number("take-10000.wav"), Some(10_000));
+        assert_eq!(take_number("take-x.wav"), None);
+        assert_eq!(take_number("other-0001.wav"), None);
+        assert_eq!(take_number("take-0001.aura"), None);
+    }
+
+    #[test]
+    fn saved_seconds_come_from_written_frames() {
+        assert_eq!(written_seconds(96_000, 48_000), 2.0);
+        assert_eq!(written_seconds(24_000, 48_000), 0.5);
+        assert_eq!(written_seconds(10, 0), 0.0);
+    }
+
+    #[test]
+    fn a_take_under_half_a_second_is_short() {
+        assert!(is_short_take(0, 48_000));
+        assert!(is_short_take(23_999, 48_000), "0.499 s is short");
+        assert!(!is_short_take(24_000, 48_000), "0.5 s is kept");
+        assert!(!is_short_take(96_000, 48_000));
+    }
+
+    #[test]
+    fn a_lost_input_waits_five_seconds_before_stopping() {
+        assert!(!input_loss_expired(10.0, 10.0));
+        assert!(!input_loss_expired(10.0, 14.999));
+        assert!(input_loss_expired(10.0, 15.0));
+    }
+
+    #[test]
+    fn meter_fraction_is_clamped_and_never_nan() {
+        assert_eq!(meter_fraction(0.0), 0.0);
+        assert_eq!(meter_fraction(1.0), 1.0);
+        assert_eq!(meter_fraction(2.0), 1.0);
+        assert_eq!(meter_fraction(-1.0), 0.0);
+        assert_eq!(meter_fraction(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn level_db_reads_silence_quiet_and_full_scale() {
+        assert_eq!(format_level_db(0.0), "−∞ dB");
+        assert_eq!(format_level_db(0.5), "−6 dB");
+        assert_eq!(format_level_db(1.0), "0 dB");
+    }
+
+    #[test]
+    fn sample_rate_reads_khz() {
+        assert_eq!(format_khz(48_000), "48 kHz");
+        assert_eq!(format_khz(44_100), "44.1 kHz");
+    }
+}

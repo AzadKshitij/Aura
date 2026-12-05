@@ -8,7 +8,7 @@ use crate::components::{
     ChipTone, SliderSpec, button_icon, button_primary, button_secondary, button_with_icon, chip,
     input_field, popover, segmented, sheet, slider, title_bar, toast, toggle, tooltip,
 };
-use crate::theme::{MOTION, Theme, space};
+use crate::theme::{MOTION, Theme, initial_dark, space};
 
 /// State for the gallery window.
 pub struct State {
@@ -44,27 +44,6 @@ impl State {
             toast_message: "Cleanup applied",
         }
     }
-}
-
-fn initial_dark() -> Option<bool> {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--theme" {
-            return match args.next().as_deref() {
-                Some("dark") => Some(true),
-                Some("light") => Some(false),
-                _ => None,
-            };
-        }
-        if let Some(value) = arg.strip_prefix("--theme=") {
-            return match value {
-                "dark" => Some(true),
-                "light" => Some(false),
-                _ => None,
-            };
-        }
-    }
-    None
 }
 
 /// Hide the toast after its six-second lifetime.
