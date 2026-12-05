@@ -28,7 +28,7 @@ Start at `docs/aura/README.md`. Read only the document your task needs, not all 
 - No cloud or network dependencies at runtime.
 - After every two landed slices, launch the app (`cargo run -p aura-app`) and confirm it still opens before starting the next slice.
 - If a model or provider hits a usage limit or is unavailable, switch to the next best available model and continue; never stall the work waiting on one model.
-- Subagents run on OpenCode Go models only: `opencode-go/deepseek-v4.1-flash` for implementation, `opencode-go/glm-5.4` for review. Do not dispatch to third-party providers.
+- Subagents run on OpenCode Go models only: `opencode-go/deepseek-v4.1-flash` for implementation, `opencode-go/glm-5.3` for review (never 5.4). A trivial review may use `opencode-go/hy4-flash`. `opencode-go/glm-5.3-flash` is the cheap GLM when 5.3's price matters. Do not dispatch to third-party providers.
 - Rune's `--script` / `--window-script` physical key events do not reach `AppSpec::on_key` in this app (taps by element key work). Verify keyboard shortcuts with real OS input: `WScript.Shell` `AppActivate` + `SendKeys`, and check the result visually or by its effect on disk.
 - To stop a subagent there is no cancel: a follow-up message starts a new run on that session, so every "stop" message revives it. Revert its files, do not message it again, and let its current turn finish; confirm `session.status` is `idle` before assuming it stopped.
 
