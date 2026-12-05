@@ -8,6 +8,7 @@ use crate::components::{
     ChipTone, SliderSpec, button_icon, button_primary, button_secondary, button_with_icon, chip,
     input_field, popover, segmented, sheet, slider, title_bar, toast, toggle, tooltip,
 };
+use crate::icons::Glyph;
 use crate::theme::{MOTION, Theme, initial_dark, space};
 
 /// State for the gallery window.
@@ -139,18 +140,22 @@ fn buttons_section(t: &Theme) -> El {
             specimen(
                 t,
                 "Default · tooltip + label",
-                button_icon(t, "?", "Help", Some("F1"), false),
+                button_icon(t, Glyph::Help, "Help", Some("F1"), false),
             ),
-            specimen(t, "Disabled", button_icon(t, "?", "Help", None, true)),
+            specimen(
+                t,
+                "Disabled",
+                button_icon(t, Glyph::Help, "Help", None, true),
+            ),
             specimen(
                 t,
                 "Focus",
-                focus(t, button_icon(t, "?", "Help", None, false)),
+                focus(t, button_icon(t, Glyph::Help, "Help", None, false)),
             ),
             specimen(
                 t,
                 "Active",
-                button_icon(t, "?", "Help", None, false).fill(t.surface_subtle),
+                button_icon(t, Glyph::Help, "Help", None, false).fill(t.surface_subtle),
             ),
         ],
     );
@@ -158,17 +163,25 @@ fn buttons_section(t: &Theme) -> El {
     let with_icon = specimen_row(
         t,
         vec![
-            specimen(t, "Default", button_with_icon(t, "+", "Add track", false)),
-            specimen(t, "Disabled", button_with_icon(t, "+", "Add track", true)),
+            specimen(
+                t,
+                "Default",
+                button_with_icon(t, Glyph::Plus, "Add track", false),
+            ),
+            specimen(
+                t,
+                "Disabled",
+                button_with_icon(t, Glyph::Plus, "Add track", true),
+            ),
             specimen(
                 t,
                 "Focus",
-                focus(t, button_with_icon(t, "+", "Add track", false)),
+                focus(t, button_with_icon(t, Glyph::Plus, "Add track", false)),
             ),
             specimen(
                 t,
                 "Active",
-                button_with_icon(t, "+", "Add track", false).fill(t.surface_subtle),
+                button_with_icon(t, Glyph::Plus, "Add track", false).fill(t.surface_subtle),
             ),
         ],
     );

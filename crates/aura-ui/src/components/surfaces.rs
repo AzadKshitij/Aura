@@ -3,6 +3,7 @@
 use rune::{El, Shadow, col, el, row, text};
 
 use crate::components::buttons::button_icon;
+use crate::icons::Glyph;
 use crate::theme::{MOTION, Theme, radius, space};
 
 fn ambient(t: &Theme) -> Shadow {
@@ -22,7 +23,7 @@ pub fn sheet(t: &Theme, title: &str, width: f32, content: El, show_close: bool) 
         .child(text(title).nowrap().font(t.ui(22.0, 600.0)).color(t.text))
         .child(el().grow(1.0));
     if show_close {
-        header = header.child(button_icon(t, "✕", "Close", None, false));
+        header = header.child(button_icon(t, Glyph::Close, "Close", None, false));
     }
     col()
         .w(width)

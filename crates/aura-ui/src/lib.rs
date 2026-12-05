@@ -13,6 +13,7 @@ pub mod autosave;
 pub mod components;
 pub mod edit;
 pub mod gallery;
+pub mod icons;
 pub mod record;
 pub mod theme;
 mod timecode;
@@ -25,7 +26,8 @@ const FONTS: &[&[u8]] = &[
 /// Snapshots: `--scene selection` opens a take with a selection set; `--scene trim` trims it
 /// and keeps the undo toast up; `--scene cleanup` opens the Cleanup sheet with noise, de-hum and
 /// de-ess on; `--scene export` opens the Export sheet; `--scene shortcuts` opens the `?` keyboard
-/// map. Drive one with, for example:
+/// map; `--scene menu` opens the `···` overflow, `--scene fade` the Fade menu, and
+/// `--scene icons-zoomed` the 4× fade-icon proof. Drive one with, for example:
 ///
 /// `aura-app --open take.wav --theme light --scene cleanup --settle --snap cleanup-sheet-light.png`
 type Scene = (&'static str, fn(&mut app::State));
@@ -35,6 +37,9 @@ const APP_SCENES: &[Scene] = &[
     ("cleanup", app::State::scene_cleanup),
     ("export", app::State::scene_export),
     ("shortcuts", app::State::scene_shortcuts),
+    ("menu", app::State::scene_menu),
+    ("fade", app::State::scene_fade),
+    ("icons-zoomed", app::State::scene_icons_zoomed),
 ];
 
 /// Open the app window, or the component gallery with `--gallery`.

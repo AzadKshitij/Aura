@@ -36,10 +36,11 @@ use rune::{
 
 use crate::autosave::{self, Autosave, SaveState};
 use crate::components::{
-    ChipTone, SliderSpec, button_icon, button_primary, button_secondary, button_with_icon, chip,
-    input_field, popover, segmented, segmented_with_disabled, slider, title_bar, toast_action,
-    toggle,
+    ChipTone, SliderSpec, button_icon, button_primary, button_secondary, button_toolbar, chip,
+    input_field, menu_row, popover, segmented, segmented_with_disabled, slider, title_bar_with,
+    toast_action, toggle,
 };
+use crate::icons::{Glyph, icon, icon_at};
 use crate::theme::{MOTION, Theme, radius, space};
 use crate::timecode::{format_khz, format_timecode, seconds_to_tenths};
 
@@ -240,8 +241,8 @@ pub struct State {
     /// The furthest the pointer has travelled from the press, so a long drag that returns near
     /// its start is still a drag, not a click.
     drag_max_travel: f32,
-    /// Whether the zoom popover is open (EDT-25).
-    zoom_menu: bool,
+    /// Whether the Fade button's small menu is open (EDT-13).
+    fade_menu: bool,
     /// Set by `R`: the shell leaves Edit for a fresh Record screen (EDT-23).
     leave: bool,
     /// Bumped after every audio change so the waveform and ruler memos rebuild.
@@ -271,6 +272,8 @@ pub struct State {
     export_open: bool,
     /// Whether the `?` shortcuts sheet is open (03 § Keyboard, S12a).
     shortcuts_open: bool,
+    /// A snapshot-only proof that enlarges the fade icons 4× beside their 16 pt versions.
+    icon_proof: bool,
     /// Monitor mute (EDT-17). View state: never saved, never in the edit list, never
     /// applied to export. The device callback's gain is the only consumer.
     monitor_muted: bool,
@@ -675,7 +678,7 @@ impl State {
             selection: None,
             drag_anchor: None,
             drag_max_travel: 0.0,
-            zoom_menu: false,
+            fade_menu: false,
             leave: false,
             take_version: 0,
             gain_db: 0.0,
@@ -690,6 +693,7 @@ impl State {
             menu_open: false,
             export_open: false,
             shortcuts_open: false,
+            icon_proof: false,
             // Monitor mute is per-take view state (EDT-17): a new take starts audible, so a mute
             // from the previous take never carries over into a fresh screen.
             monitor_muted: false,
@@ -792,13 +796,14 @@ impl State {
         self.notice.as_deref()
     }
 
-    /// `MONO · 48 kHz` from the real take, or a plain mode before it loads.
-    fn monitor_label(&self) -> String {
-        let mode = if self.channels <= 1 { "MONO" } else { "STEREO" };
+    /// The title bar's format chip: `48 kHz · Mono · 16-bit` from the real take. Aura records and
+    /// mixes 16-bit PCM, so the bit depth is the project's working format, not a guess.
+    fn format_label(&self) -> String {
+        let mode = if self.channels <= 1 { "Mono" } else { "Stereo" };
         if self.sample_rate == 0 {
-            mode.to_owned()
+            format!("{mode} · 16-bit")
         } else {
-            format!("{mode} · {}", format_khz(self.sample_rate))
+            format!("{} · {mode} · 16-bit", format_khz(self.sample_rate))
         }
     }
 
@@ -813,13 +818,18 @@ impl State {
 
     /// The selection readout shown in the toolbar (EDT-10), or `None` when nothing is selected.
     fn selection_readout(&self) -> Option<String> {
+        self.selection_bounds()
+            .map(|(start, end)| format_selection_readout(start, end, self.zoom_percent))
+    }
+
+    /// The selection's `(start, end)` in seconds, or `None` when it is empty or nothing is loaded.
+    fn selection_bounds(&self) -> Option<(f64, f64)> {
         let selection = self.selection?;
         if selection.is_empty() || self.sample_rate == 0 {
             return None;
         }
-        let start = selection.start as f64 / f64::from(self.sample_rate);
-        let end = selection.end as f64 / f64::from(self.sample_rate);
-        Some(format_selection_readout(start, end, self.zoom_percent))
+        let rate = f64::from(self.sample_rate);
+        Some((selection.start as f64 / rate, selection.end as f64 / rate))
     }
 
     /// The visible time window, clamped to the take.
@@ -1027,7 +1037,7 @@ impl State {
     /// sheet is the only open layer.
     fn open_shortcuts(&mut self) {
         self.shortcuts_open = true;
-        self.zoom_menu = false;
+        self.fade_menu = false;
         self.menu_open = false;
     }
 
@@ -1331,7 +1341,7 @@ impl State {
         }
         self.cleanup_open = true;
         self.cleanup_applying = false;
-        self.zoom_menu = false;
+        self.fade_menu = false;
         self.menu_open = false;
         self.cleanup_draft = CleanupDraft::from_settings(self.applied_cleanup());
         self.cleanup_expanded = Some(CleanupPass::Noise);
@@ -1513,7 +1523,7 @@ impl State {
             return;
         }
         self.menu_open = false;
-        self.zoom_menu = false;
+        self.fade_menu = false;
         self.cleanup_open = false;
         self.cleanup_applying = false;
         self.export_open = true;
@@ -1793,6 +1803,27 @@ impl State {
         if let Some(message) = self.trim() {
             self.show_toast(message, f64::INFINITY);
         }
+    }
+
+    /// A `--scene menu` hook: show the `···` overflow over a visible selection.
+    pub fn scene_menu(&mut self) {
+        self.set_scene_selection();
+        self.menu_open = true;
+        self.fade_menu = false;
+    }
+
+    /// A `--scene fade` hook: show the Fade button's menu over a visible selection.
+    pub fn scene_fade(&mut self) {
+        self.set_scene_selection();
+        self.fade_menu = true;
+        self.menu_open = false;
+    }
+
+    /// A `--scene icons-zoomed` hook: the 4× fade-icon legibility proof.
+    pub fn scene_icons_zoomed(&mut self) {
+        self.icon_proof = true;
+        self.fade_menu = false;
+        self.menu_open = false;
     }
 
     /// The real output-device error from the last Play attempt, if any.
@@ -2273,8 +2304,8 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Escape if bare => {
             if !tx.key_repeat() {
-                if state.zoom_menu {
-                    state.zoom_menu = false;
+                if state.fade_menu {
+                    state.fade_menu = false;
                 } else if state.menu_open {
                     state.menu_open = false;
                 } else {
@@ -2293,10 +2324,16 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
         return el();
     };
     let theme = Theme::of(dark.unwrap_or(cx.system_dark()));
-    let bar = title_bar::<S>(
+    let bar = title_bar_with::<S>(
         &theme,
         cx.is_maximized(),
-        chip(&theme, ChipTone::Neutral, &state.monitor_label(), false),
+        vec![
+            take_title_element(&state.name, &theme),
+            chip(&theme, ChipTone::Neutral, &state.format_label(), false),
+            chip(&theme, ChipTone::Ready, "On device", true),
+            autosave_status(&state.autosave, &theme),
+        ],
+        vec![overflow_button::<S>(&theme)],
         true,
     );
 
@@ -2311,49 +2348,10 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
         .fill(theme.canvas)
         .child(bar)
         .child(body);
-    // EDT-15 / design delta 5: the cleanup action sits at the bottom-right of the canvas, not
-    // in the top toolbar. EXP-01: once a cleanup is applied the primary action is Export.
-    if state.loaded.is_ok() && !state.cleanup_open && !state.export_open {
-        let primary = if state.has_applied_cleanup() {
-            let mut button = button_primary(&theme, "Export audio →", !state.has_take())
-                .help("Export the rendered edit list")
-                .help_keys(["Ctrl+E"]);
-            if state.has_take() {
-                button = button.on_press_tx(|s: &mut S, tx| {
-                    if let Some(state) = s.edit_state_mut() {
-                        state.open_export();
-                        tx.wake_after(Duration::from_millis(16));
-                    }
-                });
-            }
-            button
-        } else {
-            let mut button = button_primary(&theme, "Clean up audio →", !state.has_take())
-                .help("Clean up audio")
-                .help_keys(["C"]);
-            if state.has_take() {
-                button = button.on_press(|s: &mut S| {
-                    if let Some(state) = s.edit_state_mut() {
-                        state.open_cleanup();
-                    }
-                });
-            }
-            button
-        };
-        root = root.child(
-            el().pin(
-                None,
-                None,
-                Some(space::LG),
-                Some(TRANSPORT_HEIGHT + space::MD),
-            )
-            .child(primary),
-        );
-    }
-    if state.zoom_menu {
+    if state.fade_menu {
         root = root
-            .child(zoom_scrim::<S>(&theme))
-            .child(zoom_popover::<S>(state, &theme));
+            .child(fade_scrim::<S>(&theme))
+            .child(fade_popover::<S>(state, &theme));
     }
     if state.menu_open {
         root = root
@@ -2387,7 +2385,82 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
             .child(shortcuts_scrim())
             .child(shortcuts_layer::<S>(&theme));
     }
+    if state.icon_proof {
+        root = root
+            .child(icon_proof_scrim())
+            .child(icon_proof_layer(&theme));
+    }
     root
+}
+
+/// The dim under the 4× fade-icon proof.
+fn icon_proof_scrim() -> El {
+    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(0.08))
+}
+
+/// The faded-icon proof card: both chevrons at 16 pt and at 4× (64 pt), so the small size can
+/// be checked against the enlarged one (debug scene `--scene icons-zoomed`).
+fn icon_proof_layer(t: &Theme) -> El {
+    col()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .child(
+            col()
+                .w(600.0)
+                .padding(space::LG)
+                .gap(space::MD)
+                .radius(radius::LG)
+                .fill(t.surface)
+                .border(1.0, t.hairline)
+                .box_shadow(Shadow {
+                    y: 12.0,
+                    blur: 32.0,
+                    color: t.shadow,
+                    ..Shadow::default()
+                })
+                .role("dialog")
+                .label("Fade icon proof")
+                .child(
+                    text("Fade icons · 16 px beside 4×")
+                        .nowrap()
+                        .font(t.ui(22.0, 600.0))
+                        .color(t.text),
+                )
+                .child(icon_proof_row(t, 1.0, "16 px"))
+                .child(el().w_full().h(1.0).fill(t.hairline))
+                .child(icon_proof_row(t, 4.0, "4× · 64 px")),
+        )
+}
+
+/// One proof row: fade in and fade out at `factor`, with the size caption on the right.
+fn icon_proof_row(t: &Theme, factor: f32, caption: &str) -> El {
+    let sample = |glyph: Glyph, label: &str| {
+        col()
+            .items_center()
+            .gap(space::SM)
+            .child(icon_at(glyph, t.text, factor))
+            .child(
+                text(label.to_owned())
+                    .nowrap()
+                    .font(t.mono(12.0, 500.0))
+                    .color(t.text_muted),
+            )
+    };
+    row()
+        .w_full()
+        .gap(space::XL)
+        .items_center()
+        .justify_center()
+        .child(sample(Glyph::FadeIn, "Fade in"))
+        .child(sample(Glyph::FadeOut, "Fade out"))
+        .child(
+            text(caption.to_owned())
+                .nowrap()
+                .grow(0.0)
+                .font(t.mono(12.0, 500.0))
+                .color(t.text_muted),
+        )
 }
 
 /// The bottom-left edit toast: its Undo action is a real button that undoes the action that
@@ -2557,11 +2630,12 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
         }
     });
 
-    let mut body = col()
-        .w_full()
-        .grow(1.0)
-        .fill(t.canvas)
-        .child(toolbar::<S>(state, t));
+    let mut body =
+        col()
+            .w_full()
+            .grow(1.0)
+            .fill(t.canvas)
+            .child(toolbar::<S>(state, t, cx.window_size().0));
     if let Some(message) = state.notice() {
         body = body.child(load_notice_row(t, message));
     }
@@ -2583,154 +2657,270 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
     .child(transport_bar::<S>(state, t))
 }
 
-/// The docked toolbar: take name, format chip, the selection readout, zoom, undo/redo, the
-/// edit actions (EDT-12/13/14/26) and the way back to Record (EDT-23, EDT-25). Disabled
-/// actions have no handler, so nothing looks live that is not.
-fn toolbar<S: Host>(state: &State, t: &Theme) -> El {
+/// The one structural action in the toolbar's primary slot: clean up, or export once cleaned.
+fn primary_action<S: Host>(state: &State, t: &Theme) -> El {
+    if state.has_applied_cleanup() {
+        let mut button = button_primary(t, "Export audio →", !state.has_take())
+            .key("primary-action")
+            .help("Export the rendered edit list")
+            .help_keys(["Ctrl+E"]);
+        if state.has_take() {
+            button = button.on_press_tx(|s: &mut S, tx| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.open_export();
+                    tx.wake_after(Duration::from_millis(16));
+                }
+            });
+        }
+        button
+    } else {
+        let mut button = button_primary(t, "Clean up audio →", !state.has_take())
+            .key("primary-action")
+            .help("Clean up audio")
+            .help_keys(["C"]);
+        if state.has_take() {
+            button = button.on_press(|s: &mut S| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.open_cleanup();
+                }
+            });
+        }
+        button
+    }
+}
+
+/// The overflow control in the title bar: `···`, before the caption buttons.
+fn overflow_button<S: Host>(t: &Theme) -> El {
+    button_icon(t, Glyph::More, "More actions", None, false)
+        .key("edit-overflow")
+        .on_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.menu_open = !state.menu_open;
+                state.fade_menu = false;
+            }
+        })
+}
+
+/// The take's title in ink: the file stem title-cased, with `.aura` as its project name.
+fn take_title_element(name: &str, t: &Theme) -> El {
+    text(take_title(name))
+        .nowrap()
+        .font(t.ui(14.0, 500.0))
+        .color(t.text)
+}
+
+/// `Podcast intro — Take 01.aura` from `podcast-intro—take-01.wav`: sentence case per clause,
+/// words split on `-`, `_` and spaces; an em dash separates clauses (the first word of each is
+/// capitalised, as the take label after the dash is a name); `.aura` names the project.
+pub fn take_title(file_name: &str) -> String {
+    let stem = file_name
+        .strip_suffix(".wav")
+        .or_else(|| file_name.strip_suffix(".WAV"))
+        .or_else(|| file_name.strip_suffix(".aura"))
+        .unwrap_or(file_name);
+
+    let mut title = String::new();
+    for clause in stem.split(['—', '–']) {
+        let mut cased = String::new();
+        let mut first_word = true;
+        for raw in clause.split(|c: char| c == '-' || c == '_' || c.is_whitespace()) {
+            if raw.is_empty() {
+                continue;
+            }
+            if !cased.is_empty() {
+                cased.push(' ');
+            }
+            let word = raw.to_lowercase();
+            if first_word {
+                let mut chars = word.chars();
+                if let Some(first) = chars.next() {
+                    cased.extend(first.to_uppercase());
+                    cased.push_str(chars.as_str());
+                }
+                first_word = false;
+            } else {
+                cased.push_str(&word);
+            }
+        }
+        if cased.is_empty() {
+            continue;
+        }
+        if !title.is_empty() {
+            title.push_str(" — ");
+        }
+        title.push_str(&cased);
+    }
+    format!("{}.aura", title.trim())
+}
+
+/// The toolbar's items, in order, at any width: the five edit verbs, the hairline before the
+/// readout, the selection readout while one exists, the flexible spacer, and the primary action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolbarItem {
+    Trim,
+    Fade,
+    Normalize,
+    Delete,
+    Silence,
+    Divider,
+    Readout,
+    Spacer,
+    Primary,
+}
+
+pub fn toolbar_items(state: &State) -> Vec<ToolbarItem> {
+    let mut items = vec![
+        ToolbarItem::Trim,
+        ToolbarItem::Fade,
+        ToolbarItem::Normalize,
+        ToolbarItem::Delete,
+        ToolbarItem::Silence,
+        ToolbarItem::Divider,
+    ];
+    if state.selection_readout().is_some() {
+        items.push(ToolbarItem::Readout);
+    }
+    items.push(ToolbarItem::Spacer);
+    items.push(ToolbarItem::Primary);
+    items
+}
+
+/// Which form of the selection readout a window `width` gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadoutForm {
+    /// `Sel 0:08.4 – 0:24.6 (16.2 s)`; the reference's readout for a wide bar.
+    Full,
+    /// `Sel 0:08.4–0:24.6 (16.2 s)`; the same values without the dash spacing, so the five verbs
+    /// and the primary action keep their full size on a narrow bar.
+    Compact,
+}
+
+/// At or below this window width the selection readout uses [`ReadoutForm::Compact`]. Buttons
+/// never shrink or drop; only the readout changes form.
+const COMPACT_READOUT_AT: f32 = 1_180.0;
+/// The readout's widest allowed box, in both forms; it truncates before it can push a button.
+const READOUT_MAX_WIDTH: f32 = 360.0;
+
+/// The readout form for a window `width`. Pure, so the boundary is testable without a view.
+pub fn readout_form(width: f32) -> ReadoutForm {
+    if width <= COMPACT_READOUT_AT {
+        ReadoutForm::Compact
+    } else {
+        ReadoutForm::Full
+    }
+}
+
+/// What the toolbar shows for the selection at `width`: its text, form and width cap.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolbarReadout {
+    pub text: String,
+    pub form: ReadoutForm,
+    pub max_width: f32,
+}
+
+/// The toolbar readout at `width` for a selection `bounds` in seconds, or `None` without one.
+/// Pure: the view and the boundary tests call the same function.
+pub fn toolbar_readout(
+    width: f32,
+    bounds: Option<(f64, f64)>,
+    zoom_percent: f64,
+) -> Option<ToolbarReadout> {
+    let (start, end) = bounds?;
+    let form = readout_form(width);
+    let text = match form {
+        ReadoutForm::Full => format_selection_readout(start, end, zoom_percent),
+        ReadoutForm::Compact => format_selection_readout_compact(start, end, zoom_percent),
+    };
+    Some(ToolbarReadout {
+        text,
+        form,
+        max_width: READOUT_MAX_WIDTH,
+    })
+}
+
+/// The docked 44 pt toolbar: Trim, Fade, Normalize, Delete and Silence as secondary buttons, a
+/// hairline, the selection readout, a flexible spacer and the primary action. Every other action
+/// lives in the `···` menu, so the bar matches the reference while every control stays reachable
+/// (EDT-12/13/14/26, EDT-25).
+fn toolbar<S: Host>(state: &State, t: &Theme, width: f32) -> El {
     let mut bar = row()
         .w_full()
         .h(TOOLBAR_HEIGHT)
         .px(space::LG)
-        .gap(space::MD)
+        .gap(space::SM)
         .items_center()
-        .fill(t.surface_subtle)
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-        .child(
-            text(state.file_name())
-                .nowrap()
-                .font(t.ui(14.0, 500.0))
-                .color(t.text),
-        )
-        .child(chip(t, ChipTone::Neutral, &state.monitor_label(), false));
+        .fill(t.canvas)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline);
 
-    bar = bar.child(autosave_status(&state.autosave, t));
-
-    bar = bar.child(
-        text(state.selection_readout().unwrap_or_default())
-            .key("selection-readout")
-            .nowrap()
-            .font(t.mono(12.0, 500.0))
-            .color(t.text),
-    );
-
-    let at_min = state.zoom_percent <= MIN_ZOOM + 1e-9;
-    let at_max = state.zoom_percent >= MAX_ZOOM - 1e-9;
-    let mut zoom_out = button_icon(t, "−", "Zoom out", Some("−"), at_min);
-    if !at_min {
-        zoom_out = zoom_out.on_press(|s: &mut S| {
-            if let Some(state) = s.edit_state_mut() {
-                state.zoom_step(false);
-            }
-        });
-    }
-    let mut zoom_in = button_icon(t, "+", "Zoom in", Some("+"), at_max);
-    if !at_max {
-        zoom_in = zoom_in.on_press(|s: &mut S| {
-            if let Some(state) = s.edit_state_mut() {
-                state.zoom_step(true);
-            }
-        });
-    }
-    let zoom_label = row()
-        .key("zoom-trigger")
-        .h(28.0)
-        .px(space::SM)
-        .center()
-        .radius(radius::SM)
-        .fill(t.surface.alpha(0.0))
-        .hover_fill(t.surface_subtle)
-        .press_fill(t.neutral_90)
-        .hover_motion(MOTION, MOTION)
-        .press_motion(MOTION, MOTION)
-        .focusable(true)
-        .focus_ring(2.0, 2.0, t.text)
-        .role("button")
-        .label("Zoom")
-        .help("Zoom")
-        .child(
-            text(format!("{:.0}%", state.zoom_percent))
-                .nowrap()
-                .font(t.mono(12.0, 500.0))
-                .color(t.text),
-        )
-        .on_press(|s: &mut S| {
-            if let Some(state) = s.edit_state_mut() {
-                state.zoom_menu = !state.zoom_menu;
-                state.menu_open = false;
-            }
-        });
-
-    bar.child(
-        row()
-            .gap(2.0)
-            .items_center()
-            .child(zoom_out)
-            .child(zoom_label)
-            .child(zoom_in),
-    )
-    .child(el().grow(1.0))
-    .child(
-        row()
-            .gap(space::XS)
-            .items_center()
-            .child(history_button::<S>(
+    for item in toolbar_items(state) {
+        bar = match item {
+            ToolbarItem::Trim => bar.child(toolbar_action::<S>(
                 t,
-                "↶",
-                "Undo",
-                "Ctrl+Z",
-                state.can_undo(),
-                false,
-            ))
-            .child(history_button::<S>(
-                t,
-                "↷",
-                "Redo",
-                "Ctrl+Shift+Z",
-                state.can_redo(),
-                true,
+                state,
+                EditAction::Trim,
+                Glyph::Trim,
+                "toolbar-trim",
             )),
-    )
-    .child(el().w(1.0).h(20.0).fill(t.hairline))
-    .child(
-        row()
-            .gap(space::XS)
-            .items_center()
-            .child(action_button::<S>(t, state, EditAction::Trim))
-            .child(action_button::<S>(t, state, EditAction::FadeIn))
-            .child(action_button::<S>(t, state, EditAction::FadeOut))
-            .child(action_button::<S>(t, state, EditAction::Normalize))
-            .child(action_button::<S>(t, state, EditAction::Delete))
-            .child(action_button::<S>(t, state, EditAction::Silence)),
-    )
-    .child(el().w(1.0).h(20.0).fill(t.hairline))
-    .child(
-        button_icon(t, "⋯", "More actions", None, false)
-            .key("edit-overflow")
-            .on_press(|s: &mut S| {
-                if let Some(state) = s.edit_state_mut() {
-                    state.menu_open = !state.menu_open;
-                    state.zoom_menu = false;
-                }
-            }),
-    )
-    .child(
-        button_with_icon(t, "●", "Record", false)
-            .help("Start a new recording — this take stays saved")
-            .help_keys(["R"])
-            .on_press(|s: &mut S| s.leave_edit()),
-    )
+            ToolbarItem::Fade => bar.child(fade_button::<S>(state, t)),
+            ToolbarItem::Normalize => bar.child(toolbar_action::<S>(
+                t,
+                state,
+                EditAction::Normalize,
+                Glyph::Normalize,
+                "toolbar-normalize",
+            )),
+            ToolbarItem::Delete => bar.child(toolbar_action::<S>(
+                t,
+                state,
+                EditAction::Delete,
+                Glyph::Delete,
+                "toolbar-delete",
+            )),
+            ToolbarItem::Silence => bar.child(toolbar_action::<S>(
+                t,
+                state,
+                EditAction::Silence,
+                Glyph::Silence,
+                "toolbar-silence",
+            )),
+            ToolbarItem::Divider => {
+                bar.child(el().key("toolbar-divider").w(1.0).h(20.0).fill(t.hairline))
+            }
+            ToolbarItem::Readout => {
+                let readout = toolbar_readout(width, state.selection_bounds(), state.zoom_percent);
+                let (label, cap) = readout.map_or_else(
+                    || (String::new(), READOUT_MAX_WIDTH),
+                    |readout| (readout.text, readout.max_width),
+                );
+                bar.child(
+                    text(label)
+                        .key("selection-readout")
+                        .nowrap()
+                        .max_w(cap)
+                        .truncate()
+                        .font(t.mono(12.0, 500.0))
+                        .color(t.text),
+                )
+            }
+            ToolbarItem::Spacer => bar.child(el().grow(1.0)),
+            ToolbarItem::Primary => bar.child(primary_action::<S>(state, t)),
+        };
+    }
+    bar
 }
 
-/// One compact toolbar action. A disabled trim/delete/silence says why (EDT-12, EDT-26).
-fn action_button<S: Host>(t: &Theme, state: &State, action: EditAction) -> El {
+/// One toolbar verb. A disabled Trim says why (EDT-12).
+fn toolbar_action<S: Host>(
+    t: &Theme,
+    state: &State,
+    action: EditAction,
+    glyph: Glyph,
+    key: &'static str,
+) -> El {
     let enabled = state.action_enabled(action);
-    let mut button = button_icon(
-        t,
-        action.glyph(),
-        action.label(),
-        Some(action.shortcut()),
-        !enabled,
-    );
+    let mut button = button_toolbar(t, glyph, action.label(), !enabled)
+        .key(key)
+        .help_keys([action.shortcut()]);
     if enabled {
         button = button.on_press_tx(move |s: &mut S, tx| {
             if let Some(state) = s.edit_state_mut() {
@@ -2743,161 +2933,249 @@ fn action_button<S: Host>(t: &Theme, state: &State, action: EditAction) -> El {
     button
 }
 
-/// A toolbar undo or redo button, live only when the history has a step (EDT-28).
-fn history_button<S: Host>(
-    t: &Theme,
-    glyph: &str,
-    label: &str,
-    shortcut: &str,
-    enabled: bool,
-    redo: bool,
-) -> El {
-    let mut button = button_icon(t, glyph, label, Some(shortcut), !enabled);
+/// The `Fade` button: a half-filled level box, opening the two fade actions.
+fn fade_button<S: Host>(state: &State, t: &Theme) -> El {
+    let enabled = state.has_take();
+    let mut button = button_toolbar(t, Glyph::FadeLevel, "Fade", !enabled)
+        .key("fade-trigger")
+        .help("Fade in or fade out")
+        .help_keys(["F"]);
     if enabled {
-        button = button.on_press_tx(move |s: &mut S, _tx| {
+        button = button.on_press(|s: &mut S| {
             if let Some(state) = s.edit_state_mut() {
-                if redo {
-                    state.redo_step();
-                } else {
-                    state.undo_step();
-                }
+                state.fade_menu = !state.fade_menu;
+                state.menu_open = false;
             }
         });
     }
     button
 }
 
-/// One row of the zoom popover. Disabled rows have no handler, so nothing looks live that is not.
-fn zoom_menu_row<S: Host>(
-    t: &Theme,
-    label: &str,
-    enabled: bool,
-    action: impl Fn(&mut State) + 'static,
-) -> El {
-    let mut row = row()
-        .h(32.0)
-        .w_full()
-        .px(space::SM)
-        .items_center()
-        .radius(radius::SM)
-        .fill(t.surface.alpha(0.0))
-        .role("button")
-        .label(label)
-        .child(text(label).nowrap().font(t.ui(14.0, 500.0)).color(t.text));
-    if enabled {
-        row = row
-            .hover_fill(t.surface_subtle)
-            .press_fill(t.neutral_90)
-            .hover_motion(MOTION, MOTION)
-            .press_motion(MOTION, MOTION)
-            .on_press(move |s: &mut S| {
+/// The two actions the Fade button offers, with their glyphs and row keys (EDT-13).
+pub const FADE_MENU: [(Glyph, &str, &str, EditAction); 2] = [
+    (Glyph::FadeIn, "Fade in", "fade-in", EditAction::FadeIn),
+    (Glyph::FadeOut, "Fade out", "fade-out", EditAction::FadeOut),
+];
+
+/// The Fade button's small menu (EDT-13): `Fade in` and `Fade out`, each with its own glyph.
+fn fade_popover<S: Host>(state: &State, t: &Theme) -> El {
+    let mut list = col().w(168.0).gap(2.0);
+    for (glyph, label, key, action) in FADE_MENU {
+        list = list.child(menu_row::<S>(
+            t,
+            glyph,
+            label,
+            key,
+            state.action_enabled(action),
+            move |s, tx| {
                 if let Some(state) = s.edit_state_mut() {
-                    action(state);
-                    state.zoom_menu = false;
+                    state.fade_menu = false;
+                    run_action(state, action, tx);
                 }
-            });
-    } else {
-        row = row.disabled(true).opacity(0.4);
+            },
+        ));
     }
-    row
+    popover(t, list)
+        .w(184.0)
+        .anchored("fade-trigger", Side::Bottom, Align::Start, 6.0)
 }
 
-/// The small popover under the zoom percentage (EDT-25).
-fn zoom_popover<S: Host>(state: &State, t: &Theme) -> El {
-    let has_selection = state
-        .selection
-        .is_some_and(|selection| !selection.is_empty());
-    popover(
-        t,
-        col()
-            .w(200.0)
-            .gap(2.0)
-            .child(zoom_menu_row::<S>(t, "Fit", true, State::zoom_fit))
-            .child(zoom_menu_row::<S>(t, "100%", true, |state| {
-                state.zoom_to(100.0)
-            }))
-            .child(zoom_menu_row::<S>(
-                t,
-                "Zoom to selection",
-                has_selection,
-                State::zoom_to_selection,
-            )),
-    )
-    .w(216.0)
-    .anchored("zoom-trigger", Side::Bottom, Align::End, 6.0)
-}
-
-/// A transparent cover that closes the zoom popover on a click anywhere else.
-fn zoom_scrim<S: Host>(t: &Theme) -> El {
+/// A transparent cover that closes the Fade menu on a click anywhere else.
+fn fade_scrim<S: Host>(t: &Theme) -> El {
     el().absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .fill(t.canvas.alpha(0.0))
         .on_background_press(|s: &mut S| {
             if let Some(state) = s.edit_state_mut() {
-                state.zoom_menu = false;
+                state.fade_menu = false;
             }
         })
 }
 
-/// The Edit overflow menu (EXP-01): the toolbar's second entry point for Export.
-fn overflow_menu<S: Host>(state: &State, t: &Theme) -> El {
-    let has_take = state.has_take();
-    popover(
-        t,
-        col()
-            .w(200.0)
-            .gap(2.0)
-            .child(overflow_row::<S>(t, "Export…", has_take, |state, tx| {
-                state.open_export();
-                tx.wake_after(Duration::from_millis(16));
-            }))
-            .child(overflow_row::<S>(
-                t,
-                "Clean up audio…",
-                has_take,
-                |state, _tx| state.open_cleanup(),
-            )),
-    )
-    .w(216.0)
-    .anchored("edit-overflow", Side::Bottom, Align::End, 6.0)
+/// The overflow menu's items, in order. The bar's removed controls and the way back to Record
+/// all live here (Export, history and zoom), so nothing is unreachable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverflowItem {
+    Undo,
+    Redo,
+    Export,
+    ZoomIn,
+    ZoomOut,
+    Fit,
+    ZoomSelection,
+    Record,
 }
 
-/// One overflow row. It closes the menu whether the action ran or the row was disabled.
-fn overflow_row<S: Host>(
-    t: &Theme,
-    label: &str,
-    enabled: bool,
-    action: impl Fn(&mut State, &mut Tx) + 'static,
-) -> El {
-    let mut row = row()
-        .h(32.0)
+pub fn overflow_items() -> [OverflowItem; 8] {
+    [
+        OverflowItem::Undo,
+        OverflowItem::Redo,
+        OverflowItem::Export,
+        OverflowItem::ZoomIn,
+        OverflowItem::ZoomOut,
+        OverflowItem::Fit,
+        OverflowItem::ZoomSelection,
+        OverflowItem::Record,
+    ]
+}
+
+/// The Edit overflow menu (EXP-01): every control the 44 pt bar no longer shows.
+fn overflow_menu<S: Host>(state: &State, t: &Theme) -> El {
+    let mut list = col().w(236.0).gap(2.0);
+    for item in overflow_items() {
+        match item {
+            OverflowItem::ZoomIn => {
+                list = list
+                    .child(menu_divider(t))
+                    .child(zoom_readout(t, state.zoom_percent));
+            }
+            OverflowItem::Undo | OverflowItem::Export | OverflowItem::Record => {
+                list = list.child(menu_divider(t));
+            }
+            _ => {}
+        }
+        list = list.child(overflow_entry::<S>(state, t, item));
+    }
+    popover(t, list)
+        .w(252.0)
+        .anchored("edit-overflow", Side::Bottom, Align::End, 6.0)
+}
+
+/// The compact zoom value kept inside the menu (EDT-25).
+fn zoom_readout(t: &Theme, percent: f64) -> El {
+    row()
+        .h(28.0)
         .w_full()
         .px(space::SM)
+        .gap(space::SM)
         .items_center()
-        .radius(radius::SM)
-        .fill(t.surface.alpha(0.0))
-        .role("button")
-        .label(label)
-        .child(text(label).nowrap().font(t.ui(14.0, 500.0)).color(t.text));
-    if enabled {
-        row = row
-            .hover_fill(t.surface_subtle)
-            .press_fill(t.neutral_90)
-            .hover_motion(MOTION, MOTION)
-            .press_motion(MOTION, MOTION)
-            .focusable(true)
-            .focus_ring(2.0, 2.0, t.text)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .role("status")
+        .label(format!("Zoom {percent:.0}%"))
+        .child(icon(Glyph::Fit, t.text_muted))
+        .child(
+            text("Zoom")
+                .nowrap()
+                .grow(1.0)
+                .font(t.ui(14.0, 500.0))
+                .color(t.text_muted),
+        )
+        .child(
+            text(format!("{percent:.0}%"))
+                .nowrap()
+                .font(t.mono(12.0, 500.0))
+                .color(t.text),
+        )
+}
+
+/// One overflow row, with its glyph and the state that decides whether it can run.
+fn overflow_entry<S: Host>(state: &State, t: &Theme, item: OverflowItem) -> El {
+    let has_take = state.has_take();
+    let has_selection = state
+        .selection
+        .is_some_and(|selection| !selection.is_empty());
+    match item {
+        OverflowItem::Undo => menu_row::<S>(
+            t,
+            Glyph::Undo,
+            "Undo",
+            "overflow-undo",
+            state.can_undo(),
+            |s, _tx| {
                 if let Some(state) = s.edit_state_mut() {
                     state.menu_open = false;
-                    action(state, tx);
+                    state.undo_step();
                 }
-            });
-    } else {
-        row = row.disabled(true).opacity(0.4);
+            },
+        ),
+        OverflowItem::Redo => menu_row::<S>(
+            t,
+            Glyph::Redo,
+            "Redo",
+            "overflow-redo",
+            state.can_redo(),
+            |s, _tx| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.menu_open = false;
+                    state.redo_step();
+                }
+            },
+        ),
+        OverflowItem::Export => menu_row::<S>(
+            t,
+            Glyph::Export,
+            "Export…",
+            "overflow-export",
+            has_take,
+            |s, tx| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.menu_open = false;
+                    state.open_export();
+                    tx.wake_after(Duration::from_millis(16));
+                }
+            },
+        ),
+        OverflowItem::ZoomIn => menu_row::<S>(
+            t,
+            Glyph::ZoomIn,
+            "Zoom in",
+            "overflow-zoom-in",
+            has_take && state.zoom_percent < MAX_ZOOM - 1e-9,
+            |s, _tx| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.menu_open = false;
+                    state.zoom_step(true);
+                }
+            },
+        ),
+        OverflowItem::ZoomOut => menu_row::<S>(
+            t,
+            Glyph::ZoomOut,
+            "Zoom out",
+            "overflow-zoom-out",
+            has_take && state.zoom_percent > MIN_ZOOM + 1e-9,
+            |s, _tx| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.menu_open = false;
+                    state.zoom_step(false);
+                }
+            },
+        ),
+        OverflowItem::Fit => {
+            menu_row::<S>(t, Glyph::Fit, "Fit", "overflow-fit", has_take, |s, _tx| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.menu_open = false;
+                    state.zoom_fit();
+                }
+            })
+        }
+        OverflowItem::ZoomSelection => menu_row::<S>(
+            t,
+            Glyph::ZoomSelection,
+            "Zoom to selection",
+            "overflow-zoom-selection",
+            has_selection,
+            |s, _tx| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.menu_open = false;
+                    state.zoom_to_selection();
+                }
+            },
+        ),
+        OverflowItem::Record => menu_row::<S>(
+            t,
+            Glyph::Mic,
+            "New recording",
+            "overflow-record",
+            true,
+            |s, _tx| s.leave_edit(),
+        ),
     }
-    row
+}
+
+/// A hairline between menu groups.
+fn menu_divider(t: &Theme) -> El {
+    el().w_full().h(1.0).my(space::XS).fill(t.hairline)
 }
 
 /// A transparent cover that closes the overflow menu on a click anywhere else.
@@ -2953,11 +3231,12 @@ fn shortcuts_layer<S: Host>(t: &Theme) -> El {
 /// The `?` sheet: one 440 pt surface listing the 03 § Keyboard map, grouped by Record / Edit /
 /// Selection / Transport. Closed by X, Esc (top layer) or a click outside, like every sheet.
 fn shortcuts_sheet<S: Host>(t: &Theme) -> El {
-    let close = button_icon(t, "✕", "Close shortcuts", None, false).on_press(|s: &mut S| {
-        if let Some(state) = s.edit_state_mut() {
-            state.close_shortcuts();
-        }
-    });
+    let close =
+        button_icon(t, Glyph::Close, "Close shortcuts", None, false).on_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.close_shortcuts();
+            }
+        });
     let header = row()
         .w_full()
         .items_center()
@@ -3049,7 +3328,7 @@ fn shortcut_row(t: &Theme, keys: &str, label: &str) -> El {
 /// state (EXP-02, EXP-09/10/11).
 fn export_sheet<S: Host>(state: &State, t: &Theme) -> El {
     let running = state.export_is_running();
-    let mut close = button_icon(t, "✕", "Close export", None, running);
+    let mut close = button_icon(t, Glyph::Close, "Close export", None, running);
     if !running {
         close = close.on_press(|s: &mut S| {
             if let Some(state) = s.edit_state_mut() {
@@ -3472,11 +3751,13 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
                 )
                 .child(el().grow(1.0))
                 .child(
-                    button_icon(t, "✕", "Close cleanup", None, false).on_press(|s: &mut S| {
-                        if let Some(state) = s.edit_state_mut() {
-                            state.close_cleanup();
-                        }
-                    }),
+                    button_icon(t, Glyph::Close, "Close cleanup", None, false).on_press(
+                        |s: &mut S| {
+                            if let Some(state) = s.edit_state_mut() {
+                                state.close_cleanup();
+                            }
+                        },
+                    ),
                 ),
         )
         .child(chips);
@@ -4852,18 +5133,6 @@ impl EditAction {
         }
     }
 
-    /// The compact toolbar glyph.
-    pub fn glyph(self) -> &'static str {
-        match self {
-            Self::Trim => "✂",
-            Self::FadeIn => "In",
-            Self::FadeOut => "Out",
-            Self::Normalize => "N",
-            Self::Delete => "Del",
-            Self::Silence => "Sil",
-        }
-    }
-
     /// The keyboard shortcut shown in the tooltip.
     pub fn shortcut(self) -> &'static str {
         match self {
@@ -5092,11 +5361,28 @@ pub fn reached_selection_end(position_frames: usize, selection: Option<Selection
 /// The toolbar readout (EDT-10): `Sel 0:08.4 – 0:24.6 (16.2 s)`, with millisecond precision
 /// above 200% zoom and tenths at 100%.
 pub fn format_selection_readout(start_secs: f64, end_secs: f64, zoom_percent: f64) -> String {
+    let (start, end, duration) = selection_stamps(start_secs, end_secs, zoom_percent);
+    format!("Sel {start} – {end} ({duration} s)")
+}
+
+/// The narrow-window readout: `Sel 0:08.4–0:24.6 (16.2 s)`, the same stamps without the spaces
+/// around the dash.
+pub fn format_selection_readout_compact(
+    start_secs: f64,
+    end_secs: f64,
+    zoom_percent: f64,
+) -> String {
+    let (start, end, duration) = selection_stamps(start_secs, end_secs, zoom_percent);
+    format!("Sel {start}–{end} ({duration} s)")
+}
+
+/// The readout's three stamps at the precision its zoom calls for.
+fn selection_stamps(start_secs: f64, end_secs: f64, zoom_percent: f64) -> (String, String, String) {
     let decimals = if zoom_percent > 200.0 { 3 } else { 1 };
     let start = format_stamp(start_secs, decimals);
     let end = format_stamp(end_secs, decimals);
     let duration = format_duration((end_secs - start_secs).max(0.0), decimals);
-    format!("Sel {start} – {end} ({duration} s)")
+    (start, end, duration)
 }
 
 /// The readout's duration: plain seconds, never a clock, e.g. `16.2` or `16.200`.
@@ -6097,6 +6383,16 @@ mod tests {
         assert_eq!(
             format_selection_readout(8.4, 24.6, 400.0),
             "Sel 0:08.400 – 0:24.600 (16.200 s)"
+        );
+
+        // The narrow bar keeps the same values and precision without the dash spacing.
+        assert_eq!(
+            format_selection_readout_compact(8.4, 24.6, 100.0),
+            "Sel 0:08.4–0:24.6 (16.2 s)"
+        );
+        assert_eq!(
+            format_selection_readout_compact(8.4, 24.6, 400.0),
+            "Sel 0:08.400–0:24.600 (16.200 s)"
         );
     }
 
@@ -7588,5 +7884,208 @@ mod tests {
             .expect("the corrupt project must fail");
         assert!(error.contains("JSON"), "real message: {error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_toolbar_at_1440_is_the_five_verbs_readout_spacer_and_primary() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000 * 30], 8_000, "toolbar-1440");
+        state.set_scene_selection();
+
+        assert_eq!(
+            toolbar_items(&state),
+            vec![
+                ToolbarItem::Trim,
+                ToolbarItem::Fade,
+                ToolbarItem::Normalize,
+                ToolbarItem::Delete,
+                ToolbarItem::Silence,
+                ToolbarItem::Divider,
+                ToolbarItem::Readout,
+                ToolbarItem::Spacer,
+                ToolbarItem::Primary,
+            ],
+            "the bar carries exactly the reference's items"
+        );
+
+        // Without a selection the readout is absent and everything else stays put.
+        state.selection = None;
+        assert_eq!(
+            toolbar_items(&state),
+            vec![
+                ToolbarItem::Trim,
+                ToolbarItem::Fade,
+                ToolbarItem::Normalize,
+                ToolbarItem::Delete,
+                ToolbarItem::Silence,
+                ToolbarItem::Divider,
+                ToolbarItem::Spacer,
+                ToolbarItem::Primary,
+            ]
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_toolbar_readout_switches_form_at_the_compact_threshold() {
+        let bounds = Some((8.4, 24.6));
+
+        for width in [1_440.0, 1_439.0] {
+            let readout = toolbar_readout(width, bounds, 100.0).expect("a selection has a readout");
+            assert_eq!(readout.form, ReadoutForm::Full, "{width} pt is wide");
+            assert_eq!(readout.text, "Sel 0:08.4 – 0:24.6 (16.2 s)");
+            assert_eq!(readout.max_width, 360.0, "{width} pt keeps the cap");
+        }
+
+        for width in [1_180.0, 1_179.0, 1_024.0] {
+            let readout = toolbar_readout(width, bounds, 100.0).expect("a selection has a readout");
+            assert_eq!(readout.form, ReadoutForm::Compact, "{width} pt is narrow");
+            assert_eq!(readout.text, "Sel 0:08.4–0:24.6 (16.2 s)");
+            assert_eq!(readout.max_width, 360.0, "{width} pt keeps the 360 pt cap");
+        }
+
+        assert!(
+            toolbar_readout(1_440.0, None, 100.0).is_none(),
+            "no selection is no readout"
+        );
+    }
+
+    #[test]
+    fn every_width_from_1024_to_1920_keeps_the_verbs_and_primary() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000 * 30], 8_000, "toolbar-widths");
+        state.set_scene_selection();
+        let bounds = state.selection_bounds();
+        assert!(bounds.is_some());
+
+        for width in 1_024..=1_920 {
+            let width = width as f32;
+            let items = toolbar_items(&state);
+            for verb in [
+                ToolbarItem::Trim,
+                ToolbarItem::Fade,
+                ToolbarItem::Normalize,
+                ToolbarItem::Delete,
+                ToolbarItem::Silence,
+                ToolbarItem::Divider,
+                ToolbarItem::Readout,
+                ToolbarItem::Spacer,
+                ToolbarItem::Primary,
+            ] {
+                assert!(
+                    items.contains(&verb),
+                    "{width} pt drops {verb:?} from the bar"
+                );
+            }
+            let readout = toolbar_readout(width, bounds, state.zoom_percent)
+                .unwrap_or_else(|| panic!("{width} pt has a readout for its selection"));
+            assert_eq!(readout.max_width, 360.0);
+            assert!(!readout.text.is_empty());
+        }
+
+        // Without a selection the readout is the only item that goes away at any width.
+        state.selection = None;
+        for width in [1_024.0, 1_180.0, 1_440.0, 1_920.0] {
+            let items = toolbar_items(&state);
+            assert!(!items.contains(&ToolbarItem::Readout));
+            for verb in [
+                ToolbarItem::Trim,
+                ToolbarItem::Fade,
+                ToolbarItem::Normalize,
+                ToolbarItem::Delete,
+                ToolbarItem::Silence,
+                ToolbarItem::Primary,
+            ] {
+                assert!(items.contains(&verb), "{width} pt keeps {verb:?}");
+            }
+            assert!(toolbar_readout(width, None, 100.0).is_none());
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_overflow_carries_history_export_and_zoom() {
+        let expected = [
+            OverflowItem::Undo,
+            OverflowItem::Redo,
+            OverflowItem::Export,
+            OverflowItem::ZoomIn,
+            OverflowItem::ZoomOut,
+            OverflowItem::Fit,
+            OverflowItem::ZoomSelection,
+            OverflowItem::Record,
+        ];
+        assert_eq!(overflow_items(), expected);
+        for item in [
+            OverflowItem::Undo,
+            OverflowItem::Redo,
+            OverflowItem::Export,
+            OverflowItem::ZoomIn,
+            OverflowItem::ZoomOut,
+            OverflowItem::Fit,
+            OverflowItem::ZoomSelection,
+        ] {
+            expected
+                .iter()
+                .position(|found| *found == item)
+                .unwrap_or_else(|| panic!("the menu builds {item:?}"));
+        }
+    }
+
+    #[test]
+    fn the_fade_menu_opens_both_actions_and_they_map_to_the_right_edits() {
+        let (mut state, path) = edit_state(vec![0.5; 8_000], 8_000, "fade-menu");
+        assert_eq!(
+            FADE_MENU,
+            [
+                (Glyph::FadeIn, "Fade in", "fade-in", EditAction::FadeIn),
+                (Glyph::FadeOut, "Fade out", "fade-out", EditAction::FadeOut),
+            ],
+            "the menu lists both fade actions with their own glyphs"
+        );
+
+        state
+            .apply_action(EditAction::FadeIn)
+            .expect("Fade in runs");
+        let samples = rendered_samples(&state);
+        assert!(
+            samples[0].abs() < 0.05,
+            "fade in starts near silence, got {}",
+            samples[0]
+        );
+        assert!(
+            (samples[samples.len() - 1] - 0.5).abs() < 0.01,
+            "fade in ends at full level"
+        );
+
+        assert!(state.undo_step());
+        state
+            .apply_action(EditAction::FadeOut)
+            .expect("Fade out runs");
+        let samples = rendered_samples(&state);
+        assert!(
+            (samples[0] - 0.5).abs() < 0.01,
+            "fade out starts at full level"
+        );
+        assert!(
+            samples[samples.len() - 1].abs() < 0.05,
+            "fade out ends near silence"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_take_title_uses_sentence_case_with_the_project_extension() {
+        assert_eq!(take_title("take-0001.wav"), "Take 0001.aura");
+        assert_eq!(
+            take_title("podcast-intro—take-01.wav"),
+            "Podcast intro — Take 01.aura"
+        );
+        assert_eq!(
+            take_title("Podcast intro — Take 02.aura"),
+            "Podcast intro — Take 02.aura"
+        );
+        assert_eq!(take_title("MY-GREAT-TAKE.wav"), "My great take.aura");
     }
 }

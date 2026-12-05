@@ -105,6 +105,27 @@ impl State {
             edit.scene_shortcuts();
         }
     }
+
+    /// A `--scene menu` hook: open the `···` overflow over a selection for a snapshot.
+    pub fn scene_menu(&mut self) {
+        if let Screen::Edit(edit) = &mut self.screen {
+            edit.scene_menu();
+        }
+    }
+
+    /// A `--scene fade` hook: open the Fade button's menu over a selection for a snapshot.
+    pub fn scene_fade(&mut self) {
+        if let Screen::Edit(edit) = &mut self.screen {
+            edit.scene_fade();
+        }
+    }
+
+    /// A `--scene icons-zoomed` hook: the 4× fade-icon proof card for a snapshot.
+    pub fn scene_icons_zoomed(&mut self) {
+        if let Screen::Edit(edit) = &mut self.screen {
+            edit.scene_icons_zoomed();
+        }
+    }
 }
 
 impl record::Host for State {
