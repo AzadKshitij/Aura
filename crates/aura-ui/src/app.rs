@@ -98,6 +98,13 @@ impl State {
             edit.scene_export();
         }
     }
+
+    /// A `--scene shortcuts` hook: open the `?` keyboard map for a snapshot.
+    pub fn scene_shortcuts(&mut self) {
+        if let Screen::Edit(edit) = &mut self.screen {
+            edit.scene_shortcuts();
+        }
+    }
 }
 
 impl record::Host for State {

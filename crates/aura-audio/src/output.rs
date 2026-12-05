@@ -36,8 +36,17 @@
 //! [`Output::new`] returns [`OutputError::NoMatchingSampleRate`] rather than
 //! playing at the wrong speed. For the same reason the take's rate must not
 //! change across [`Output::sync`] calls.
+//!
+//! # Monitor mute (EDT-17)
+//!
+//! [`Output::set_monitor_muted`] stores a gain (`0.0` muted, `1.0` otherwise) in
+//! an [`AtomicU32`] that the device callback reads and applies to the samples it
+//! writes. It is the monitor only: the transport keeps advancing, and the
+//! rendered take, export and the saved project never see it. v1 switches the
+//! gain instantly with no click-safe ramp, so muting during playback may pop.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
@@ -54,6 +63,18 @@ const CALLBACK_FRAMES: usize = 16_384;
 
 /// Target buffer length: 10 ms, the engineering doc's shared-mode figure.
 const TARGET_BUFFER_MS: u32 = 10;
+
+/// The monitor gain a callback applies to every sample it writes: unity, so playback is audible.
+pub const MONITOR_UNITY: f32 = 1.0;
+
+/// The monitor gain when the monitor is muted (EDT-17). v1 switches instantly; a click-safe
+/// ramp is deliberately out of scope, so a mute may pop on the device.
+pub const MONITOR_MUTED: f32 = 0.0;
+
+/// The gain a muted/unmuted monitor applies to the samples it writes.
+fn monitor_gain(muted: bool) -> f32 {
+    if muted { MONITOR_MUTED } else { MONITOR_UNITY }
+}
 
 /// A command from the UI thread to the shared [`Player`].
 #[derive(Debug, Clone, Copy)]
@@ -298,17 +319,22 @@ fn map_channels(src: &[f32], src_channels: usize, dst: &mut [f32], dst_channels:
 }
 
 /// Fill `dst` (interleaved, `device_channels`) from the shared player, mapping
-/// the take's channels onto the device's.
+/// the take's channels onto the device's and scaling every sample by `gain`.
 ///
 /// Writes silence instead of blocking when the UI holds the lock (`WouldBlock`),
 /// but recovers from a poisoned lock and keeps rendering. Never allocates.
 /// `scratch` must hold at least one frame of take samples.
+///
+/// `gain` is the monitor gain (EDT-17): `1.0` plays, `0.0` mutes. It is applied to
+/// the written samples only, after the pull, so muting never pauses the transport and
+/// never touches the rendered take, export or the project.
 fn render_into(
     shared: &Mutex<Player>,
     scratch: &mut [f32],
     dst: &mut [f32],
     take_channels: usize,
     device_channels: usize,
+    gain: f32,
 ) {
     dst.fill(0.0);
     if take_channels == 0 || device_channels == 0 {
@@ -341,6 +367,11 @@ fn render_into(
             dst_chunk,
             device_channels,
         );
+        if gain != MONITOR_UNITY {
+            for sample in dst_chunk.iter_mut() {
+                *sample *= gain;
+            }
+        }
         done += frames;
     }
 }
@@ -384,13 +415,16 @@ impl DeviceSample for u16 {
 /// Build a cpal output stream over `player`.
 ///
 /// The callback pulls from `player` through the shared lock, maps the take's
-/// channels onto the device's, and writes. It allocates nothing and never
-/// blocks (it uses `try_lock`); see [`render_into`].
+/// channels onto the device's, applies the monitor gain and writes. It allocates
+/// nothing and never blocks (it uses `try_lock`); see [`render_into`]. The monitor
+/// gain is read once per callback from an atomic, so the UI never locks the audio
+/// thread to mute.
 fn build_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
     player: Arc<Mutex<Player>>,
     take_channels: usize,
+    monitor: Arc<AtomicU32>,
 ) -> Result<cpal::Stream, OutputError>
 where
     T: DeviceSample,
@@ -407,12 +441,20 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                let gain = f32::from_bits(monitor.load(Ordering::Relaxed));
                 let chunk_len = device_buf.len();
                 let mut offset = 0;
                 while offset < data.len() {
                     let len = (data.len() - offset).min(chunk_len);
                     let chunk = &mut device_buf[..len];
-                    render_into(&player, &mut scratch, chunk, take_channels, device_channels);
+                    render_into(
+                        &player,
+                        &mut scratch,
+                        chunk,
+                        take_channels,
+                        device_channels,
+                        gain,
+                    );
                     for (slot, sample) in data[offset..offset + len].iter_mut().zip(chunk.iter()) {
                         *slot = T::from_unit(*sample);
                     }
@@ -434,6 +476,9 @@ where
 pub struct Output {
     stream: cpal::Stream,
     player: Arc<Mutex<Player>>,
+    /// The monitor gain the callback reads, as `f32` bits (EDT-17). Shared with the
+    /// device callback so a mute is one relaxed store and never locks the audio thread.
+    monitor: Arc<AtomicU32>,
     device_name: String,
     sample_rate: u32,
     channels: u16,
@@ -487,16 +532,29 @@ impl Output {
         let buffer_fixed = matches!(requested_buffer, BufferSize::Fixed(_));
 
         let shared = Arc::new(Mutex::new(player));
+        let monitor = Arc::new(AtomicU32::new(MONITOR_UNITY.to_bits()));
         let stream = match negotiated.sample_format {
-            SampleFormat::F32 => {
-                build_stream::<f32>(&device, config, Arc::clone(&shared), take_channels)?
-            }
-            SampleFormat::I16 => {
-                build_stream::<i16>(&device, config, Arc::clone(&shared), take_channels)?
-            }
-            SampleFormat::U16 => {
-                build_stream::<u16>(&device, config, Arc::clone(&shared), take_channels)?
-            }
+            SampleFormat::F32 => build_stream::<f32>(
+                &device,
+                config,
+                Arc::clone(&shared),
+                take_channels,
+                Arc::clone(&monitor),
+            )?,
+            SampleFormat::I16 => build_stream::<i16>(
+                &device,
+                config,
+                Arc::clone(&shared),
+                take_channels,
+                Arc::clone(&monitor),
+            )?,
+            SampleFormat::U16 => build_stream::<u16>(
+                &device,
+                config,
+                Arc::clone(&shared),
+                take_channels,
+                Arc::clone(&monitor),
+            )?,
             // select_config only returns writable formats, so this is defensive.
             _ => {
                 return Err(OutputError::NoSupportedSampleFormat {
@@ -513,6 +571,7 @@ impl Output {
         Ok(Self {
             stream,
             player: shared,
+            monitor,
             device_name,
             sample_rate: negotiated.sample_rate,
             channels: negotiated.channels,
@@ -590,6 +649,26 @@ impl Output {
     /// Whether playback is currently running.
     pub fn is_playing(&self) -> bool {
         self.lock_player().transport().is_playing()
+    }
+
+    /// Mute or unmute the monitor (EDT-17): the device callback scales what it writes,
+    /// so playback keeps advancing and export and the project are untouched.
+    ///
+    /// v1 switches instantly between 0.0 and 1.0. There is no click-safe ramp; a mute
+    /// while audio is playing may pop. That is accepted for now.
+    pub fn set_monitor_muted(&self, muted: bool) {
+        self.monitor
+            .store(monitor_gain(muted).to_bits(), Ordering::Relaxed);
+    }
+
+    /// Whether the monitor is muted.
+    pub fn is_monitor_muted(&self) -> bool {
+        f32::from_bits(self.monitor.load(Ordering::Relaxed)) == MONITOR_MUTED
+    }
+
+    /// The monitor gain the callback currently applies: 1.0 playing, 0.0 muted.
+    pub fn monitor_gain(&self) -> f32 {
+        f32::from_bits(self.monitor.load(Ordering::Relaxed))
     }
 
     /// Current position, in frames.
@@ -855,7 +934,7 @@ mod tests {
         let mut scratch = [0.0; 16];
         let mut dst = [9.0; 4]; // two stereo frames
 
-        render_into(&shared, &mut scratch, &mut dst, 1, 2);
+        render_into(&shared, &mut scratch, &mut dst, 1, 2, MONITOR_UNITY);
 
         assert_eq!(
             dst,
@@ -876,7 +955,7 @@ mod tests {
         let mut scratch = [0.0; 16];
         let mut dst = [9.0; 4];
 
-        render_into(&shared, &mut scratch, &mut dst, 1, 2);
+        render_into(&shared, &mut scratch, &mut dst, 1, 2, MONITOR_UNITY);
 
         assert_eq!(dst, [0.0; 4], "a paused take renders silence");
         assert_eq!(shared.lock().unwrap().transport().position_frames(), 0);
@@ -890,7 +969,7 @@ mod tests {
         let mut scratch = [0.0; 16];
         let mut dst = [9.0; 8]; // four stereo frames, take has three mono
 
-        render_into(&shared, &mut scratch, &mut dst, 1, 2);
+        render_into(&shared, &mut scratch, &mut dst, 1, 2, MONITOR_UNITY);
 
         assert_eq!(
             dst,
@@ -925,13 +1004,38 @@ mod tests {
 
         let mut scratch = [0.0; 16];
         let mut dst = [9.0; 4];
-        render_into(&shared, &mut scratch, &mut dst, 1, 2);
+        render_into(&shared, &mut scratch, &mut dst, 1, 2, MONITOR_UNITY);
 
         assert_eq!(
             dst,
             [0.5, 0.5, -0.5, -0.5],
             "a poisoned lock must not mute playback"
         );
+    }
+
+    #[test]
+    fn render_applies_the_monitor_gain_without_pausing() {
+        let mut player = player(&[0.5, -0.5, 0.25, -0.25], 1);
+        player.transport_mut().play();
+        let shared = Mutex::new(player);
+        let mut scratch = [0.0; 16];
+        let mut dst = [9.0; 4];
+
+        render_into(&shared, &mut scratch, &mut dst, 1, 2, MONITOR_MUTED);
+
+        assert_eq!(dst, [0.0; 4], "a mute writes silence");
+        assert_eq!(
+            shared.lock().unwrap().transport().position_frames(),
+            2,
+            "muting scales the output but playback keeps advancing (EDT-17)"
+        );
+    }
+
+    #[test]
+    fn the_monitor_gain_is_unity_or_zero() {
+        assert_eq!(monitor_gain(false), MONITOR_UNITY);
+        assert_eq!(monitor_gain(true), MONITOR_MUTED);
+        assert_eq!(monitor_gain(true).to_bits(), 0.0f32.to_bits());
     }
 
     #[test]
@@ -970,7 +1074,7 @@ mod tests {
         let mut scratch = [0.0; 16];
         let mut dst = [0.0; 4];
         shared.lock().unwrap().transport_mut().play();
-        render_into(&shared, &mut scratch, &mut dst, 1, 2);
+        render_into(&shared, &mut scratch, &mut dst, 1, 2, MONITOR_UNITY);
         assert_eq!(
             dst,
             [3.0, 3.0, 4.0, 4.0],

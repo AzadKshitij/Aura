@@ -30,8 +30,8 @@ use aura_io::{ExportFormat, ExportReport, Wav, WavFormat, export, read_wav};
 use aura_wave::{Peaks, Timeline};
 use rune::color::Color;
 use rune::{
-    Align, Cursor, Cx, El, Key, KeyEvent, Phase, ScrollSpec, Shadow, Shape, Side, TextEdit, Tx,
-    canvas, col, el, memo, row, text,
+    Align, Cursor, Cx, El, Key, KeyEvent, LineCap, Phase, ScrollSpec, Shadow, Shape, Side,
+    TextEdit, Tx, canvas, col, el, memo, row, text,
 };
 
 use crate::autosave::{self, Autosave, SaveState};
@@ -109,10 +109,59 @@ pub const CLEANUP_DEESS_DEFAULT_HZ: f32 = 4_500.0;
 pub const CLEANUP_DEESS_DEFAULT_AMOUNT: f32 = 40.0;
 /// The Export sheet's width (EXP-02, design contract § Components).
 pub const EXPORT_SHEET_WIDTH: f32 = 440.0;
+/// The `?` shortcuts sheet's width (S12a: the Export sheet's 440 pt, centered).
+pub const SHORTCUTS_SHEET_WIDTH: f32 = 440.0;
 /// The environment override for the export folder, used by tests and headless runs.
 pub const EXPORT_DIR_ENV: &str = "AURA_EXPORT_DIR";
 /// How often the UI polls a running export for progress and completion.
 const EXPORT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// One group of the `?` shortcuts sheet (03 § Keyboard).
+pub struct ShortcutGroup {
+    /// Record, Edit, Selection or Transport.
+    pub title: &'static str,
+    /// `(keys, what it does)` pairs, in the order the sheet lists them.
+    pub rows: &'static [(&'static str, &'static str)],
+}
+
+/// The keyboard map from 03 § Keyboard, grouped as the sheet shows it. Related keys share a row
+/// so the whole map fits one 440 pt sheet without scrolling in the default window.
+pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
+    ShortcutGroup {
+        title: "Record",
+        rows: &[("Space", "Record / stop"), ("R", "New recording")],
+    },
+    ShortcutGroup {
+        title: "Edit",
+        rows: &[
+            ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
+            ("T / F / N / C", "Trim, fade, normalize, cleanup"),
+            ("Shift+F", "Fade out"),
+            ("Delete / Backspace", "Ripple delete / silence"),
+            ("Ctrl+E", "Export audio"),
+            ("+ / − / 0 / Shift+Z", "Zoom in / out / fit / to selection"),
+            ("?", "Keyboard shortcuts"),
+        ],
+    },
+    ShortcutGroup {
+        title: "Selection",
+        rows: &[
+            ("Ctrl+A", "Select all"),
+            ("I / O", "Set selection in / out"),
+            ("Esc", "Close a sheet, then clear the selection"),
+        ],
+    },
+    ShortcutGroup {
+        title: "Transport",
+        rows: &[
+            ("Space", "Play / pause"),
+            ("Home / End", "Start / end (clears selection)"),
+            ("← / →", "Nudge 10 ms"),
+            ("Shift+← / Shift+→", "Nudge 1 s"),
+            ("M", "Mute monitor"),
+        ],
+    },
+];
 
 /// Where playback comes from: a silent local player (headless, or before the device opens) or
 /// the real output device.
@@ -123,6 +172,27 @@ enum Playback {
     Device(Box<Output>),
     /// Transient state while the device opens; never observed by a frame.
     Unavailable,
+}
+
+/// The monitor control the Edit screen pushes onto a freshly opened output stream (EDT-17).
+///
+/// The real implementation is [`Output`]; tests use a fake so the reopen path is covered
+/// without a sound card.
+trait MonitorSink {
+    fn set_monitor_muted(&self, muted: bool);
+}
+
+impl MonitorSink for Output {
+    fn set_monitor_muted(&self, muted: bool) {
+        Output::set_monitor_muted(self, muted);
+    }
+}
+
+/// Apply the screen's monitor state to a fresh stream (EDT-17). A device reopen after a failed
+/// open takes the same path, and the failure leaves [`State::monitor_muted`] alone, so a muted
+/// monitor stays muted.
+fn attach_monitor(muted: bool, sink: &impl MonitorSink) {
+    sink.set_monitor_muted(muted);
 }
 
 /// The loaded half of an Edit screen: the peaks to draw, the take and its playback.
@@ -199,6 +269,11 @@ pub struct State {
     menu_open: bool,
     /// Whether the Export sheet is open (EXP-02).
     export_open: bool,
+    /// Whether the `?` shortcuts sheet is open (03 § Keyboard, S12a).
+    shortcuts_open: bool,
+    /// Monitor mute (EDT-17). View state: never saved, never in the edit list, never
+    /// applied to export. The device callback's gain is the only consumer.
+    monitor_muted: bool,
     /// The sheet's chosen container: `false` is WAV, `true` is FLAC (EXP-04).
     export_flac: bool,
     /// The WAV encoding the sheet will write (EXP-04: the two formats the writer supports).
@@ -614,6 +689,10 @@ impl State {
             cleanup_preview: RefCell::new(None),
             menu_open: false,
             export_open: false,
+            shortcuts_open: false,
+            // Monitor mute is per-take view state (EDT-17): a new take starts audible, so a mute
+            // from the previous take never carries over into a fresh screen.
+            monitor_muted: false,
             export_flac: false,
             export_wav_format: WavFormat::Pcm16,
             export_name: TextEdit::new(String::new()),
@@ -871,6 +950,101 @@ impl State {
     fn clear_selection(&mut self) {
         self.selection = None;
         self.sync_gain_readout();
+    }
+
+    /// `Ctrl+A` (03 § Keyboard): the whole take as an active selection. An empty take has
+    /// nothing to select.
+    fn select_whole_take(&mut self) {
+        self.selection = select_all(self.take_frames());
+        self.sync_gain_readout();
+    }
+
+    /// `Home`: the playhead to the start of the take. The spec's "Start" clears the
+    /// selection, so this does too.
+    fn move_to_start(&mut self) {
+        self.selection = None;
+        self.seek_frames(0);
+        self.sync_gain_readout();
+    }
+
+    /// `End`: the playhead to the end of the take, clearing the selection like `Home`.
+    fn move_to_end(&mut self) {
+        self.selection = None;
+        self.seek_frames(self.take_frames());
+        self.sync_gain_readout();
+    }
+
+    /// `←` / `→` nudge the playhead 10 ms, or 1 s with `Shift`. Clamped to the take; the
+    /// selection is kept (03 § Keyboard).
+    fn nudge(&mut self, right: bool, one_second: bool) {
+        if self.take_frames() == 0 {
+            return;
+        }
+        let step = nudge_step_frames(self.sample_rate, one_second);
+        let next = nudge_position(self.position_frames(), right, step, self.take_frames());
+        self.seek_frames(next);
+    }
+
+    /// `I`: set the selection's in point at the playhead, keeping the out point when it is
+    /// after. An inverted pair collapses to an empty range at the playhead.
+    fn set_selection_in(&mut self) {
+        if self.take_frames() == 0 {
+            return;
+        }
+        let at = self.position_frames();
+        self.selection = Some(selection_with_in(self.selection, at, self.take_frames()));
+        self.sync_gain_readout();
+    }
+
+    /// `O`: set the selection's out point at the playhead, keeping the in point when it is
+    /// before. An inverted pair collapses to an empty range at the playhead.
+    fn set_selection_out(&mut self) {
+        if self.take_frames() == 0 {
+            return;
+        }
+        let at = self.position_frames();
+        self.selection = Some(selection_with_out(self.selection, at, self.take_frames()));
+        self.sync_gain_readout();
+    }
+
+    /// `M` or the speaker button: mute the monitor only (EDT-17). Export and the project are
+    /// untouched because the gain lives in the device callback, not in the render.
+    fn toggle_monitor(&mut self) {
+        self.monitor_muted = !self.monitor_muted;
+        if let Ok(loaded) = &self.loaded
+            && let Playback::Device(output) = &loaded.playback
+        {
+            output.set_monitor_muted(self.monitor_muted);
+        }
+    }
+
+    /// Whether the monitor is muted (EDT-17).
+    fn monitor_muted(&self) -> bool {
+        self.monitor_muted
+    }
+
+    /// `?`: open the keyboard map sheet (03 § Keyboard). Pending popovers close first so the
+    /// sheet is the only open layer.
+    fn open_shortcuts(&mut self) {
+        self.shortcuts_open = true;
+        self.zoom_menu = false;
+        self.menu_open = false;
+    }
+
+    /// Close the shortcuts sheet from `Esc`, the X or a click outside.
+    fn close_shortcuts(&mut self) {
+        self.shortcuts_open = false;
+    }
+
+    /// Whether the shortcuts sheet is open.
+    fn shortcuts_shown(&self) -> bool {
+        self.shortcuts_open
+    }
+
+    /// Whether a sheet is the top layer (Cleanup, Export or shortcuts). GLB-01 gates the
+    /// keyboard on it; the transport uses it too so mouse and keys follow the same rule.
+    fn sheet_open(&self) -> bool {
+        self.cleanup_open || self.export_open || self.shortcuts_open
     }
 
     /// Whether a take is loaded and has at least one frame.
@@ -1495,6 +1669,13 @@ impl State {
         self.export_wav_format = WavFormat::Pcm16;
     }
 
+    /// A `--scene shortcuts` hook: open the `?` keyboard map for a snapshot (S12a).
+    pub fn scene_shortcuts(&mut self) {
+        self.open_shortcuts();
+        // A snapshot should not show a pending selection readout or dimmed waveform states.
+        self.monitor_muted = false;
+    }
+
     fn can_undo(&self) -> bool {
         self.loaded
             .as_ref()
@@ -1718,6 +1899,10 @@ impl State {
                 };
                 match Output::new(player) {
                     Ok(output) => {
+                        // Carry the current monitor state onto the fresh stream (EDT-17). A
+                        // retry after a failed open comes through here too, so a muted monitor
+                        // stays muted across the error.
+                        attach_monitor(self.monitor_muted, &output);
                         output.play();
                         *playback = Playback::Device(Box::new(output));
                         *device_error = None;
@@ -1923,10 +2108,24 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    // The shortcuts sheet is the top layer while it is up (GLB-01): Esc closes it first and no
+    // canvas shortcut fires beneath it.
+    if state.shortcuts_open {
+        if matches!(event.key, Key::Escape) && bare && !tx.key_repeat() {
+            state.close_shortcuts();
+        }
+        return true;
+    }
     let no_command = !event.mods.cmd && !event.mods.ctrl && !event.mods.alt && !event.mods.logo;
 
     // Rune reports Ctrl+letter as `Key::Command` (Ctrl is the platform's command modifier off
     // macOS), so these chords are matched there; a headless script may send `Text` + ctrl.
+    if is_command_key(event, 'a') {
+        if !tx.key_repeat() {
+            state.select_whole_take();
+        }
+        return true;
+    }
     if is_command_key(event, 'e') {
         if !tx.key_repeat() {
             state.open_export();
@@ -1997,6 +2196,54 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Backspace if bare => {
             if !tx.key_repeat() {
                 run_action(state, EditAction::Silence, tx);
+            }
+            true
+        }
+        Key::Home if bare => {
+            if !tx.key_repeat() {
+                state.move_to_start();
+            }
+            true
+        }
+        Key::End if bare => {
+            if !tx.key_repeat() {
+                state.move_to_end();
+            }
+            true
+        }
+        Key::Left if no_command => {
+            if !tx.key_repeat() {
+                state.nudge(false, event.mods.shift);
+            }
+            true
+        }
+        Key::Right if no_command => {
+            if !tx.key_repeat() {
+                state.nudge(true, event.mods.shift);
+            }
+            true
+        }
+        Key::Text(typed) if typed.eq_ignore_ascii_case("i") && no_command => {
+            if !tx.key_repeat() {
+                state.set_selection_in();
+            }
+            true
+        }
+        Key::Text(typed) if typed.eq_ignore_ascii_case("o") && no_command => {
+            if !tx.key_repeat() {
+                state.set_selection_out();
+            }
+            true
+        }
+        Key::Text(typed) if typed.eq_ignore_ascii_case("m") && no_command => {
+            if !tx.key_repeat() {
+                state.toggle_monitor();
+            }
+            true
+        }
+        Key::Text(typed) if typed == "?" && no_command => {
+            if !tx.key_repeat() {
+                state.open_shortcuts();
             }
             true
         }
@@ -2135,6 +2382,11 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
             .child(export_scrim())
             .child(export_layer::<S>(state, &theme));
     }
+    if state.shortcuts_shown() {
+        root = root
+            .child(shortcuts_scrim())
+            .child(shortcuts_layer::<S>(&theme));
+    }
     root
 }
 
@@ -2171,14 +2423,21 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
         state.path.as_os_str(),
         view.start_secs.to_bits(),
         view.end_secs.to_bits(),
+        state.monitor_muted,
     );
     let wave = memo("waveform", take_version, || {
-        canvas(waveform_shape(
+        let wave = canvas(waveform_shape(
             peaks, view, width, height, t.waveform, t.hairline,
         ))
         .key("waveform")
         .w_full()
-        .h_full()
+        .h_full();
+        // EDT-17: a muted monitor dims the waveform to 40%; playback and export are untouched.
+        if state.monitor_muted {
+            wave.opacity(0.4)
+        } else {
+            wave
+        }
     });
     let ruler = memo(
         "edit-ruler",
@@ -2545,7 +2804,9 @@ fn zoom_menu_row<S: Host>(
 
 /// The small popover under the zoom percentage (EDT-25).
 fn zoom_popover<S: Host>(state: &State, t: &Theme) -> El {
-    let has_selection = state.selection.is_some();
+    let has_selection = state
+        .selection
+        .is_some_and(|selection| !selection.is_empty());
     popover(
         t,
         col()
@@ -2672,6 +2933,116 @@ fn export_layer<S: Host>(state: &State, t: &Theme) -> El {
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
         .child(export_sheet::<S>(state, t))
+}
+
+/// The 20% dim under the shortcuts sheet. Like the Export sheet it leaves the top bar and
+/// transport readable; black dims in both themes.
+fn shortcuts_scrim() -> El {
+    el().pin(Some(0.0), Some(56.0), Some(0.0), Some(TRANSPORT_HEIGHT))
+        .fill(Color::BLACK.alpha(0.20))
+}
+
+/// A full-window layer that centers the 440 pt shortcuts sheet (S12a).
+fn shortcuts_layer<S: Host>(t: &Theme) -> El {
+    col()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .child(shortcuts_sheet::<S>(t))
+}
+
+/// The `?` sheet: one 440 pt surface listing the 03 § Keyboard map, grouped by Record / Edit /
+/// Selection / Transport. Closed by X, Esc (top layer) or a click outside, like every sheet.
+fn shortcuts_sheet<S: Host>(t: &Theme) -> El {
+    let close = button_icon(t, "✕", "Close shortcuts", None, false).on_press(|s: &mut S| {
+        if let Some(state) = s.edit_state_mut() {
+            state.close_shortcuts();
+        }
+    });
+    let header = row()
+        .w_full()
+        .items_center()
+        .gap(space::SM)
+        .child(
+            text("Keyboard shortcuts")
+                .nowrap()
+                .font(t.ui(22.0, 600.0))
+                .color(t.text),
+        )
+        .child(el().grow(1.0))
+        .child(close);
+
+    let mut groups = col().w_full().gap(space::SM);
+    for group in SHORTCUT_GROUPS {
+        let mut rows = col().w_full();
+        for &(keys, label) in group.rows {
+            rows = rows.child(shortcut_row(t, keys, label));
+        }
+        groups = groups.child(
+            col()
+                .w_full()
+                .gap(space::XS)
+                .child(
+                    text(group.title)
+                        .nowrap()
+                        .font(t.mono(11.0, 600.0))
+                        .color(t.text_muted),
+                )
+                .child(rows),
+        );
+    }
+
+    col()
+        .w(SHORTCUTS_SHEET_WIDTH)
+        .padding(space::LG)
+        .gap(space::MD)
+        .radius(radius::LG)
+        .fill(t.surface)
+        .border(1.0, t.hairline)
+        .box_shadow(Shadow {
+            y: 12.0,
+            blur: 32.0,
+            color: t.shadow,
+            ..Shadow::default()
+        })
+        .role("dialog")
+        .label("Keyboard shortcuts")
+        // GLB-01: Esc, X and click-outside are the standard close paths; Esc is handled as the
+        // top layer in `on_key`, and this modal also dismisses on it.
+        .modal(true, |s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.close_shortcuts();
+            }
+        })
+        .child(header)
+        .child(
+            col()
+                .w_full()
+                .max_h(560.0)
+                .scroll(ScrollSpec::default())
+                .child(groups),
+        )
+}
+
+/// One line of the shortcuts sheet: what it does on the left, the keys on the right.
+fn shortcut_row(t: &Theme, keys: &str, label: &str) -> El {
+    row()
+        .w_full()
+        .h(20.0)
+        .items_center()
+        .gap(space::MD)
+        .child(
+            text(label)
+                .nowrap()
+                .grow(1.0)
+                .font(t.ui(12.0, 400.0))
+                .color(t.text),
+        )
+        .child(
+            text(keys)
+                .nowrap()
+                .font(t.mono(11.0, 500.0))
+                .color(t.text_muted),
+        )
 }
 
 /// The Export sheet: 440 pt, centered, the standard header close control, and one body per
@@ -3809,7 +4180,7 @@ fn ruler_strip<S: Host>(t: &Theme, view: View, width: f32) -> El {
 /// The bottom transport bar: play/pause, the mono timecode and clip gain (EDT-19). Zoom lives
 /// in the toolbar.
 fn transport_bar<S: Host>(state: &State, t: &Theme) -> El {
-    row()
+    let bar = row()
         .w_full()
         .h(TRANSPORT_HEIGHT)
         .px(space::LG)
@@ -3826,6 +4197,11 @@ fn transport_bar<S: Host>(state: &State, t: &Theme) -> El {
         )
         .child(el().grow(1.0))
         .child(gain_control::<S>(state, t))
+        .child(speaker_button::<S>(state, t));
+    // GLB-01: a sheet is the top layer, so the transport stays visible but cannot act. `inert`
+    // passes presses through, which makes the play, gain and speaker controls obey the same rule
+    // as Space, M and the arrow keys while a sheet is open.
+    if state.sheet_open() { bar.inert() } else { bar }
 }
 
 /// The clip-gain control (EDT-19): a 120 pt rail from −24 to +12 dB, a mono readout and a
@@ -3937,6 +4313,56 @@ fn gain_control<S: Host>(state: &State, t: &Theme) -> El {
                 .font(t.mono(12.0, 500.0))
                 .color(t.text),
         )
+}
+
+/// The monitor mute control (EDT-17): a speaker that toggles with a click and shows the muted
+/// state dimmed with a slash. Mute is monitor-only, so the waveform dims while playback and
+/// export are untouched.
+fn speaker_button<S: Host>(state: &State, t: &Theme) -> El {
+    let muted = state.monitor_muted();
+    let color = if muted { t.text_muted } else { t.text };
+    let mut shape = Shape::new().fill(
+        [
+            [0.0, 5.0],
+            [4.0, 5.0],
+            [9.0, 0.0],
+            [9.0, 16.0],
+            [4.0, 11.0],
+            [0.0, 11.0],
+        ],
+        color,
+    );
+    if muted {
+        shape = shape.line([10.0, 3.0], [16.0, 13.0], 2.0, LineCap::Round, t.signal);
+    } else {
+        shape = shape
+            .stroke([[11.0, 4.5], [12.5, 8.0], [11.0, 11.5]], 1.5, color)
+            .stroke([[13.5, 2.0], [15.5, 8.0], [13.5, 14.0]], 1.5, color);
+    }
+    el().size(28.0, 28.0)
+        .radius(radius::SM)
+        .center()
+        .fill(t.surface.alpha(0.0))
+        .hover_fill(t.surface_subtle)
+        .press_fill(t.neutral_90)
+        .hover_motion(MOTION, MOTION)
+        .press_motion(MOTION, MOTION)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.text)
+        .role("button")
+        .label(if muted {
+            "Unmute monitor"
+        } else {
+            "Mute monitor"
+        })
+        .help("Mute monitor")
+        .help_keys(["M"])
+        .child(canvas(shape).size(18.0, 16.0))
+        .on_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.toggle_monitor();
+            }
+        })
 }
 
 /// The ink play/pause control (design: ink fill, paper glyph).
@@ -4332,6 +4758,59 @@ impl Selection {
     pub fn center_secs(&self, sample_rate: u32) -> f64 {
         (self.start_secs(sample_rate) + self.end_secs(sample_rate)) * 0.5
     }
+}
+
+/// The whole take as one selection (`Ctrl+A`), or `None` when the take has no frames so the
+/// readout and actions stay disabled.
+pub fn select_all(total_frames: usize) -> Option<Selection> {
+    (total_frames > 0).then_some(Selection {
+        start: 0,
+        end: total_frames,
+    })
+}
+
+/// The frames one playhead nudge covers: 10 ms, or 1 s with `Shift` (03 § Keyboard). At least
+/// one frame so a low sample rate still moves; zero when no take is loaded.
+pub fn nudge_step_frames(sample_rate: u32, one_second: bool) -> usize {
+    if sample_rate == 0 {
+        return 0;
+    }
+    let secs = if one_second { 1.0 } else { 0.010 };
+    ((f64::from(sample_rate) * secs).round() as usize).max(1)
+}
+
+/// Move a playhead `step` frames, clamped to `0..=total_frames`.
+pub fn nudge_position(position: usize, right: bool, step: usize, total_frames: usize) -> usize {
+    let moved = if right {
+        position.saturating_add(step)
+    } else {
+        position.saturating_sub(step)
+    };
+    moved.min(total_frames)
+}
+
+/// `I`: a selection whose in point is `at`, keeping the old out point when it lies after. A pair
+/// that would invert (the old out is before `at`) collapses to an empty range at `at` instead of
+/// panicking or silently normalizing into a backwards range.
+pub fn selection_with_in(existing: Option<Selection>, at: usize, total_frames: usize) -> Selection {
+    let at = at.min(total_frames);
+    let end = existing.map_or(at, |selection| selection.end.min(total_frames));
+    Selection {
+        start: at,
+        end: end.max(at),
+    }
+}
+
+/// `O`: a selection whose out point is `at`, keeping the old in point when it lies before. A pair
+/// that would invert collapses to an empty range at `at`.
+pub fn selection_with_out(
+    existing: Option<Selection>,
+    at: usize,
+    total_frames: usize,
+) -> Selection {
+    let at = at.min(total_frames);
+    let start = existing.map_or(at, |selection| selection.start.min(at));
+    Selection { start, end: at }
 }
 
 /// An edit action from the toolbar or the keyboard (EDT-12/14/26).
@@ -6626,6 +7105,473 @@ mod tests {
         assert_eq!(loaded.edits().len(), 1);
         let _ = std::fs::remove_file(&target);
         let _ = std::fs::remove_file(&path);
+    }
+
+    // --- S12a: the rest of the keyboard map (Ctrl+A, Home/End, nudge, I/O, M, ?) ------------
+
+    #[test]
+    fn select_all_covers_the_whole_take() {
+        assert_eq!(select_all(0), None, "an empty take has nothing to select");
+        assert_eq!(
+            select_all(4_000),
+            Some(Selection {
+                start: 0,
+                end: 4_000
+            })
+        );
+
+        let (mut state, path) = edit_state(vec![0.2; 800], 8_000, "select-all");
+        state.selection = Some(Selection::new(100, 200, 800));
+        state.select_whole_take();
+        assert_eq!(state.selection, Some(Selection { start: 0, end: 800 }));
+        assert!(
+            state.selection_readout().is_some(),
+            "the toolbar readout appears"
+        );
+
+        // Through the real key: Rune sends Ctrl+A as `Key::Command('a')` on Windows.
+        state.selection = None;
+        let mut tx = Tx::default();
+        let command = rune::Mods {
+            ctrl: true,
+            cmd: true,
+            ..Default::default()
+        };
+        assert!(on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Command('a'),
+                mods: command
+            },
+            &mut tx
+        ));
+        assert_eq!(state.selection, Some(Selection { start: 0, end: 800 }));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn home_and_end_move_the_playhead_and_clear_the_selection() {
+        let (mut state, path) = edit_state(vec![0.1; 800], 8_000, "home-end");
+        let mut tx = Tx::default();
+
+        state.selection = Some(Selection::new(100, 200, 800));
+        state.seek_frames(120);
+        assert!(on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Home,
+                mods: Default::default()
+            },
+            &mut tx
+        ));
+        assert_eq!(state.position_frames(), 0, "Home is the start");
+        assert!(state.selection.is_none(), "Home clears the selection");
+
+        state.selection = Some(Selection::new(100, 200, 800));
+        state.seek_frames(120);
+        assert!(on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::End,
+                mods: Default::default()
+            },
+            &mut tx
+        ));
+        assert_eq!(state.position_frames(), 800, "End is the last frame");
+        assert!(state.selection.is_none(), "End clears the selection");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn nudge_steps_ten_ms_or_one_second_and_clamps_at_both_ends() {
+        assert_eq!(nudge_step_frames(48_000, false), 480, "10 ms at 48 kHz");
+        assert_eq!(nudge_step_frames(48_000, true), 48_000, "1 s at 48 kHz");
+        assert_eq!(nudge_step_frames(44_100, false), 441, "rounded, never zero");
+        assert_eq!(nudge_step_frames(0, false), 0, "no take, no step");
+
+        assert_eq!(nudge_position(1_000, true, 480, 10_000), 1_480);
+        assert_eq!(nudge_position(1_000, false, 480, 10_000), 520);
+        assert_eq!(
+            nudge_position(0, false, 480, 10_000),
+            0,
+            "clamped at the start"
+        );
+        assert_eq!(
+            nudge_position(9_800, true, 480, 10_000),
+            10_000,
+            "clamped at the end"
+        );
+        assert_eq!(nudge_position(10_000, true, 480, 10_000), 10_000);
+
+        let (mut state, path) = edit_state(vec![0.1; 48_000], 48_000, "nudge");
+        let mut tx = Tx::default();
+        let selection = Selection::new(4_000, 8_000, 48_000);
+        state.selection = Some(selection);
+        state.seek_frames(24_000);
+
+        on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Right,
+                mods: Default::default(),
+            },
+            &mut tx,
+        );
+        assert_eq!(state.position_frames(), 24_480, "→ is 10 ms");
+        assert_eq!(
+            state.selection,
+            Some(selection),
+            "nudging keeps the selection"
+        );
+
+        on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Left,
+                mods: Default::default(),
+            },
+            &mut tx,
+        );
+        assert_eq!(state.position_frames(), 24_000);
+
+        let shift = rune::Mods {
+            shift: true,
+            ..Default::default()
+        };
+        on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Right,
+                mods: shift,
+            },
+            &mut tx,
+        );
+        assert_eq!(state.position_frames(), 48_000, "Shift+→ is 1 s, clamped");
+
+        on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Left,
+                mods: Default::default(),
+            },
+            &mut tx,
+        );
+        assert_eq!(state.position_frames(), 47_520);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn selection_in_and_out_keep_the_other_edge() {
+        // Only one edge set is an empty range, so the next key can complete it.
+        let only_in = selection_with_in(None, 100, 1_000);
+        assert_eq!(
+            only_in,
+            Selection {
+                start: 100,
+                end: 100
+            }
+        );
+        assert!(only_in.is_empty());
+
+        // In then out.
+        let both = selection_with_out(Some(only_in), 300, 1_000);
+        assert_eq!(
+            both,
+            Selection {
+                start: 100,
+                end: 300
+            }
+        );
+
+        // Out then in.
+        let only_out = selection_with_out(None, 300, 1_000);
+        assert!(only_out.is_empty());
+        assert_eq!(
+            selection_with_in(Some(only_out), 100, 1_000),
+            Selection {
+                start: 100,
+                end: 300
+            }
+        );
+
+        // Each key sets its own edge and keeps the other when it is on the right side.
+        let existing = Selection {
+            start: 100,
+            end: 400,
+        };
+        assert_eq!(
+            selection_with_in(Some(existing), 200, 1_000),
+            Selection {
+                start: 200,
+                end: 400
+            }
+        );
+        assert_eq!(
+            selection_with_out(Some(existing), 300, 1_000),
+            Selection {
+                start: 100,
+                end: 300
+            }
+        );
+
+        // An inverted pair collapses to an empty range at the playhead, never a panic.
+        assert_eq!(
+            selection_with_in(Some(existing), 500, 1_000),
+            Selection {
+                start: 500,
+                end: 500
+            }
+        );
+        assert_eq!(
+            selection_with_out(Some(existing), 50, 1_000),
+            Selection { start: 50, end: 50 }
+        );
+
+        // Clamped to the take.
+        assert_eq!(
+            selection_with_out(None, 5_000, 1_000),
+            Selection {
+                start: 1_000,
+                end: 1_000
+            }
+        );
+    }
+
+    #[test]
+    fn i_and_o_build_a_selection_at_the_playhead() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000], 8_000, "in-out");
+        let mut tx = Tx::default();
+        let i = KeyEvent {
+            key: Key::Text("i".into()),
+            mods: Default::default(),
+        };
+        let o = KeyEvent {
+            key: Key::Text("o".into()),
+            mods: Default::default(),
+        };
+
+        state.seek_frames(1_000);
+        assert!(on_key(&mut state, &i, &mut tx));
+        assert_eq!(
+            state.selection,
+            Some(Selection {
+                start: 1_000,
+                end: 1_000
+            })
+        );
+        assert!(
+            state.selection_readout().is_none(),
+            "one edge is not a readout yet"
+        );
+
+        state.seek_frames(3_000);
+        assert!(on_key(&mut state, &o, &mut tx));
+        assert_eq!(
+            state.selection,
+            Some(Selection {
+                start: 1_000,
+                end: 3_000
+            })
+        );
+        assert!(
+            state.selection_readout().is_some(),
+            "both edges show the readout"
+        );
+
+        // O before I builds the same range.
+        state.selection = None;
+        state.seek_frames(3_000);
+        on_key(&mut state, &o, &mut tx);
+        state.seek_frames(1_000);
+        on_key(&mut state, &i, &mut tx);
+        assert_eq!(
+            state.selection,
+            Some(Selection {
+                start: 1_000,
+                end: 3_000
+            })
+        );
+
+        // An inverted pair collapses instead of panicking: the playhead lands after the out.
+        state.seek_frames(4_000);
+        on_key(&mut state, &i, &mut tx);
+        assert_eq!(
+            state.selection,
+            Some(Selection {
+                start: 4_000,
+                end: 4_000
+            })
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn m_toggles_the_monitor_without_an_edit() {
+        let (mut state, path) = edit_state(vec![0.1; 800], 8_000, "mute");
+        let mut tx = Tx::default();
+        let rendered = rendered_samples(&state);
+        let edits = state.project_edits_len();
+        let m = KeyEvent {
+            key: Key::Text("m".into()),
+            mods: Default::default(),
+        };
+
+        assert!(!state.monitor_muted(), "the monitor starts on");
+        assert!(on_key(&mut state, &m, &mut tx));
+        assert!(state.monitor_muted(), "M mutes the monitor");
+        assert_eq!(
+            state.project_edits_len(),
+            edits,
+            "mute is not an undoable edit"
+        );
+        assert_eq!(
+            rendered_samples(&state),
+            rendered,
+            "mute never touches the rendered take or export"
+        );
+        on_key(&mut state, &m, &mut tx);
+        assert!(!state.monitor_muted(), "M unmutes again");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A fake output stream for the monitor wiring: records the gain it was last given.
+    #[derive(Default)]
+    struct RecordingMonitor {
+        muted: std::cell::Cell<Option<bool>>,
+    }
+
+    impl MonitorSink for RecordingMonitor {
+        fn set_monitor_muted(&self, muted: bool) {
+            self.muted.set(Some(muted));
+        }
+    }
+
+    #[test]
+    fn monitor_mute_survives_a_device_reopen_after_an_error() {
+        let (mut state, path) = edit_state(vec![0.1; 800], 8_000, "mute-reopen");
+        state.toggle_monitor();
+        assert!(state.monitor_muted(), "M mutes the monitor");
+
+        // The failed-open arm keeps the silent player and only records the error. The mute lives
+        // on the screen, not on the stream, so the error cannot clear it.
+        if let Ok(loaded) = &mut state.loaded {
+            loaded.device_error = Some("no output device".to_owned());
+        }
+        assert!(state.monitor_muted(), "a failed open keeps the mute");
+
+        // The next successful open applies the screen's mute to the fresh stream.
+        let reopened = RecordingMonitor::default();
+        attach_monitor(state.monitor_muted(), &reopened);
+        assert_eq!(
+            reopened.muted.get(),
+            Some(true),
+            "a stream reopened after an error starts muted"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_new_take_starts_with_the_monitor_audible() {
+        let (mut previous, previous_path) = edit_state(vec![0.1; 800], 8_000, "mute-old-take");
+        previous.toggle_monitor();
+        assert!(previous.monitor_muted());
+
+        // Opening another take builds a fresh screen; the mute must not follow it.
+        let (next, next_path) = edit_state(vec![0.1; 800], 8_000, "mute-new-take");
+        assert!(!next.monitor_muted(), "a new take resets the monitor mute");
+        let _ = std::fs::remove_file(&previous_path);
+        let _ = std::fs::remove_file(&next_path);
+    }
+
+    #[test]
+    fn question_mark_opens_the_sheet_and_escape_closes_it_first() {
+        let (mut state, path) = edit_state(vec![0.1; 800], 8_000, "shortcuts-key");
+        let mut tx = Tx::default();
+        let selection = Selection::new(100, 700, 800);
+        state.selection = Some(selection);
+
+        let question = KeyEvent {
+            key: Key::Text("?".into()),
+            mods: rune::Mods {
+                shift: true,
+                ..Default::default()
+            },
+        };
+        assert!(on_key(&mut state, &question, &mut tx));
+        assert!(state.shortcuts_shown(), "? opens the keyboard map");
+
+        // Nothing fires while the sheet is up: T would trim, ? must not toggle it closed.
+        assert!(on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Text("t".into()),
+                mods: Default::default()
+            },
+            &mut tx
+        ));
+        assert_eq!(
+            state.project_edits_len(),
+            0,
+            "T is ignored behind the sheet"
+        );
+        assert!(state.shortcuts_shown());
+        on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Text("?".into()),
+                mods: Default::default(),
+            },
+            &mut tx,
+        );
+        assert!(state.shortcuts_shown(), "? does not close the sheet");
+
+        // The first Esc closes the sheet and leaves the selection alone.
+        assert!(on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Escape,
+                mods: Default::default()
+            },
+            &mut tx
+        ));
+        assert!(!state.shortcuts_shown(), "Esc closes the sheet first");
+        assert_eq!(state.selection, Some(selection), "the selection survives");
+
+        // The next Esc is the canvas's clear-selection.
+        on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Escape,
+                mods: Default::default(),
+            },
+            &mut tx,
+        );
+        assert!(state.selection.is_none(), "then Esc clears the selection");
+
+        // The sheet's own open/close pair is the same state machine the X uses.
+        state.open_shortcuts();
+        assert!(state.shortcuts_shown());
+        state.close_shortcuts();
+        assert!(!state.shortcuts_shown());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_shortcut_sheet_lists_every_group_from_the_map() {
+        let titles: Vec<&str> = SHORTCUT_GROUPS.iter().map(|group| group.title).collect();
+        assert_eq!(titles, ["Record", "Edit", "Selection", "Transport"]);
+
+        let keys: Vec<&str> = SHORTCUT_GROUPS
+            .iter()
+            .flat_map(|group| group.rows.iter().map(|(keys, _)| *keys))
+            .collect();
+        for chord in ["Ctrl+A", "Home / End", "← / →", "I / O", "M", "?"] {
+            assert!(keys.contains(&chord), "the sheet lists {chord}");
+        }
+        assert!(
+            SHORTCUT_GROUPS.iter().all(|group| !group.rows.is_empty()),
+            "no empty group"
+        );
     }
 
     #[test]
