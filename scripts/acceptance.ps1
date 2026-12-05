@@ -355,6 +355,14 @@ function Find-TextLike {
     return $null
 }
 
+function Find-ElementNameLike {
+    param($Ctx, [string]$Pattern)
+    foreach ($element in (Get-AllElements $Ctx)) {
+        if ($element.Current.Name -match $Pattern) { return $element.Current.Name }
+    }
+    return $null
+}
+
 function Find-WindowByName {
     param($Ctx, [string]$Name)
     $windowType = [System.Windows.Automation.ControlType]::Window
@@ -916,6 +924,54 @@ function Test-CrashRecovery {
 }
 
 # ---------------------------------------------------------------------------------------------
+# 11. Responsive processing (CLN-08/10, D-18, 03 § Acceptance 11)
+# ---------------------------------------------------------------------------------------------
+
+function Test-ResponsiveProcessing {
+    $dirs = New-ScenarioDirs '11-responsive-processing'
+    $take = Join-Path $dirs.Recordings 'take-0001.wav'
+    Write-SpeechWav -Path $take -Seconds 120 -SampleRate 48000
+    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -AppArgs @('--open', "`"$take`"")
+
+    # Opening a take now runs on a D-18 worker too, so the Edit screen only appears once it lands.
+    $editReady = Wait-For {
+        ($null -ne (Find-ElementById $ctx 'edit-ruler')) -or
+        [bool](Find-Button $ctx 'Clean up audio' -Prefix)
+    } 40000
+    Assert-True $editReady 'the Edit screen (ruler / Clean up audio) did not appear within 40 s of opening the 120 s take'
+    $before = Get-TakeSeconds $ctx
+    Assert-True ($null -ne $before) 'the waveform ruler is missing after opening the 120 s take'
+    Assert-Near $before 120.0 0.5 'the long take duration'
+
+    Send-Keys $ctx 'c' -AfterMs 500
+    Assert-True ([bool](Wait-ForCleanupSheet $ctx)) 'the Cleanup sheet did not open'
+    Assert-True (Set-ToggleOn $ctx 'Noise removal') 'Noise removal did not turn on'
+    $apply = Find-Button $ctx 'Apply cleanup'
+    Assert-True ($null -ne $apply) 'the Cleanup sheet has no Apply cleanup button'
+    Assert-True ($apply.Current.IsEnabled) 'Apply cleanup stayed disabled after enabling Noise removal'
+
+    Invoke-ButtonByName $ctx 'Apply cleanup'
+    $applying = Wait-For { $null -ne (Find-ElementNameLike $ctx 'Applying') } 5000
+    Assert-True $applying 'the Applying… indicator did not appear within 5 s of Apply'
+
+    # The render is still on the worker: a blocked UI thread would stall this UIA round-trip.
+    Assert-True ($null -ne (Find-ElementNameLike $ctx 'Applying')) 'the Applying… indicator vanished before the UIA latency was measured'
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $null = Get-AllElements $ctx
+    $clock.Stop()
+    $uiaMs = $clock.ElapsedMilliseconds
+    Assert-True ($uiaMs -lt 2000) "the accessibility tree answered in $uiaMs ms (≥ 2000 ms: the UI thread is blocked during the render)"
+
+    $landed = Wait-For { [bool](Get-ToastMessages $ctx | Where-Object { $_ -like 'Cleanup applied*' }) } 180000
+    Assert-True $landed 'the Cleanup applied toast never appeared within 180 s'
+    $after = Get-TakeSeconds $ctx
+    Assert-Near $after 120.0 0.5 'the take length after cleanup (cleanup preserves length)'
+    Assert-True (-not $ctx.Process.HasExited) 'the app exited during the responsive-processing scenario'
+
+    "the sheet kept painting with Applying… while the 120 s cleanup rendered; the UIA tree answered in $uiaMs ms (< 2000 ms); Cleanup applied landed with the length still 120 s"
+}
+
+# ---------------------------------------------------------------------------------------------
 # Build, run, report
 # ---------------------------------------------------------------------------------------------
 
@@ -944,6 +1000,7 @@ Invoke-Scenario '7. Delete vs silence' { Test-DeleteVsSilence }
 Invoke-Scenario '8. Keyboard only' { Test-KeyboardOnly }
 Invoke-Scenario '9. Export failure' { Test-ExportFailure }
 Invoke-Scenario '10. Crash recovery' { Test-CrashRecovery }
+Invoke-Scenario '11. Responsive processing' { Test-ResponsiveProcessing }
 
 Stop-AuraProcesses
 

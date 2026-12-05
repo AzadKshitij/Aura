@@ -18,7 +18,7 @@ This is the implementation shape implied by the behavior spec. It is not a final
 | `aura-audio` | Output device, transport, preview cache, scheduling | Decode or write files |
 | `aura-record` | WASAPI capture (mic and loopback), levels, device events | Apply cleanup |
 | `aura-dsp` | Trim, fade, normalize, gain, de-hum, de-ess, loudness | Know about the UI |
-| `aura-ai` | Embedded noise model, strength mapping, resampling, model metadata | Block the audio callback; touch the network or the UI |
+| `aura-ai` | Denoise backend trait + model registry, embedded noise model, strength mapping, resampling, model metadata | Block the audio callback; touch the network or the UI |
 | `aura-io` | WAV/MP3/FLAC read and write, paths, recovery, export | Own playback |
 | `aura-wave` | Peak pyramids, waveform geometry, hit testing | Render widgets |
 

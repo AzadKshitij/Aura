@@ -5,6 +5,7 @@
 //! shell owns nothing about audio or drawing itself; it forwards to the screen's state.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rune::{Cx, El, KeyEvent, Tx};
 
@@ -12,6 +13,10 @@ use crate::autosave;
 use crate::edit;
 use crate::record;
 use crate::theme::initial_dark;
+
+/// How often the UI wakes while a take is opening on a worker, so the page repaints and the result
+/// is picked up promptly (D-18). Inside the 16–50 ms the objective allows.
+const OPENING_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Which screen is showing.
 enum Screen {
@@ -61,10 +66,7 @@ impl State {
     /// Show the Edit screen over the take just saved: read and render it on an `Opening` worker so
     /// the window never blocks (D-18).
     fn open_edit(&mut self, path: &Path) {
-        self.screen = Screen::Opening(Box::new(edit::Opening::begin(
-            path,
-            rune::is_headless(),
-        )));
+        self.screen = Screen::Opening(Box::new(edit::Opening::begin(path, rune::is_headless())));
     }
 
     /// Leave the take and start a fresh Record screen (the input reopens there).
@@ -151,14 +153,14 @@ impl record::Host for State {
     fn record_state(&self) -> Option<&record::State> {
         match &self.screen {
             Screen::Record(state) => Some(state),
-            Screen::Edit(_) => None,
+            Screen::Edit(_) | Screen::Opening(_) => None,
         }
     }
 
     fn record_state_mut(&mut self) -> Option<&mut record::State> {
         match &mut self.screen {
             Screen::Record(state) => Some(state),
-            Screen::Edit(_) => None,
+            Screen::Edit(_) | Screen::Opening(_) => None,
         }
     }
 }
@@ -167,14 +169,14 @@ impl edit::Host for State {
     fn edit_state(&self) -> Option<&edit::State> {
         match &self.screen {
             Screen::Edit(state) => Some(state),
-            Screen::Record(_) => None,
+            Screen::Record(_) | Screen::Opening(_) => None,
         }
     }
 
     fn edit_state_mut(&mut self) -> Option<&mut edit::State> {
         match &mut self.screen {
             Screen::Edit(state) => Some(state),
-            Screen::Record(_) => None,
+            Screen::Record(_) | Screen::Opening(_) => None,
         }
     }
 
@@ -185,9 +187,22 @@ impl edit::Host for State {
 
 /// Poll the active screen, then follow a take that just finished saving onto Edit.
 pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    // An opening take renders on a worker (D-18): keep painting and wake again until it lands.
+    let pending = match &mut state.screen {
+        Screen::Opening(opening) => Some(opening.poll()),
+        _ => None,
+    };
+    if let Some(result) = pending {
+        if state.install_opened(result) {
+            return true;
+        }
+        tx.wake_after(OPENING_POLL_INTERVAL);
+        return false;
+    }
     let changed = match &mut state.screen {
         Screen::Record(record) => record::poll(record, now, tx),
         Screen::Edit(edit) => edit::poll(edit, now, tx),
+        Screen::Opening(_) => false,
     };
     transition_if_saved(state);
     changed
@@ -195,9 +210,14 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 
 /// Route keys to the active screen, then follow a take that just saved or a request to Record.
 pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    // Nothing exists to act on while a take is still opening; keys are ignored (D-18).
+    if matches!(&state.screen, Screen::Opening(_)) {
+        return false;
+    }
     let handled = match &mut state.screen {
         Screen::Record(record) => record::on_key(record, event, tx),
         Screen::Edit(edit) => edit::on_key(edit, event, tx),
+        Screen::Opening(_) => false,
     };
     let leave = matches!(&state.screen, Screen::Edit(edit) if edit.leave_requested());
     if leave {
@@ -211,7 +231,7 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 fn transition_if_saved(state: &mut State) -> bool {
     let path = match &state.screen {
         Screen::Record(record) => record.saved_take().map(Path::to_path_buf),
-        Screen::Edit(_) => None,
+        Screen::Edit(_) | Screen::Opening(_) => None,
     };
     if let Some(path) = path {
         state.open_edit(&path);
@@ -226,6 +246,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     match &state.screen {
         Screen::Record(_) => record::view(state, cx),
         Screen::Edit(_) => edit::view(state, state.dark, cx),
+        Screen::Opening(opening) => {
+            let dark = state.dark.unwrap_or(cx.system_dark());
+            opening.view(Some(dark))
+        }
     }
 }
 
@@ -236,18 +260,13 @@ fn fallback_record(message: String) -> Screen {
     Screen::Record(Box::new(state))
 }
 
-/// Open the newest `.aura` in `dir` on Edit, or report why it cannot be opened.
+/// Start opening the newest `.aura` in `dir` (MOD-04), or `None` when the folder has no project.
 ///
-/// The project is fully loaded before the screen is built, so a corrupt file or a missing source
-/// WAV becomes the `Err` message the shell shows on Record. `Ok(None)` means the folder has no
-/// project and the app starts on Record as usual.
-fn reopen_most_recent(dir: &Path, silent: bool) -> Result<Option<Box<edit::State>>, String> {
-    let Some(path) = autosave::most_recent_project(dir) else {
-        return Ok(None);
-    };
-    edit::State::open_project(&path, silent)
-        .map(|state| Some(Box::new(state)))
-        .map_err(|error| format!("Could not reopen {}: {error}", path.display()))
+/// The cheap directory lookup runs here; the project is loaded and rendered on the opening worker,
+/// and a corrupt file or a missing source WAV becomes the `Err` the shell shows on Record.
+fn reopen_most_recent(dir: &Path, silent: bool) -> Option<edit::Opening> {
+    let path = autosave::most_recent_project(dir)?;
+    Some(edit::Opening::begin_reopen(&path, silent))
 }
 
 /// A `--open <path.wav>` (or `--open=<path.wav>`) argument.
@@ -323,9 +342,12 @@ mod tests {
         std::fs::write(dir.join("take-0001.aura"), b"not a project")
             .expect("write the corrupt project");
 
-        let error = reopen_most_recent(&dir, true)
-            .err()
-            .expect("the corrupt project must fail");
+        let mut opening = reopen_most_recent(&dir, true).expect("a project exists");
+        let error = match opening.settle() {
+            Some(Err(error)) => error,
+            Some(Ok(_)) => panic!("a corrupt project must not open Edit"),
+            None => panic!("the opening must settle"),
+        };
         assert!(error.contains("Could not reopen"), "real reason: {error}");
         let screen = fallback_record(error);
         match screen {
@@ -338,6 +360,7 @@ mod tests {
                 );
             }
             Screen::Edit(_) => panic!("a corrupt project must not open Edit"),
+            Screen::Opening(_) => panic!("the opening must settle first"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -364,9 +387,12 @@ mod tests {
             .save(&project_file, &take)
             .expect("save the project");
 
-        let state = reopen_most_recent(&dir, true)
-            .expect("the newest project loads")
-            .expect("a project exists");
+        let mut opening = reopen_most_recent(&dir, true).expect("a project exists");
+        let state = match opening.settle() {
+            Some(Ok(state)) => state,
+            Some(Err(error)) => panic!("the newest project must load: {error}"),
+            None => panic!("the opening must settle"),
+        };
         assert_eq!(state.file_name(), "take-0001.wav");
         assert_eq!(
             state.project_edits_len(),
@@ -395,9 +421,12 @@ mod tests {
             .expect("save the project");
         std::fs::remove_file(&take).expect("remove the source WAV");
 
-        let error = reopen_most_recent(&dir, true)
-            .err()
-            .expect("a missing source must fail, not panic");
+        let mut opening = reopen_most_recent(&dir, true).expect("a project exists");
+        let error = match opening.settle() {
+            Some(Err(error)) => error,
+            Some(Ok(_)) => panic!("a missing source must fail, not panic"),
+            None => panic!("the opening must settle"),
+        };
         assert!(error.contains("Could not reopen"), "real reason: {error}");
         let screen = fallback_record(error);
         match screen {
@@ -410,6 +439,33 @@ mod tests {
                 );
             }
             Screen::Edit(_) => panic!("a stale project must not open Edit"),
+            Screen::Opening(_) => panic!("the opening must settle first"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_project_falls_back_to_record_after_opening() {
+        // A `--open-project` file that cannot be read must land on Record with a notice (MOD-04),
+        // not a blank editor or a panic, once the opening worker reports its error.
+        let dir = test_dir("unreadable-project");
+        let missing = dir.join("take-0009.aura");
+        let mut state = State {
+            dark: None,
+            screen: Screen::Opening(Box::new(edit::Opening::begin_project(&missing, true))),
+        };
+
+        state.settle_open();
+
+        match state.screen {
+            Screen::Record(record) => assert!(
+                record
+                    .notice()
+                    .is_some_and(|notice| notice.contains("Could not open")),
+                "the notice explains the fallback"
+            ),
+            Screen::Edit(_) => panic!("an unreadable project must not open Edit"),
+            Screen::Opening(_) => panic!("the opening must settle first"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

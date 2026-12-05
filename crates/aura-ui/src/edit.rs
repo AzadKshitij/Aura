@@ -285,6 +285,9 @@ pub struct State {
     cleanup_divider: f32,
     /// The cleaned peaks for the current draft, memoized by settings + take version.
     cleanup_preview: RefCell<Option<CleanupPreview>>,
+    /// The preview key whose worker failed, so `maybe_start_preview` stops respawning it every
+    /// poll (CLN-12). Cleared when the settings/take change or the sheet reopens.
+    preview_failed: Option<CleanupPreviewKey>,
     /// Whether the Edit overflow menu is open (EXP-01).
     menu_open: bool,
     /// Whether the Export sheet is open (EXP-02).
@@ -984,6 +987,7 @@ impl State {
             cleanup_expanded: Some(CleanupPass::Noise),
             cleanup_divider: 0.5,
             cleanup_preview: RefCell::new(None),
+            preview_failed: None,
             menu_open: false,
             export_open: false,
             shortcuts_open: false,
@@ -1590,13 +1594,17 @@ impl State {
                         // The project moved underneath the render; discard the stale take.
                         self.cleanup_applying = false;
                     } else {
-                        self.install_rendered(take);
                         // CLN-11: replacing the existing Cleanup edit keeps exactly one operation.
+                        // Set the edit list first, then install: `install_rendered` adopts the
+                        // worker's take and records the cache key from this project, so
+                        // `Preview::is_stale` is false afterwards (D-18).
                         if let Ok(loaded) = &mut self.loaded {
                             loaded.project.set_cleanup(settings);
                         }
+                        self.install_rendered(take);
                         self.edit_version = self.edit_version.wrapping_add(1);
                         self.cleanup_preview.borrow_mut().take();
+                        self.preview_failed = None;
                         self.cleanup_open = false;
                         self.cleanup_applying = false;
                         self.cleanup_error = None;
@@ -1613,14 +1621,18 @@ impl State {
                     self.cleanup_applying = false;
                 }
             },
-            RenderKind::Preview { key } => {
-                if let Some(Ok(take)) = outcome {
+            RenderKind::Preview { key } => match outcome {
+                Some(Ok(take)) => {
                     *self.cleanup_preview.borrow_mut() = Some(CleanupPreview {
                         key,
                         peaks: Rc::new(take.peaks),
                     });
+                    self.preview_failed = None;
                 }
-            }
+                // A failed (or empty) preview is latched so `maybe_start_preview` stops
+                // respawning it every poll; the lane shows a caption instead (CLN-12).
+                Some(Err(_)) | None => self.preview_failed = Some(key),
+            },
         }
         true
     }
@@ -1641,6 +1653,10 @@ impl State {
         }
         let key = CleanupPreviewKey::new(settings, self.take_version);
         if self.cached_preview_matches(key) {
+            return;
+        }
+        if self.preview_failed == Some(key) {
+            // Already failed for this exact key; do not respawn on every poll (CLN-12).
             return;
         }
         let mut project = match &self.loaded {
@@ -1698,7 +1714,7 @@ impl State {
     /// The `On device` chip's text (CLN-02, D-17): the embedded model's name, version and size,
     /// e.g. `On device · RNNoise 0.5.2 · 85 KB`.
     pub fn model_chip_label() -> String {
-        let info = aura_ai::model_info();
+        let info = aura_ai::registry().default_model().info();
         let kb = info.size_bytes / 1024;
         format!("On device · {} {} · {} KB", info.name, info.version, kb)
     }
@@ -1838,9 +1854,16 @@ impl State {
         })
     }
 
-    /// Whether Apply may run now (CLN-10).
+    /// Whether Apply may run now (CLN-10). Disabled if nothing is on or changed, or while an edit
+    /// render (a `Refresh`) or another Apply owns the worker; a preview render never blocks Apply
+    /// (starting Apply supersedes it). Blocking a running `Refresh` keeps `loaded.rendered` from
+    /// going stale while Export looks startable.
     fn cleanup_can_apply(&self) -> bool {
-        cleanup_apply_enabled(self.cleanup_draft, self.applied_cleanup())
+        let blocked = self
+            .render_job
+            .as_ref()
+            .is_some_and(|job| matches!(job.kind, RenderKind::Refresh | RenderKind::Apply { .. }));
+        !blocked && cleanup_apply_enabled(self.cleanup_draft, self.applied_cleanup())
     }
 
     /// Open the sheet with the applied settings loaded (CLN-01, CLN-11). The first row opens so
@@ -1853,6 +1876,7 @@ impl State {
         self.cleanup_open = true;
         self.cleanup_applying = false;
         self.cleanup_error = None;
+        self.preview_failed = None;
         self.zoom_menu = false;
         self.menu_open = false;
         self.cleanup_draft = CleanupDraft::from_settings(self.applied_cleanup());
@@ -1897,6 +1921,14 @@ impl State {
         self.render_job
             .as_ref()
             .is_some_and(|job| matches!(job.kind, RenderKind::Preview { .. }))
+    }
+
+    /// Whether the preview for the current draft already failed, so the lane shows `Preview failed`
+    /// instead of silently retrying every poll (CLN-12, D-18).
+    fn preview_failed_for_current(&self) -> bool {
+        let settings = self.cleanup_draft.to_settings();
+        !settings.is_empty()
+            && self.preview_failed == Some(CleanupPreviewKey::new(settings, self.take_version))
     }
 
     /// Start the Cleanup apply on a worker over a clone of the project (CLN-10, D-18). The real
@@ -1953,6 +1985,7 @@ impl State {
         self.cleanup_open = false;
         self.cleanup_applying = false;
         self.cleanup_error = None;
+        self.preview_failed = None;
         self.show_toast("Cleanup removed".to_owned(), now + TOAST_SECS);
         self.schedule_refresh(AfterEdit::Keep);
     }
@@ -4636,8 +4669,16 @@ fn cleanup_preview<S: Host>(state: &State, t: &Theme) -> El {
         return lane;
     }
 
-    if state.preview_is_processing() && state.cleanup_preview_peaks().is_none() {
+    let caption = if state.preview_is_processing() && state.cleanup_preview_peaks().is_none() {
         // CLN-08, D-18: the cleaned side renders on a worker; the lane says so until it lands.
+        Some(("Processing…", t.text_muted))
+    } else if state.cleanup_preview_peaks().is_none() && state.preview_failed_for_current() {
+        // CLN-12: a failed preview is not retried every poll; say so instead.
+        Some(("Preview failed", t.error))
+    } else {
+        None
+    };
+    if let Some((caption, color)) = caption {
         lane = lane.child(
             row()
                 .absolute(space::SM, height - 26.0)
@@ -4645,12 +4686,12 @@ fn cleanup_preview<S: Host>(state: &State, t: &Theme) -> El {
                 .radius(radius::SM)
                 .fill(t.surface.alpha(0.75))
                 .role("status")
-                .label("Processing…")
+                .label(caption)
                 .child(
-                    text("Processing…")
+                    text(caption)
                         .nowrap()
                         .font(t.mono(12.0, 500.0))
-                        .color(t.text_muted),
+                        .color(color),
                 ),
         );
     }
@@ -6763,6 +6804,7 @@ mod tests {
         let started = Instant::now();
         let mut opening = Opening::begin(&path, true);
         let elapsed = started.elapsed();
+        eprintln!("Opening::begin returned in {elapsed:?}");
         assert!(
             elapsed < Duration::from_millis(50),
             "Opening::begin must not block the window; it took {elapsed:?}"
@@ -6830,7 +6872,9 @@ mod tests {
         let mut opening = Opening::begin(&path, true);
         let state = match opening.settle() {
             Some(Ok(state)) => state,
-            Some(Err(error)) => panic!("a missing take is an inline error, not a shell error: {error}"),
+            Some(Err(error)) => {
+                panic!("a missing take is an inline error, not a shell error: {error}")
+            }
             None => panic!("the opening must settle"),
         };
         let message = match &state.loaded {
@@ -7979,6 +8023,146 @@ mod tests {
     }
 
     #[test]
+    fn apply_is_disabled_while_a_render_is_pending() {
+        // A 90 s 48 kHz take, like the fast-poll test, so the refresh really is pending.
+        let samples: Vec<f32> = (0..48_000usize * 90)
+            .map(|index| (index as f32 * 0.013).sin() * 0.3)
+            .collect();
+        let (path, _wav) = write_test_take(samples, 48_000, "apply-gate");
+        let mut state = State::open(&path, true);
+        // A draft that differs from the (empty) applied settings, so the gate is what disables it.
+        state.cleanup_draft.noise_on = true;
+        // A usable export name, so `export_can_start`'s false is due to the pending render.
+        state.export_name = TextEdit::new("take".to_owned());
+        state.selection = None;
+
+        state
+            .apply_action(EditAction::Normalize)
+            .expect("normalize commits");
+        assert_eq!(
+            state.processing_label(),
+            Some("Processing…"),
+            "an edit render is pending"
+        );
+        assert!(
+            !state.cleanup_can_apply(),
+            "Apply is disabled while another render is pending (CLN-10)"
+        );
+        assert!(
+            !state.export_can_start(),
+            "Export waits for the pending render so it never encodes stale audio"
+        );
+
+        state.settle_render();
+        assert_eq!(state.processing_label(), None, "the render settled");
+        assert!(
+            state.export_can_start(),
+            "Export may start after the render"
+        );
+
+        // A fresh sheet starts with the applied settings (nothing on), then Noise is enabled.
+        state.open_cleanup();
+        assert!(!state.cleanup_can_apply(), "nothing on cannot apply");
+        state.cleanup_draft.noise_on = true;
+        assert!(
+            state.cleanup_can_apply(),
+            "Apply is enabled once no render is pending"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn apply_is_allowed_while_a_preview_is_pending() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000], 8_000, "apply-preview");
+        state.open_cleanup();
+        state.cleanup_draft.noise_on = true;
+
+        // One poll starts the before/after preview on a worker; it stays pending until finalized.
+        let mut tx = Tx::default();
+        let _ = poll(&mut state, 0.0, &mut tx);
+        assert!(
+            matches!(
+                state.render_job.as_ref().map(|job| &job.kind),
+                Some(RenderKind::Preview { .. })
+            ),
+            "a preview render is pending"
+        );
+        assert_eq!(
+            state.processing_label(),
+            None,
+            "previews show no toolbar label"
+        );
+
+        assert!(
+            state.cleanup_can_apply(),
+            "a disposable preview must not block Apply (starting Apply supersedes it)"
+        );
+
+        state.start_cleanup_apply(0.0);
+        state.settle_render();
+        assert!(
+            state.has_applied_cleanup(),
+            "the apply superseded the preview and committed"
+        );
+        assert!(!state.cleanup_open, "apply closes the sheet");
+        let cleanup_edits = state
+            .loaded
+            .as_ref()
+            .expect("take")
+            .project
+            .edits()
+            .iter()
+            .filter(|edit| matches!(edit, Edit::Cleanup { .. }))
+            .count();
+        assert_eq!(cleanup_edits, 1, "exactly one cleanup operation");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn preview_failure_is_latched_and_not_respawned() {
+        let (mut state, path) = edit_state(vec![0.1; 4_000], 8_000, "preview-fail");
+        state.open_cleanup();
+        state.cleanup_draft.noise_on = true;
+        let key = CleanupPreviewKey::new(state.cleanup_draft.to_settings(), state.take_version);
+
+        // Inject a finished preview job that failed, exactly as the worker would leave it.
+        let shared = Arc::new(RenderShared::new());
+        *shared.outcome.lock().unwrap() = Some(Err("model failed".to_owned()));
+        shared.finished.store(true, Ordering::Release);
+        state.render_generation = 11;
+        state.render_job = Some(RenderJob {
+            generation: 11,
+            shared,
+            started: 0.0,
+            kind: RenderKind::Preview { key },
+        });
+
+        let mut tx = Tx::default();
+        let _ = poll(&mut state, 0.0, &mut tx);
+        assert_eq!(state.preview_failed, Some(key), "the failure is latched");
+        assert!(
+            state.render_job.is_none(),
+            "a failed preview is not respawned immediately"
+        );
+        assert!(
+            state.preview_failed_for_current(),
+            "the lane shows the failure instead of a silent retry loop"
+        );
+
+        // A later poll must not respawn the same failed preview (CLN-12, no churn).
+        let _ = poll(&mut state, 0.1, &mut tx);
+        assert!(
+            state.render_job.is_none(),
+            "no unbounded retry loop for a failed preview"
+        );
+        assert!(state.preview_failed_for_current());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn finalize_adopts_the_worker_render_without_rendering_again() {
         let (mut state, path) = edit_state(vec![0.3; 8_000], 8_000, "adopt-render");
         let before = state.take_version;
@@ -7986,38 +8170,58 @@ mod tests {
         state
             .apply_action(EditAction::Normalize)
             .expect("normalize commits");
+
+        // Capture the worker's actual `Arc<Wav>` before the normal finalize installs it, so the
+        // assertions below can catch a second render inside `install_rendered`.
+        let worker_render = {
+            let job = state.render_job.as_ref().expect("a render is pending");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !job.shared.is_finished() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the render worker did not finish"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let outcome = job.shared.outcome.lock().unwrap();
+            let take = outcome
+                .as_ref()
+                .expect("the worker stored an outcome")
+                .as_ref()
+                .expect("the render succeeded");
+            Arc::clone(&take.rendered)
+        };
+
         state.settle_render();
         assert_eq!(state.processing_label(), None, "the render settled");
         assert!(state.take_version > before);
 
-        // Playback must hold the very same `Arc<Wav>` the worker rendered, not a fresh render:
-        // the sample buffer pointer is identical to the installed render's.
-        let (rendered_ptr, rendered_len) = {
+        let ptr = Arc::as_ptr(&worker_render);
+        {
             let loaded = state.loaded.as_ref().expect("take");
+            assert!(
+                Arc::ptr_eq(&worker_render, &loaded.rendered),
+                "Export keeps the worker's own render, not a re-render"
+            );
             let Playback::Silent(player) = &loaded.playback else {
                 panic!("a headless take stays on the silent player");
             };
             assert_eq!(
                 player.preview().samples().as_ptr(),
-                loaded.rendered.samples.as_ptr(),
-                "the player adopted the worker's render instead of re-rendering"
+                worker_render.samples.as_ptr(),
+                "playback adopted the worker's `Arc<Wav>` instead of re-rendering"
             );
-            assert_eq!(player.preview().frames(), loaded.rendered.frames());
-            (
-                loaded.rendered.samples.as_ptr(),
-                loaded.rendered.samples.len(),
-            )
-        };
+            assert_eq!(player.preview().frames(), worker_render.frames());
+        }
 
-        // A second settle finds nothing to install and leaves the render in place.
+        // A second settle finds nothing to install and leaves that render in place.
         state.settle_render();
         let loaded = state.loaded.as_ref().expect("take");
         assert_eq!(
-            loaded.rendered.samples.as_ptr(),
-            rendered_ptr,
+            Arc::as_ptr(&loaded.rendered),
+            ptr,
             "settling again did not swap the render"
         );
-        assert_eq!(loaded.rendered.samples.len(), rendered_len);
 
         let _ = std::fs::remove_file(&path);
     }

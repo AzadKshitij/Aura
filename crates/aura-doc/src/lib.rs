@@ -355,7 +355,7 @@ fn cleanup(samples: &mut [f32], channels: usize, sample_rate: u32, settings: &Cl
         // The app's noise path is the embedded model; aura-dsp stays the
         // DSP-only fallback and runs here with noise removal disabled.
         if let Some(db) = settings.noise_removal {
-            channel = aura_ai::denoise(&channel, sample_rate, db);
+            channel = aura_ai::registry().denoise(&channel, sample_rate, db);
         }
         let rest = CleanupSettings {
             noise_removal: None,

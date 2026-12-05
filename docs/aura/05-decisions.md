@@ -26,6 +26,8 @@ A decision is added here before it changes a requirement. Status values: **accep
 - **D-17 · First-run model install is dropped.** Accepted 2026-12-05. Because the weights are compiled into the binary, there is nothing to install and nothing to download: **D-11, FR-01, FR-02, the `Learn noise` action of CLN-04 and the `Install model` / `Models missing` states of CLN-12 are superseded.** The `On device` chip (CLN-02) instead shows the model name, version and size. CLN-12 still covers a processing failure with `Try again`. Cost: shipping a new model means shipping a new build.
 - **D-18 · Long renders run on workers.** Accepted 2026-12-05. Opening a take, re-rendering after any edit (trim, fade, normalize, delete, silence, clip gain, undo, redo), Cleanup Apply and the Cleanup preview all run off the UI thread. The UI thread only polls a shared job and keeps painting; it shows `Applying…` (CLN-10) or a processing line while work is pending, with `Cancel` where nothing has been committed. Cost: the drawn waveform can be one render behind a committed edit for its duration, and Export waits for a pending render before it starts.
 
+- **D-19 · Model backends are pluggable behind a registry.** Accepted 2026-12-05. `aura-ai` exposes a `DenoiseBackend` trait (name, version, size, sample-rate handling, mono f32 denoise) and a `ModelRegistry` that lists the available models and picks the default. The embedded RNNoise-class backend is the only implementation in v1. The Cleanup noise row renders through the registry and the `On device` chip reads its metadata from the same registry, so a second backend can be added without touching `aura-ui`. Cost: one trait-object indirection per denoise call; the registry is a compile-time list, not a plugin loader.
+
 ## Open questions
 
 1. **Ripple versus silence.** Is `Delete` ripple and `Backspace` silence the right pair? (D-07)
@@ -36,9 +38,11 @@ A decision is added here before it changes a requirement. Status values: **accep
 6. ~~**Model runtime.**~~ Answered by D-16: embedded RNNoise-class model in `aura-ai`.
 7. **Artboard height.** The export is 1440 × 1024; the design system says 900. Confirm the canonical frame.
 8. ~~**First-run visual.**~~ Dropped by D-17: there is no install step.
+9. **Future model backend.** Add an ONNX Runtime or OpenVINO backend for a DeepFilterNet-class model later, selected through the D-19 registry. Not in v1: no new dependency, no download path. Recommended default: keep the trait seam and decide after a benchmark.
 
 ## Change log
 
 - **2026-12-05** — Initial document set created from the interaction draft. Four screens exported; behavior specified; no code.
 - **2026-12-05** — D-15 added: window placement is not persisted; GLB-05's memory clause is dropped, its minimum size and narrow-width rules stay.
 - **2026-12-05** — D-16..D-18 added: embedded model denoiser replaces the gate; first-run install and `Learn noise` superseded; long renders move to workers with a processing state. CLN-02/04/10/12, FR-01/02, `04`, README status updated.
+- **2026-12-05** — D-19 added: model backends sit behind a trait and a registry so a later ONNX/OpenVINO model needs no UI change; open question 9 records that future backend.

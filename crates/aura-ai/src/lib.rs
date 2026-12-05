@@ -6,6 +6,20 @@
 //! pure-Rust [`nnnoiseless`] crate. The model weights are embedded in the binary
 //! (about 85 KB), so there is no install step and no network at any time.
 //!
+//! # Backends and the registry (D-19)
+//!
+//! A denoise model is any type implementing [`DenoiseBackend`]: it reports its
+//! [`ModelInfo`] and processes mono audio. Models are reached through a
+//! [`ModelRegistry`], which lists the available backends, names one default, and
+//! exposes that default's metadata and processing. Callers (the document layer
+//! and the UI) never name a backend type: they ask [`registry`] for the default
+//! model. The embedded RNNoise backend, [`RnNoiseBackend`], is the only
+//! implementation today and is installed by [`registry`]. A future
+//! ONNX/OpenVINO DeepFilterNet-class backend is added here, as a new
+//! [`DenoiseBackend`] registered in [`registry`], not in the UI (D-19, open
+//! question 9). The free [`model_info`], [`is_available`] and [`denoise`]
+//! functions remain thin delegates to the registry for existing callers.
+//!
 //! ## Amount
 //!
 //! The cleanup row's amount is in dB, `-6` (mild) to `-30` (strong), default
@@ -67,6 +81,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::OnceLock;
+
 use nnnoiseless::DenoiseState;
 
 /// Default noise-removal amount, matching CLN-04 and `aura_dsp`.
@@ -113,19 +129,133 @@ pub struct ModelInfo {
     pub sample_rate: u32,
 }
 
-/// Metadata for the embedded denoiser.
+/// One denoise model implementation (D-19).
+///
+/// The UI and the document layer reach models through the registry, never by
+/// naming a backend type: [`ModelRegistry`] wraps values of this trait, so a
+/// future backend slots in without touching callers.
+pub trait DenoiseBackend: Send + Sync {
+    /// Metadata shown in the UI's "On device" chip (CLN-02).
+    fn info(&self) -> ModelInfo;
+    /// Remove steady broadband noise from mono `f32` samples. The contract
+    /// matches [`denoise`]: length preserved, finite, deterministic, silence
+    /// stays silence, and `reduction_db` clamped to `-30..=-6`.
+    fn denoise(&self, input: &[f32], sample_rate: u32, reduction_db: f32) -> Vec<f32>;
+}
+
+/// The embedded RNNoise backend: the only [`DenoiseBackend`] today (D-19).
+///
+/// It delegates to the same pipeline the free [`denoise`] function used before
+/// the registry, so behaviour is unchanged.
+pub struct RnNoiseBackend;
+
+impl DenoiseBackend for RnNoiseBackend {
+    fn info(&self) -> ModelInfo {
+        embedded_info()
+    }
+
+    fn denoise(&self, input: &[f32], sample_rate: u32, reduction_db: f32) -> Vec<f32> {
+        embedded_denoise(input, sample_rate, reduction_db)
+    }
+}
+
+/// The embedded backend, registered by [`registry`].
+static EMBEDDED: RnNoiseBackend = RnNoiseBackend;
+
+/// The ordered set of available denoise backends and which one is the default
+/// (D-19).
+///
+/// The list is fixed at construction; a backend is a `&'static` value so the
+/// registry can live in a [`OnceLock`] without allocation churn. The default is
+/// the first backend unless [`with_default`](Self::with_default) selects another.
+pub struct ModelRegistry {
+    backends: Vec<&'static dyn DenoiseBackend>,
+    default: usize,
+}
+
+impl ModelRegistry {
+    /// Build a registry from `backends`; the first is the default.
+    ///
+    /// An empty registry is allowed here but [`default_model`](Self::default_model)
+    /// and the delegating helpers panic on it; use [`with_default`](Self::with_default)
+    /// to reject a bad index up front.
+    pub fn new(backends: Vec<&'static dyn DenoiseBackend>) -> Self {
+        Self {
+            backends,
+            default: 0,
+        }
+    }
+
+    /// Build a registry whose default is `backends[index]`.
+    ///
+    /// Returns `None` when `index` is out of range, so a caller-supplied default
+    /// never turns into a panic.
+    pub fn with_default(backends: Vec<&'static dyn DenoiseBackend>, index: usize) -> Option<Self> {
+        if index < backends.len() {
+            Some(Self {
+                backends,
+                default: index,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// The available backends, in registration order.
+    pub fn models(&self) -> &[&'static dyn DenoiseBackend] {
+        &self.backends
+    }
+
+    /// The default backend. Panics only if the registry is empty.
+    pub fn default_model(&self) -> &'static dyn DenoiseBackend {
+        self.backends[self.default]
+    }
+
+    /// Metadata for the default backend.
+    pub fn info(&self) -> ModelInfo {
+        self.default_model().info()
+    }
+
+    /// Denoise with the default backend.
+    pub fn denoise(&self, input: &[f32], sample_rate: u32, reduction_db: f32) -> Vec<f32> {
+        self.default_model()
+            .denoise(input, sample_rate, reduction_db)
+    }
+
+    /// Whether any backend is available (the registry is non-empty).
+    pub fn is_available(&self) -> bool {
+        !self.backends.is_empty()
+    }
+}
+
+/// The process-wide registry: exactly the embedded RNNoise backend (D-19).
+///
+/// A future ONNX/OpenVINO DeepFilterNet-class model is added here by listing a
+/// new [`DenoiseBackend`]; nothing in the UI or document layer changes.
+pub fn registry() -> &'static ModelRegistry {
+    static REGISTRY: OnceLock<ModelRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| ModelRegistry::new(vec![&EMBEDDED]))
+}
+
+/// Metadata for the default model, currently the embedded denoiser.
 pub fn model_info() -> ModelInfo {
+    registry().info()
+}
+
+/// Whether a denoiser is available. `true` while the embedded weights are
+/// compiled in, which they always are.
+pub fn is_available() -> bool {
+    registry().is_available()
+}
+
+/// Metadata for the embedded denoiser.
+fn embedded_info() -> ModelInfo {
     ModelInfo {
         name: "RNNoise",
         version: "0.5.2",
         size_bytes: MODEL_SIZE_BYTES,
         sample_rate: MODEL_SAMPLE_RATE,
     }
-}
-
-/// Whether the denoiser is available. Always `true`: the weights are compiled in.
-pub fn is_available() -> bool {
-    true
 }
 
 /// Map a cleanup amount in dB to a model strength in `0.25..=1.0`.
@@ -139,8 +269,8 @@ pub fn strength_from_db(reduction_db: f32) -> f32 {
     MIN_STRENGTH + t * (MAX_STRENGTH - MIN_STRENGTH)
 }
 
-/// Remove steady broadband noise from mono `f32` samples with the embedded
-/// RNNoise model (CLN-04, D-16).
+/// Remove steady broadband noise from mono `f32` samples with the default model
+/// from [`registry`], currently the embedded RNNoise model (CLN-04, D-16).
 ///
 /// * `input` — mono samples, any length (empty returns empty).
 /// * `sample_rate` — the caller's rate; 0 returns the input unchanged.
@@ -151,6 +281,12 @@ pub fn strength_from_db(reduction_db: f32) -> f32 {
 /// same input are bit-identical (a fresh model state each call). Pure silence
 /// stays bit-exact silence.
 pub fn denoise(input: &[f32], sample_rate: u32, reduction_db: f32) -> Vec<f32> {
+    registry().denoise(input, sample_rate, reduction_db)
+}
+
+/// The embedded RNNoise pipeline behind [`RnNoiseBackend`]. Kept private so the
+/// only way to run a model is the trait object exposed by the registry.
+fn embedded_denoise(input: &[f32], sample_rate: u32, reduction_db: f32) -> Vec<f32> {
     if input.is_empty() {
         return Vec::new();
     }

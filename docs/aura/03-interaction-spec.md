@@ -84,7 +84,7 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 ## Clean
 
 - **CLN-01 Open and close.** The sheet is 360 px, slides in over 220 ms, dims the canvas 8%, and traps focus. Close with X (add it), `Esc`, or click-outside. Pending changes revert because `Apply` is explicit.
-- **CLN-02 Header.** "Cleanup" and the `On device` chip. The chip reads the model name, version and size (embedded, so there is no install step; D-16, D-17), e.g. `On device · RNNoise 0.5.2 · 85 KB`.
+- **CLN-02 Header.** "Cleanup" and the `On device` chip. The chip reads the model name, version and size from the model registry (embedded, so there is no install step; D-16, D-17, D-19), e.g. `On device · RNNoise 0.5.2 · 85 KB`.
 - **CLN-03 Rows.** Noise removal, De-hum, De-ess, Loudness. The toggle turns a pass on or off; off dims the row to 60% and shows “Off”. Click the row body to expand; one at a time.
 - **CLN-04 Noise removal.** Amount -6 to -30 dB (default -18), mapped monotonically to model strength (D-16). The noise row runs the embedded model end to end. `Reset` restores -18. `Learn noise` is superseded (D-17): the model estimates the noise itself, so there is no profile step.
 - **CLN-05 De-hum.** Auto / 50 / 60 Hz, harmonics 2/3/4 (default 3), amount. Auto reads the first 2 s.
@@ -92,7 +92,7 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 - **CLN-07 Loudness.** −14 / −16 / −23 LUFS / Off, true peak −1.0 dBTP. Marked “Matches Export”; one value in two places.
 - **CLN-08 Preview.** `Preview 3 s` plays from the playhead. With a selection it becomes `Preview selection`, capped at 10 s. While playing it becomes `Stop` with a 1 px progress line under the header; `Space` toggles. The cleaned before/after is rendered on a worker (D-18): the preview shows a processing line until it is ready, then it is cached. First render after a change targets about 200 ms.
 - **CLN-09 Before/after.** With any pass on, Original is a 30% ghost and Cleaned is ink, split by a 24 px divider. Drag it; labels snap to 0/100; double-click resets 50%. Position is per session and not saved.
-- **CLN-10 Apply.** Disabled if nothing is on or changed, or while another render is pending. Apply starts the render on a worker (D-18): the sheet shows `Applying…` with an indeterminate progress line and `Cancel` when it takes longer than 300 ms, keeps painting, then closes and toasts “Cleanup applied · Undo” when the new waveform is ready. `Cancel` discards the pending change.
+- **CLN-10 Apply.** Disabled if nothing is on or changed, or while an edit render or another Apply is pending (a preview render never blocks Apply; starting Apply supersedes it). Apply starts the render on a worker (D-18): the sheet shows `Applying…` with an indeterminate progress line and `Cancel` when it takes longer than 300 ms, keeps painting, then closes and toasts “Cleanup applied · Undo” when the new waveform is ready. `Cancel` discards the pending change.
 - **CLN-11 Reapply.** Reopening shows `Applied` and edits the same cleanup operation; it never stacks a second one. `Remove cleanup` is available when applied.
 - **CLN-12 Errors.** The model is embedded (D-17), so there is no missing-model state and no `Install model`; the AI row is always available. A processing failure shows inline with `Try again`.
 
