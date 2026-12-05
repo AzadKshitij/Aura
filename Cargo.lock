@@ -410,6 +410,10 @@ dependencies = [
 [[package]]
 name = "aura-audio"
 version = "0.0.1"
+dependencies = [
+ "aura-doc",
+ "aura-io",
+]
 
 [[package]]
 name = "aura-doc"

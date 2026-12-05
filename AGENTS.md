@@ -27,6 +27,7 @@ Start at `docs/aura/README.md`. Read only the document your task needs, not all 
 - Use the grep/read/glob tools rather than shell commands to search files.
 - No cloud or network dependencies at runtime.
 - After every two landed slices, launch the app (`cargo run -p aura-app`) and confirm it still opens before starting the next slice.
+- If a model or provider hits a usage limit or is unavailable, switch to the next best available model and continue; never stall the work waiting on one model.
 
 ## Build
 
