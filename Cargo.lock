@@ -414,6 +414,9 @@ version = "0.0.1"
 [[package]]
 name = "aura-doc"
 version = "0.0.1"
+dependencies = [
+ "aura-io",
+]
 
 [[package]]
 name = "aura-dsp"

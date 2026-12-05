@@ -1,3 +1,704 @@
-//! Aura document model: project, take metadata, edit list, undo, autosave.
+//! Aura document model: project, immutable source, ordered edit list, undo/redo.
+//!
+//! The take (`aura_io::Wav`) is never mutated. [`Project::render`] clones the
+//! source and applies the edit list in order to produce the current audio.
+//!
+//! ## Ranges
+//!
+//! Every range is a half-open frame range, `start..end` (end exclusive), measured
+//! in frames of the buffer **as it exists when that edit runs** — that is, after
+//! all earlier edits. [`Project::render`] clamps each range to the current frame
+//! count:
+//!
+//! - A range that starts at or past the end, or whose end is before its start
+//!   (inverted), collapses to an empty range and the edit is a **no-op**.
+//! - An empty range (`start == end`) is a **no-op**.
+//! - Deleting the whole take leaves an **empty take** (zero frames, same sample
+//!   rate and channel count), never a panic.
+//!
+//! An empty source is legal: every edit is a no-op and [`Project::render`]
+//! returns an empty take.
 
 #![forbid(unsafe_code)]
+
+use aura_io::Wav;
+
+/// The most committed states undo can step back through (MOD-05, EDT-28).
+pub const UNDO_LIMIT: usize = 100;
+
+/// A half-open frame range, `start..end`, with `end` exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Range {
+    /// First frame in the range.
+    pub start: usize,
+    /// Frame one past the last frame in the range.
+    pub end: usize,
+}
+
+impl Range {
+    /// Create a range from `start` to `end` (end exclusive).
+    pub const fn new(start: usize, end: usize) -> Self {
+        Self { start, end }
+    }
+
+    /// Number of frames covered, saturating at zero for inverted ranges.
+    pub const fn len(&self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+
+    /// Whether the range covers no frames.
+    pub const fn is_empty(&self) -> bool {
+        self.end <= self.start
+    }
+}
+
+/// One entry in the ordered edit list.
+///
+/// All values are self-contained: applying an edit never reads outside the
+/// buffer it is given. Ranges are clamped as documented at the crate root.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Edit {
+    /// Scale the samples in `range` by `db` decibels (`20·log10`).
+    ///
+    /// `db` is applied as a linear factor `10^(db/20)`. The result is not
+    /// clipped; `0.0` dB is the identity.
+    Gain { range: Range, db: f32 },
+    /// Linear fade from silence to full gain across `range`.
+    ///
+    /// For a range of `N > 1` frames, frame `i` is multiplied by `i / (N - 1)`,
+    /// so the first frame is silent and the last is unchanged. The midpoint of
+    /// an odd-length range is exactly `0.5`. A single-frame range is left at
+    /// full gain.
+    FadeIn { range: Range },
+    /// Linear fade from full gain to silence across `range`.
+    ///
+    /// For a range of `N > 1` frames, frame `i` is multiplied by
+    /// `1 - i / (N - 1)`, so the first frame is unchanged and the last is
+    /// silent. The midpoint of an odd-length range is exactly `0.5`. A
+    /// single-frame range is silenced.
+    FadeOut { range: Range },
+    /// Scale `range` so its absolute peak equals `target`, a linear amplitude.
+    ///
+    /// `target` is clamped to be non-negative. A silent range has no peak to
+    /// scale and is a no-op, so no division by zero occurs.
+    Normalize { range: Range, target: f32 },
+    /// Replace `range` with silence (zero samples), keeping its length.
+    Silence { range: Range },
+    /// Remove `range` and ripple: later audio moves left to close the gap.
+    Delete { range: Range },
+}
+
+/// The in-memory project: source take, edit list, and undo/redo history.
+///
+/// Undo and redo store edit-list snapshots; audio is never copied into history.
+#[derive(Debug, Clone)]
+pub struct Project {
+    source: Wav,
+    edits: Vec<Edit>,
+    undo: Vec<Vec<Edit>>,
+    redo: Vec<Vec<Edit>>,
+}
+
+impl Project {
+    /// Create a project over `source`, with an empty edit list and history.
+    pub fn new(source: Wav) -> Self {
+        Self {
+            source,
+            edits: Vec::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+
+    /// The immutable source take.
+    pub fn source(&self) -> &Wav {
+        &self.source
+    }
+
+    /// Sample rate of the take, in Hz.
+    pub fn sample_rate(&self) -> u32 {
+        self.source.sample_rate
+    }
+
+    /// Channel count of the take.
+    pub fn channels(&self) -> u16 {
+        self.source.channels
+    }
+
+    /// The ordered edit list.
+    pub fn edits(&self) -> &[Edit] {
+        &self.edits
+    }
+
+    /// Commit `edit`, saving the previous list for undo and clearing redo.
+    pub fn push(&mut self, edit: Edit) {
+        if self.undo.len() == UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.undo.push(self.edits.clone());
+        self.edits.push(edit);
+        self.redo.clear();
+    }
+
+    /// Whether there is a state to undo.
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// Whether there is a state to redo.
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Step back one committed state. Returns `false` (a no-op) when empty.
+    pub fn undo(&mut self) -> bool {
+        let Some(previous) = self.undo.pop() else {
+            return false;
+        };
+        let current = std::mem::replace(&mut self.edits, previous);
+        self.redo.push(current);
+        true
+    }
+
+    /// Step forward one undone state. Returns `false` (a no-op) when empty.
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        let current = std::mem::replace(&mut self.edits, next);
+        self.undo.push(current);
+        true
+    }
+
+    /// Render the current audio by applying the edit list to a copy of the source.
+    pub fn render(&self) -> Wav {
+        let channels = usize::from(self.source.channels);
+        let mut samples = self.source.samples.clone();
+        for edit in &self.edits {
+            apply(edit, &mut samples, channels);
+        }
+        Wav {
+            sample_rate: self.source.sample_rate,
+            channels: self.source.channels,
+            samples,
+        }
+    }
+}
+
+/// Clamp a range to `frames`; an inverted or out-of-bounds range becomes empty.
+fn clamp(range: Range, frames: usize) -> Range {
+    let start = range.start.min(frames);
+    let end = range.end.min(frames);
+    if end <= start {
+        Range::new(start, start)
+    } else {
+        Range::new(start, end)
+    }
+}
+
+/// Apply one edit to an interleaved sample buffer.
+fn apply(edit: &Edit, samples: &mut Vec<f32>, channels: usize) {
+    if channels == 0 {
+        return;
+    }
+    let frames = samples.len() / channels;
+    match *edit {
+        Edit::Gain { range, db } => {
+            let r = clamp(range, frames);
+            let factor = 10.0_f32.powf(db / 20.0);
+            for frame in r.start..r.end {
+                let base = frame * channels;
+                for sample in &mut samples[base..base + channels] {
+                    *sample *= factor;
+                }
+            }
+        }
+        Edit::FadeIn { range } => fade(samples, channels, range, frames, true),
+        Edit::FadeOut { range } => fade(samples, channels, range, frames, false),
+        Edit::Normalize { range, target } => {
+            normalize(samples, channels, range, frames, target);
+        }
+        Edit::Silence { range } => {
+            let r = clamp(range, frames);
+            for frame in r.start..r.end {
+                let base = frame * channels;
+                samples[base..base + channels].fill(0.0);
+            }
+        }
+        Edit::Delete { range } => {
+            let r = clamp(range, frames);
+            if !r.is_empty() {
+                samples.drain(r.start * channels..r.end * channels);
+            }
+        }
+    }
+}
+
+/// Apply a linear fade across `range`.
+fn fade(samples: &mut [f32], channels: usize, range: Range, frames: usize, fade_in: bool) {
+    let r = clamp(range, frames);
+    let len = r.end - r.start;
+    if len == 0 {
+        return;
+    }
+    for offset in 0..len {
+        // A single frame has no span to interpolate; fade-in keeps it at full
+        // gain, fade-out silences it.
+        let t = if len == 1 {
+            1.0
+        } else {
+            offset as f32 / (len - 1) as f32
+        };
+        let gain = if fade_in { t } else { 1.0 - t };
+        let base = (r.start + offset) * channels;
+        for sample in &mut samples[base..base + channels] {
+            *sample *= gain;
+        }
+    }
+}
+
+/// Scale `range` so its absolute peak equals `target`; silence is a no-op.
+fn normalize(samples: &mut [f32], channels: usize, range: Range, frames: usize, target: f32) {
+    let r = clamp(range, frames);
+    if r.is_empty() {
+        return;
+    }
+    let mut peak = 0.0_f32;
+    for frame in r.start..r.end {
+        let base = frame * channels;
+        for &sample in &samples[base..base + channels] {
+            peak = peak.max(sample.abs());
+        }
+    }
+    if peak <= 0.0 {
+        return;
+    }
+    let gain = target.max(0.0) / peak;
+    for frame in r.start..r.end {
+        let base = frame * channels;
+        for sample in &mut samples[base..base + channels] {
+            *sample *= gain;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mono(samples: &[f32]) -> Project {
+        Project::new(Wav {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: samples.to_vec(),
+        })
+    }
+
+    fn rendered(project: &Project) -> Vec<f32> {
+        project.render().samples
+    }
+
+    fn assert_close(actual: f32, expected: f32, tolerance: f32) {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "expected {expected}, got {actual} (tolerance {tolerance})"
+        );
+    }
+
+    #[test]
+    fn gain_scales_uniformly() {
+        let source = [0.1, -0.2, 0.3, -0.4];
+        let mut project = mono(&source);
+        project.push(Edit::Gain {
+            range: Range::new(0, 4),
+            db: 3.0,
+        });
+        let factor = 10.0_f32.powf(3.0 / 20.0);
+        let out = rendered(&project);
+        for (actual, original) in out.iter().zip(source.iter()) {
+            assert_close(*actual, original * factor, 1e-6);
+        }
+    }
+
+    #[test]
+    fn gain_six_db_is_about_double() {
+        let mut project = mono(&[0.25]);
+        project.push(Edit::Gain {
+            range: Range::new(0, 1),
+            db: 6.0,
+        });
+        let out = rendered(&project);
+        // 6 dB is 1.99526×; within 1% of doubling.
+        assert_close(out[0], 0.5, 0.005);
+    }
+
+    #[test]
+    fn gain_zero_db_is_identity() {
+        let source = [0.1, -0.2, 0.3, -0.4];
+        let mut project = mono(&source);
+        project.push(Edit::Gain {
+            range: Range::new(0, 4),
+            db: 0.0,
+        });
+        assert_eq!(rendered(&project), source);
+    }
+
+    #[test]
+    fn fade_in_endpoints_and_midpoint() {
+        let mut project = mono(&[1.0; 5]);
+        project.push(Edit::FadeIn {
+            range: Range::new(0, 5),
+        });
+        let out = rendered(&project);
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[4], 1.0);
+        assert_close(out[2], 0.5, 1e-6);
+        for (index, expected) in [0.0, 0.25, 0.5, 0.75, 1.0].iter().enumerate() {
+            assert_close(out[index], *expected, 1e-6);
+        }
+    }
+
+    #[test]
+    fn fade_out_endpoints_and_midpoint() {
+        let mut project = mono(&[1.0; 5]);
+        project.push(Edit::FadeOut {
+            range: Range::new(0, 5),
+        });
+        let out = rendered(&project);
+        assert_eq!(out[0], 1.0);
+        assert_eq!(out[4], 0.0);
+        assert_close(out[2], 0.5, 1e-6);
+        for (index, expected) in [1.0, 0.75, 0.5, 0.25, 0.0].iter().enumerate() {
+            assert_close(out[index], *expected, 1e-6);
+        }
+    }
+
+    #[test]
+    fn fade_is_monotonic() {
+        let mut fade_in = mono(&[1.0; 8]);
+        fade_in.push(Edit::FadeIn {
+            range: Range::new(0, 8),
+        });
+        let out = rendered(&fade_in);
+        assert!(out.windows(2).all(|pair| pair[0] <= pair[1]));
+
+        let mut fade_out = mono(&[1.0; 8]);
+        fade_out.push(Edit::FadeOut {
+            range: Range::new(0, 8),
+        });
+        let out = rendered(&fade_out);
+        assert!(out.windows(2).all(|pair| pair[0] >= pair[1]));
+    }
+
+    #[test]
+    fn normalize_peak_reaches_target() {
+        let mut project = mono(&[0.2, -0.5, 0.1]);
+        project.push(Edit::Normalize {
+            range: Range::new(0, 3),
+            target: 0.8,
+        });
+        let out = rendered(&project);
+        let peak = out
+            .iter()
+            .fold(0.0_f32, |max, sample| max.max(sample.abs()));
+        assert_close(peak, 0.8, 1e-6);
+        assert_close(out[0], 0.32, 1e-6);
+        assert_close(out[1], -0.8, 1e-6);
+        assert_close(out[2], 0.16, 1e-6);
+    }
+
+    #[test]
+    fn normalize_silence_stays_silent() {
+        let mut project = mono(&[0.0, 0.0, 0.0]);
+        project.push(Edit::Normalize {
+            range: Range::new(0, 3),
+            target: 0.8,
+        });
+        let out = rendered(&project);
+        assert!(out.iter().all(|sample| *sample == 0.0));
+        assert!(out.iter().all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    fn silence_zeroes_range_only() {
+        let mut project = mono(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+        project.push(Edit::Silence {
+            range: Range::new(1, 3),
+        });
+        assert_eq!(rendered(&project), [1.0, 0.0, 0.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn delete_ripples_later_audio() {
+        let mut project = mono(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+        project.push(Edit::Delete {
+            range: Range::new(1, 3),
+        });
+        assert_eq!(rendered(&project), [1.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn delete_at_both_ends() {
+        let mut front = mono(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+        front.push(Edit::Delete {
+            range: Range::new(0, 2),
+        });
+        assert_eq!(rendered(&front), [3.0, 4.0, 5.0]);
+
+        let mut back = mono(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+        back.push(Edit::Delete {
+            range: Range::new(3, 5),
+        });
+        assert_eq!(rendered(&back), [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn delete_everything_leaves_empty_take() {
+        let mut project = mono(&[1.0, 2.0, 3.0]);
+        project.push(Edit::Delete {
+            range: Range::new(0, 3),
+        });
+        let out = project.render();
+        assert!(out.samples.is_empty());
+        assert_eq!(out.sample_rate, 48_000);
+        assert_eq!(out.channels, 1);
+    }
+
+    #[test]
+    fn edit_order_matters() {
+        let source = [0.1, -0.2, 0.3];
+
+        // Normalize then gain: the gain lifts the normalized peak above target.
+        let mut gain_last = mono(&source);
+        gain_last.push(Edit::Normalize {
+            range: Range::new(0, 3),
+            target: 0.5,
+        });
+        gain_last.push(Edit::Gain {
+            range: Range::new(0, 3),
+            db: 6.0,
+        });
+
+        // Gain then normalize: the peak is pinned back to the target.
+        let mut normalize_last = mono(&source);
+        normalize_last.push(Edit::Gain {
+            range: Range::new(0, 3),
+            db: 6.0,
+        });
+        normalize_last.push(Edit::Normalize {
+            range: Range::new(0, 3),
+            target: 0.5,
+        });
+
+        let peak = |samples: &[f32]| {
+            samples
+                .iter()
+                .fold(0.0_f32, |max, sample| max.max(sample.abs()))
+        };
+        let first = peak(&rendered(&gain_last));
+        let second = peak(&rendered(&normalize_last));
+        assert_close(second, 0.5, 1e-6);
+        assert!(
+            first > 0.9,
+            "gain after normalize should exceed 0.9, got {first}"
+        );
+        assert!((first - second).abs() > 0.1);
+    }
+
+    #[test]
+    fn undo_restores_previous_render() {
+        let mut project = mono(&[0.1, 0.2, 0.3]);
+        let initial = rendered(&project);
+
+        project.push(Edit::Gain {
+            range: Range::new(0, 3),
+            db: 6.0,
+        });
+        let after_gain = rendered(&project);
+        project.push(Edit::Silence {
+            range: Range::new(0, 1),
+        });
+
+        assert!(project.undo());
+        assert_eq!(rendered(&project), after_gain);
+        assert!(project.undo());
+        assert_eq!(rendered(&project), initial);
+        assert!(!project.can_undo());
+        // The later state is still reachable.
+        assert!(project.can_redo());
+    }
+
+    #[test]
+    fn redo_restores_next_render() {
+        let mut project = mono(&[0.1, 0.2, 0.3]);
+        project.push(Edit::Gain {
+            range: Range::new(0, 3),
+            db: 6.0,
+        });
+        let after_gain = rendered(&project);
+        project.push(Edit::Silence {
+            range: Range::new(0, 1),
+        });
+        let after_silence = rendered(&project);
+
+        assert!(project.undo());
+        assert!(project.undo());
+        assert_eq!(rendered(&project), [0.1, 0.2, 0.3]);
+
+        assert!(project.redo());
+        assert_eq!(rendered(&project), after_gain);
+        assert!(project.redo());
+        assert_eq!(rendered(&project), after_silence);
+        assert!(!project.can_redo());
+        assert!(!project.redo());
+    }
+
+    #[test]
+    fn new_edit_clears_redo() {
+        let mut project = mono(&[0.1, 0.2, 0.3]);
+        project.push(Edit::Gain {
+            range: Range::new(0, 3),
+            db: 6.0,
+        });
+        project.undo();
+        assert!(project.can_redo());
+
+        project.push(Edit::Silence {
+            range: Range::new(0, 1),
+        });
+        assert!(!project.can_redo());
+        assert!(!project.redo());
+    }
+
+    #[test]
+    fn undo_with_empty_history_is_noop() {
+        let mut project = mono(&[0.1, 0.2, 0.3]);
+        let initial = rendered(&project);
+        assert!(!project.can_undo());
+        assert!(!project.undo());
+        assert_eq!(rendered(&project), initial);
+    }
+
+    #[test]
+    fn ranges_clamp_to_take() {
+        let mut silence = mono(&[1.0, 2.0, 3.0, 4.0]);
+        silence.push(Edit::Silence {
+            range: Range::new(2, 100),
+        });
+        assert_eq!(rendered(&silence), [1.0, 2.0, 0.0, 0.0]);
+
+        let mut delete = mono(&[1.0, 2.0, 3.0, 4.0]);
+        delete.push(Edit::Delete {
+            range: Range::new(2, 100),
+        });
+        assert_eq!(rendered(&delete), [1.0, 2.0]);
+    }
+
+    #[test]
+    fn inverted_and_empty_ranges_are_noops() {
+        let source = [1.0, 2.0, 3.0, 4.0];
+
+        let mut inverted = mono(&source);
+        inverted.push(Edit::Silence {
+            range: Range::new(3, 1),
+        });
+        assert_eq!(rendered(&inverted), source);
+
+        let mut empty = mono(&source);
+        empty.push(Edit::Delete {
+            range: Range::new(2, 2),
+        });
+        assert_eq!(rendered(&empty), source);
+    }
+
+    #[test]
+    fn empty_source_never_panics() {
+        let mut project = Project::new(Wav {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: Vec::new(),
+        });
+        project.push(Edit::Gain {
+            range: Range::new(0, 10),
+            db: 6.0,
+        });
+        project.push(Edit::FadeIn {
+            range: Range::new(0, 10),
+        });
+        project.push(Edit::Normalize {
+            range: Range::new(0, 10),
+            target: 0.5,
+        });
+        project.push(Edit::Silence {
+            range: Range::new(0, 10),
+        });
+        project.push(Edit::Delete {
+            range: Range::new(0, 10),
+        });
+
+        let out = project.render();
+        assert!(out.samples.is_empty());
+        assert_eq!(out.sample_rate, 48_000);
+        assert_eq!(out.channels, 1);
+    }
+
+    #[test]
+    fn stereo_channels_are_processed_per_frame() {
+        let source = Wav {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![0.1, -0.1, 0.2, -0.2, 0.3, -0.3],
+        };
+        let mut project = Project::new(source);
+        project.push(Edit::Delete {
+            range: Range::new(1, 2),
+        });
+        project.push(Edit::Gain {
+            range: Range::new(0, 2),
+            db: 6.0,
+        });
+
+        let out = rendered(&project);
+        assert_eq!(out.len(), 4);
+        let factor = 10.0_f32.powf(6.0 / 20.0);
+        assert_close(out[0], 0.1 * factor, 1e-6);
+        assert_close(out[1], -0.1 * factor, 1e-6);
+        assert_close(out[2], 0.3 * factor, 1e-6);
+        assert_close(out[3], -0.3 * factor, 1e-6);
+    }
+
+    #[test]
+    fn undo_history_is_capped_at_one_hundred_states() {
+        let mut project = mono(&[1.0, 1.0]);
+        for step in 0..150 {
+            project.push(Edit::Gain {
+                range: Range::new(0, 1),
+                db: step as f32 * 0.1,
+            });
+        }
+
+        let mut steps = 0;
+        while project.undo() {
+            steps += 1;
+        }
+        assert_eq!(
+            steps, UNDO_LIMIT,
+            "history keeps exactly the last 100 states"
+        );
+    }
+
+    #[test]
+    fn one_frame_fades_hit_their_documented_ends() {
+        let mut fade_in = mono(&[1.0]);
+        fade_in.push(Edit::FadeIn {
+            range: Range::new(0, 1),
+        });
+        assert_eq!(rendered(&fade_in), [1.0], "a one-frame fade-in keeps gain");
+
+        let mut fade_out = mono(&[1.0]);
+        fade_out.push(Edit::FadeOut {
+            range: Range::new(0, 1),
+        });
+        assert_eq!(rendered(&fade_out), [0.0], "a one-frame fade-out silences");
+    }
+}
