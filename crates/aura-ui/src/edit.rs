@@ -34,6 +34,7 @@ use rune::{
     canvas, col, el, memo, row, text,
 };
 
+use crate::autosave::{self, Autosave, SaveState};
 use crate::components::{
     ChipTone, SliderSpec, button_icon, button_primary, button_secondary, button_with_icon, chip,
     input_field, popover, segmented, segmented_with_disabled, slider, title_bar, toast_action,
@@ -58,6 +59,8 @@ const FALLBACK_WIDTH: f32 = 1232.0;
 const FALLBACK_HEIGHT: f32 = 400.0;
 /// The playhead follows the transport at about 60 Hz.
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
+/// Wake one autosave debounce window after an edit made inside [`poll`] (MOD-04).
+const AUTOSAVE_WAKE: Duration = Duration::from_millis(1_000);
 /// A press that travels less than this many points is a click, not a selection (EDT-03).
 const CLICK_SLOP: f32 = 3.0;
 /// The zoom ladder from EDT-25, in percent.
@@ -139,8 +142,12 @@ struct Loaded {
 pub struct State {
     /// The saved WAV this screen shows.
     path: PathBuf,
-    /// Its file name, shown in the toolbar.
+    /// The take's file name, shown in the toolbar.
     name: String,
+    /// Debounced write of the edit list to `<take>.aura` (MOD-04).
+    autosave: Autosave,
+    /// An inline, non-modal load notice (an adjacent project that could not be read).
+    notice: Option<String>,
     sample_rate: u32,
     channels: u16,
     duration_secs: f64,
@@ -535,14 +542,52 @@ impl State {
     ///
     /// `silent` keeps playback device-free (headless runs); a window passes `false` and opens
     /// [`Output`] lazily on the first Play.
+    ///
+    /// When the take already has an adjacent `<take>.aura`, that project is the source of truth
+    /// (MOD-04): opening the take never overwrites the edit list with an empty project. A corrupt
+    /// adjacent project falls back to the WAV with an inline notice and *no* pending autosave.
     pub fn open(path: &Path, silent: bool) -> Self {
+        let project_file = autosave::project_path_for_take(path);
+        if project_file.exists() {
+            return match Project::load(&project_file) {
+                Ok((project, source)) => {
+                    Self::from_project(&source, project_file, project, silent, false)
+                }
+                Err(error) => {
+                    Self::from_take_with_notice(path, project_file, error.to_string(), silent)
+                }
+            };
+        }
+        match read_wav(path) {
+            Ok(wav) => Self::from_project(path, project_file, Project::new(wav), silent, true),
+            Err(error) => Self::unopened(path, project_file, error.to_string(), silent),
+        }
+    }
+
+    /// Open a saved `.aura` project (MOD-04). The error is the real load message so the shell can
+    /// fall back to Record with an inline notice instead of a blank editor.
+    pub fn open_project(project_file: &Path, silent: bool) -> Result<Self, String> {
+        let (project, source) = Project::load(project_file).map_err(|error| error.to_string())?;
+        Ok(Self::from_project(
+            &source,
+            project_file.to_path_buf(),
+            project,
+            silent,
+            false,
+        ))
+    }
+
+    /// The defaults shared by every way into Edit.
+    fn base(path: &Path, autosave: Autosave, silent: bool) -> Self {
         let name = path.file_name().map_or_else(
             || path.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
-        let mut state = Self {
+        Self {
             path: path.to_path_buf(),
             name,
+            autosave,
+            notice: None,
             sample_rate: 0,
             channels: 0,
             duration_secs: 0.0,
@@ -576,31 +621,73 @@ impl State {
             export_phase: ExportPhase::Idle,
             export_focus_pending: false,
             export_open_error: None,
-        };
+        }
+    }
 
+    /// Build the screen around an already loaded project. `fresh_take` schedules the first
+    /// autosave even before the first edit, so a recorded take gets its `.aura` file.
+    fn from_project(
+        path: &Path,
+        project_file: PathBuf,
+        project: Project,
+        silent: bool,
+        fresh_take: bool,
+    ) -> Self {
+        let source = absolute_source(path);
+        let autosave = if fresh_take {
+            Autosave::unsaved(project_file, source, 0)
+        } else {
+            Autosave::new(project_file, source, 0)
+        };
+        let mut state = Self::base(path, autosave, silent);
+        let rendered = project.render();
+        let peaks = Peaks::build(mono_samples(&rendered).as_ref(), rendered.sample_rate);
+        state.sample_rate = rendered.sample_rate;
+        state.channels = rendered.channels;
+        state.duration_secs = rendered.duration_secs();
+        state.view = View::full(state.duration_secs);
+        let rendered = Arc::new(rendered);
+        let player = Player::new(&project);
+        state.loaded = Ok(Loaded {
+            peaks,
+            project,
+            rendered,
+            playback: Playback::Silent(player),
+            device_error: None,
+        });
+        state.gain_db = state.current_gain_db();
+        state
+    }
+
+    /// A readable WAV whose adjacent project could not be loaded. The WAV opens with an empty
+    /// edit list and an inline notice; nothing is autosaved until the user changes it.
+    fn from_take_with_notice(
+        path: &Path,
+        project_file: PathBuf,
+        load_error: String,
+        silent: bool,
+    ) -> Self {
+        let notice = format!("Could not load {}: {load_error}", project_file.display());
         match read_wav(path) {
             Ok(wav) => {
-                // Build the peaks from the loaded samples before the Wav moves into the
-                // project. The render is kept for Export, so a freshly opened take is
-                // exportable without re-rendering.
-                let peaks = Peaks::build(mono_samples(&wav).as_ref(), wav.sample_rate);
-                state.sample_rate = wav.sample_rate;
-                state.channels = wav.channels;
-                state.duration_secs = wav.duration_secs();
-                state.view = View::full(state.duration_secs);
-                let rendered = Arc::new(wav.clone());
-                let project = Project::new(wav);
-                let player = Player::new(&project);
-                state.loaded = Ok(Loaded {
-                    peaks,
-                    project,
-                    rendered,
-                    playback: Playback::Silent(player),
-                    device_error: None,
-                });
+                let mut state =
+                    Self::from_project(path, project_file, Project::new(wav), silent, false);
+                state.notice = Some(notice);
+                state
             }
-            Err(error) => state.loaded = Err(error.to_string()),
+            Err(error) => {
+                let mut state = Self::unopened(path, project_file, error.to_string(), silent);
+                state.notice = Some(notice);
+                state
+            }
         }
+    }
+
+    /// A screen whose take could not be read; the message is shown inline.
+    fn unopened(path: &Path, project_file: PathBuf, message: String, silent: bool) -> Self {
+        let autosave = Autosave::new(project_file, absolute_source(path), 0);
+        let mut state = Self::base(path, autosave, silent);
+        state.loaded = Err(message);
         state
     }
 
@@ -612,6 +699,18 @@ impl State {
     /// The take's path.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The number of edits in the loaded project (the autosaved list).
+    pub fn project_edits_len(&self) -> usize {
+        self.loaded
+            .as_ref()
+            .map_or(0, |loaded| loaded.project.edits().len())
+    }
+
+    /// The inline load notice when an adjacent project could not be read.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
     }
 
     /// `MONO · 48 kHz` from the real take, or a plain mode before it loads.
@@ -1164,6 +1263,25 @@ impl State {
         self.cleanup_divider = snap_divider(fraction);
     }
 
+    // --- Autosave (MOD-04) -----------------------------------------------------------------
+
+    /// Poll the debounced autosave over the current edit-list version. Returns whether the
+    /// toolbar or error row changed.
+    fn tick_autosave(&mut self, now: f64) -> bool {
+        let project = self.loaded.as_ref().ok().map(|loaded| &loaded.project);
+        self.autosave.tick(self.take_version, now, project)
+    }
+
+    /// `Retry` in the inline autosave error row.
+    fn retry_autosave(&mut self) {
+        self.autosave.retry();
+    }
+
+    /// How long until the autosave needs another poll, if it is pending.
+    fn autosave_wake(&self, now: f64) -> Option<Duration> {
+        self.autosave.next_wake(now)
+    }
+
     /// A `--scene cleanup` hook: open the sheet with a pass on and a divider that shows both
     /// sides, for the light-theme snapshot.
     pub fn scene_cleanup(&mut self) {
@@ -1660,13 +1778,20 @@ impl State {
     }
 }
 
-/// Dropping the Edit screen (window close or leaving the take) cancels a running export so its
-/// worker can remove the `.part`. A force-killed process cannot run this, so the next export
-/// removes any stale `.part` in the destination before it starts.
+/// Dropping the Edit screen (window close, leaving the take for a new recording, or replacing
+/// it with a reopened project) flushes a pending autosave (MOD-04) and cancels a running export
+/// so its worker can remove the `.part`. A force-killed process cannot run this, so the next
+/// export removes any stale `.part` before it starts.
 impl Drop for State {
     fn drop(&mut self) {
         if let ExportPhase::Running(run) = &self.export_phase {
             run.shared.request_cancel();
+        }
+        match &self.loaded {
+            Ok(loaded) => self
+                .autosave
+                .flush(self.take_version, Some(&loaded.project)),
+            Err(_) => self.autosave.flush(self.take_version, None),
         }
     }
 }
@@ -1694,12 +1819,18 @@ impl Host for State {
 /// Poll the transport: while playing, pull the frames that elapsed so the playhead follows
 /// [`aura_audio::Transport::position_frames`] rather than a wall clock (EDT-07).
 pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    // Autosave runs on every poll, including while idle and while a cleanup applies (MOD-04).
+    let mut changed = state.tick_autosave(now);
+    if let Some(wait) = state.autosave_wake(now) {
+        tx.wake_after(wait);
+    }
     if state.cleanup_applying {
         state.apply_cleanup_now(now);
+        // The apply bumped the edit-list version inside poll; arm its own autosave deadline.
+        tx.wake_after(AUTOSAVE_WAKE);
         tx.wake_after(Duration::from_secs(6));
         return true;
     }
-    let mut changed = false;
     if state.export_focus_pending && state.export_open {
         // Apply the deferred focus now that the sheet has been laid out (see `open_export`).
         state.export_focus_pending = false;
@@ -2172,8 +2303,14 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
         .grow(1.0)
         .fill(t.canvas)
         .child(toolbar::<S>(state, t));
+    if let Some(message) = state.notice() {
+        body = body.child(load_notice_row(t, message));
+    }
     if let Some(message) = state.device_error() {
         body = body.child(device_error_row::<S>(t, message));
+    }
+    if let Some(message) = state.autosave.error() {
+        body = body.child(autosave_error_row::<S>(t, message));
     }
 
     body.child(
@@ -2206,6 +2343,8 @@ fn toolbar<S: Host>(state: &State, t: &Theme) -> El {
                 .color(t.text),
         )
         .child(chip(t, ChipTone::Neutral, &state.monitor_label(), false));
+
+    bar = bar.child(autosave_status(&state.autosave, t));
 
     bar = bar.child(
         text(state.selection_readout().unwrap_or_default())
@@ -3532,6 +3671,73 @@ fn deess_value(draft: CleanupDraft) -> String {
     )
 }
 
+/// The quiet autosave state beside the take name (MOD-04): `Saving…`, `Saved`, or a red
+/// `Not saved` whose row below carries the real message and `Retry`.
+fn autosave_status(autosave: &Autosave, t: &Theme) -> El {
+    let (dot, label, color) = match autosave.status() {
+        SaveState::Idle => return el(),
+        SaveState::Saving => (t.text_muted, "Saving…", t.text_muted),
+        SaveState::Saved => (t.ready, "Saved", t.text_muted),
+        SaveState::Failed(_) => (t.error, "Not saved", t.error),
+    };
+    row()
+        .gap(space::XS)
+        .items_center()
+        .role("status")
+        .label(label)
+        .child(el().size(6.0, 6.0).radius(radius::FULL).fill(dot))
+        .child(text(label).nowrap().font(t.ui(12.0, 500.0)).color(color))
+}
+
+/// A readable take whose adjacent project could not be loaded: an amber notice, not a modal and
+/// not a pending autosave that would overwrite the unreadable project.
+fn load_notice_row(t: &Theme, message: &str) -> El {
+    row()
+        .w_full()
+        .padding(space::SM + 4.0)
+        .gap(space::MD)
+        .items_center()
+        .fill(t.warning_tint)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.warning)
+        .role("alert")
+        .label(message)
+        .child(
+            text(message)
+                .wrap()
+                .grow(1.0)
+                .font(t.ui(14.0, 400.0))
+                .color(t.warning),
+        )
+}
+
+/// A failed autosave is an inline row with one recovery action, never a modal (GLB-03).
+fn autosave_error_row<S: Host>(t: &Theme, message: &str) -> El {
+    row()
+        .w_full()
+        .padding(space::SM + 4.0)
+        .gap(space::MD)
+        .items_center()
+        .fill(t.error_tint)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.error)
+        .role("alert")
+        .label(message)
+        .child(
+            text(format!("Autosave failed: {message}"))
+                .wrap()
+                .grow(1.0)
+                .font(t.ui(14.0, 400.0))
+                .color(t.error),
+        )
+        .child(
+            button_secondary(t, "Retry", false).on_press_tx(|s: &mut S, tx| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.retry_autosave();
+                    tx.wake_after(Duration::from_millis(16));
+                }
+            }),
+        )
+}
+
 /// The real output-device failure, shown inline with one recovery action (nothing pretends to
 /// play while it is up).
 fn device_error_row<S: Host>(t: &Theme, message: &str) -> El {
@@ -4450,6 +4656,11 @@ fn format_stamp(secs: f64, decimals: usize) -> String {
 }
 
 /// Downmix interleaved samples to mono for the peak pyramid. Mono is borrowed, never cloned.
+/// The absolute source path stored in a project file, so a moved folder still resolves.
+fn absolute_source(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn mono_samples(wav: &Wav) -> Cow<'_, [f32]> {
     let channels = usize::from(wav.channels);
     if channels <= 1 {
@@ -6215,5 +6426,221 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    // --- S11b: autosave and reopen (MOD-04) ------------------------------------------------
+
+    /// Write a test take and return its path (no Edit screen yet).
+    fn write_test_take(samples: Vec<f32>, rate: u32, label: &str) -> (PathBuf, Wav) {
+        use aura_io::{WavFormat, write_wav};
+
+        let path =
+            std::env::temp_dir().join(format!("aura-ui-s11b-{label}-{}.wav", std::process::id()));
+        let wav = Wav {
+            sample_rate: rate,
+            channels: 1,
+            samples,
+        };
+        write_wav(&path, &wav, WavFormat::Pcm16).expect("write the test take");
+        (path, wav)
+    }
+
+    #[test]
+    fn opening_a_take_loads_its_adjacent_project() {
+        let (path, wav) = write_test_take(vec![0.1; 8_000], 8_000, "adjacent");
+        let target = path.with_extension("aura");
+        let _ = std::fs::remove_file(&target);
+        let mut project = Project::new(wav);
+        project.push(Edit::FadeIn {
+            range: Range::new(0, 500),
+        });
+        project
+            .save(&target, &path)
+            .expect("save the adjacent project");
+        let before = std::fs::read(&target).expect("read the saved project");
+
+        let state = State::open(&path, true);
+        assert_eq!(
+            state.project_edits_len(),
+            1,
+            "the adjacent project is authoritative, not an empty one"
+        );
+        drop(state);
+        assert_eq!(
+            std::fs::read(&target).expect("read back"),
+            before,
+            "opening a take must not rewrite the project"
+        );
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_take_without_a_project_starts_fresh_and_autosaves_empty() {
+        let (path, _) = write_test_take(vec![0.1; 8_000], 8_000, "fresh");
+        let target = path.with_extension("aura");
+        let _ = std::fs::remove_file(&target);
+
+        let state = State::open(&path, true);
+        assert_eq!(state.project_edits_len(), 0);
+        assert!(
+            matches!(state.autosave.status(), SaveState::Saving),
+            "a fresh take is scheduled for its first autosave"
+        );
+        drop(state);
+        let (loaded, _) = Project::load(&target).expect("the fresh take autosaved on drop");
+        assert!(loaded.edits().is_empty());
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_corrupt_adjacent_project_is_not_overwritten() {
+        let (path, _) = write_test_take(vec![0.1; 8_000], 8_000, "corrupt-adjacent");
+        let target = path.with_extension("aura");
+        let bytes = b"not a project";
+        std::fs::write(&target, bytes).expect("write the corrupt project");
+
+        let state = State::open(&path, true);
+        assert!(
+            state
+                .notice()
+                .is_some_and(|note| note.contains("Could not load")),
+            "the real load error is shown inline"
+        );
+        assert_eq!(state.project_edits_len(), 0, "the WAV opens with no edits");
+        drop(state);
+        assert_eq!(
+            std::fs::read(&target).expect("read back"),
+            bytes,
+            "a read failure must not be overwritten by an empty autosave"
+        );
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dropping_during_an_in_flight_save_writes_the_latest_edit() {
+        let (mut state, path) = edit_state(vec![0.1; 80_000], 8_000, "autosave-in-flight");
+        let target = path.with_extension("aura");
+        let _ = std::fs::remove_file(&target);
+
+        state.commit(
+            vec![Edit::FadeIn {
+                range: Range::new(0, 100),
+            }],
+            KEEP_VIEW,
+        );
+        state.tick_autosave(0.0);
+        state.tick_autosave(1.0);
+        assert!(
+            matches!(state.autosave.status(), SaveState::Saving),
+            "the first save is running"
+        );
+
+        // A newer edit lands while the worker owns version 1.
+        state.commit(
+            vec![Edit::Silence {
+                range: Range::new(200, 300),
+            }],
+            KEEP_VIEW,
+        );
+        drop(state);
+
+        let (loaded, _) = Project::load(&target).expect("the flush joined and wrote last");
+        assert_eq!(loaded.edits().len(), 2, "the last edit was not lost");
+        assert!(
+            matches!(loaded.edits().last(), Some(Edit::Silence { .. })),
+            "the newest state, not the in-flight snapshot"
+        );
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn autosave_writes_the_latest_edit_after_one_quiet_second() {
+        let (mut state, path) = edit_state(vec![0.2; 800], 8_000, "autosave-e2e");
+        let target = path.with_extension("aura");
+        let _ = std::fs::remove_file(&target);
+
+        // A burst of two edits inside the debounce window.
+        state.selection = Some(Selection::new(0, 100, 800));
+        state.commit(
+            vec![Edit::FadeIn {
+                range: Range::new(0, 100),
+            }],
+            KEEP_VIEW,
+        );
+        state.selection = Some(Selection::new(100, 200, 800));
+        state.commit(
+            vec![Edit::FadeOut {
+                range: Range::new(100, 200),
+            }],
+            KEEP_VIEW,
+        );
+        let expected: Vec<Edit> = state
+            .loaded
+            .as_ref()
+            .expect("take")
+            .project
+            .edits()
+            .to_vec();
+
+        state.tick_autosave(0.0);
+        assert!(!target.exists(), "nothing is written inside the window");
+        state.tick_autosave(0.5);
+        assert!(!target.exists(), "still inside the one second window");
+        state.tick_autosave(1.0);
+        for _ in 0..200 {
+            if target.exists() && matches!(state.autosave.status(), SaveState::Saved) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            state.tick_autosave(2.0);
+        }
+
+        assert!(target.exists(), "the autosave exists next to the take");
+        assert_eq!(state.autosave.status(), &SaveState::Saved);
+        let (loaded, source) = Project::load(&target).expect("the autosave loads");
+        assert_eq!(loaded.edits(), expected.as_slice(), "the latest edit list");
+        assert_eq!(loaded.edits().len(), 2, "the burst produced one file");
+        assert_eq!(source, path);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn dropping_the_editor_flushes_the_last_edit() {
+        let (mut state, path) = edit_state(vec![0.1; 400], 8_000, "autosave-flush");
+        let target = path.with_extension("aura");
+        let _ = std::fs::remove_file(&target);
+        state.commit(
+            vec![Edit::FadeIn {
+                range: Range::new(0, 100),
+            }],
+            KEEP_VIEW,
+        );
+
+        // No poll and no debounce tick: the drop is the only chance to write.
+        drop(state);
+        let (loaded, _) = Project::load(&target).expect("the pending save flushed on drop");
+        assert_eq!(loaded.edits().len(), 1);
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_corrupt_project_is_an_error_not_a_panic() {
+        let dir =
+            std::env::temp_dir().join(format!("aura-ui-corrupt-project-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the project folder");
+        let path = dir.join("take-0001.aura");
+        std::fs::write(&path, b"not a project").expect("write the corrupt file");
+
+        let error = State::open_project(&path, true)
+            .err()
+            .expect("the corrupt project must fail");
+        assert!(error.contains("JSON"), "real message: {error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

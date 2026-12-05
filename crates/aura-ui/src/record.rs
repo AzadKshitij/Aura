@@ -78,6 +78,8 @@ pub struct State {
     recorder: Option<Recorder>,
     take: Option<Take>,
     status: Status,
+    /// An inline, non-modal message from launch (a project that could not be reopened).
+    notice: Option<String>,
     level: Level,
     /// Frame clock when `Recorder::is_running` first went false during the active take.
     input_lost_since: Option<f64>,
@@ -96,6 +98,7 @@ impl State {
             recorder: None,
             take: None,
             status: Status::Idle,
+            notice: None,
             level: Level::default(),
             input_lost_since: None,
         };
@@ -104,6 +107,16 @@ impl State {
             state.open_input();
         }
         state
+    }
+
+    /// Show a launch problem (a project that would not load) inline on Record, never a modal.
+    pub fn set_notice(&mut self, message: String) {
+        self.notice = Some(message);
+    }
+
+    /// The launch notice, for the UI and tests.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
     }
 
     /// Open the default input, or record the real failure for the inline error row.
@@ -176,6 +189,7 @@ impl State {
         if self.take.is_some() {
             return;
         }
+        self.notice = None;
         // A stream that died while idle cannot record: reopen it before the next take.
         if !self.recorder.as_ref().is_some_and(Recorder::is_running) {
             self.recorder = None;
@@ -593,26 +607,27 @@ fn record_button<S: Host>(t: &Theme, state: &State) -> El {
 }
 
 fn status_area<S: Host>(t: &Theme, state: &State) -> El {
+    let mut column = col().items_center().gap(space::SM);
+    if let Some(message) = &state.notice {
+        column = column.child(notice_row(t, message));
+    }
+
     // REC-09: an input that vanished mid-take is a warning, not a save failure.
     if matches!(state.status, Status::Recording) && state.input_lost_since.is_some() {
-        return warning_banner(t, INPUT_LOST);
+        return column.child(warning_banner(t, INPUT_LOST));
     }
 
     // REC-05: with no input the status reads "No input found"; the real opening error still
     // gets its own inline row underneath.
     if state.recorder.is_none() {
-        let mut column = col().items_center().gap(space::SM).child(status_line(
-            t,
-            t.text_muted,
-            "No input found",
-        ));
+        column = column.child(status_line(t, t.text_muted, "No input found"));
         if let Status::Failed(message) = &state.status {
             column = column.child(error_row::<S>(t, message));
         }
         return column;
     }
 
-    match &state.status {
+    column.child(match &state.status {
         Status::Failed(message) => error_row::<S>(t, message),
         Status::Recording => status_line(t, t.signal, "Recording"),
         Status::Saved { seconds, file, .. } => status_line(
@@ -621,7 +636,29 @@ fn status_area<S: Host>(t: &Theme, state: &State) -> El {
             &format!("Saved {} · {file}", format_saved_time(*seconds)),
         ),
         Status::Idle => status_line(t, t.text_muted, "Ready"),
-    }
+    })
+}
+
+/// A launch notice: a corrupt or missing-source project left the app on Record (MOD-04).
+fn notice_row(t: &Theme, message: &str) -> El {
+    row()
+        .w(720.0)
+        .padding(space::SM + 4.0)
+        .gap(space::SM)
+        .items_center()
+        .radius(radius::MD)
+        .fill(t.warning_tint)
+        .border(1.0, t.warning)
+        .role("status")
+        .label(message)
+        .child(el().size(6.0, 6.0).radius(radius::FULL).fill(t.warning))
+        .child(
+            text(message)
+                .wrap()
+                .grow(1.0)
+                .font(t.ui(14.0, 400.0))
+                .color(t.warning),
+        )
 }
 
 fn status_line(t: &Theme, dot: Color, label: &str) -> El {
@@ -776,7 +813,7 @@ fn existing_take_numbers(dir: &Path) -> Vec<u32> {
 ///
 /// `AURA_RECORDINGS_DIR` overrides the folder for tests and automated runs, so they never write
 /// into a person's Documents. Without a home directory, fall back to the process directory.
-fn recordings_dir() -> PathBuf {
+pub(crate) fn recordings_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("AURA_RECORDINGS_DIR")
         && !dir.is_empty()
     {

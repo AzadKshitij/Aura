@@ -2,11 +2,14 @@
 //!
 //! The crate holds the reusable component layer, the real Record and Edit screens, and the
 //! gallery that proves the components. Record is the default window; `--gallery` opens the
-//! gallery and `--open <take.wav>` starts on Edit with that take.
+//! gallery, `--open <take.wav>` starts on Edit with that take, and `--open-project <file.aura>`
+//! starts on Edit with a saved project. A launch with no flags reopens the newest `.aura` in the
+//! recordings folder (MOD-04).
 
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod autosave;
 pub mod components;
 pub mod edit;
 pub mod gallery;

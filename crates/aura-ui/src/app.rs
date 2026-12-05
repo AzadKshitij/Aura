@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use rune::{Cx, El, KeyEvent, Tx};
 
+use crate::autosave;
 use crate::edit;
 use crate::record;
 use crate::theme::initial_dark;
@@ -34,9 +35,28 @@ impl Default for State {
 impl State {
     pub fn new() -> Self {
         let dark = initial_dark();
-        let screen = match open_path(rune::extra_args()) {
-            Some(path) => Screen::Edit(Box::new(edit::State::open(&path, rune::is_headless()))),
-            None => Screen::Record(Box::default()),
+        let args = rune::extra_args();
+        let headless = rune::is_headless();
+        let screen = if let Some(path) = open_path(args) {
+            Screen::Edit(Box::new(edit::State::open(&path, headless)))
+        } else if let Some(path) = open_project_path(args) {
+            // `--open-project` is explicit: a bad file still falls back with a notice.
+            match edit::State::open_project(&path, headless) {
+                Ok(state) => Screen::Edit(Box::new(state)),
+                Err(error) => {
+                    fallback_record(format!("Could not open {}: {error}", path.display()))
+                }
+            }
+        } else if headless {
+            // Snapshot runs never pick up a person's last project.
+            Screen::Record(Box::default())
+        } else {
+            // MOD-04: reopen the most recent autosave instead of an empty Record screen.
+            match reopen_most_recent(&record::recordings_dir(), headless) {
+                Ok(Some(state)) => Screen::Edit(state),
+                Ok(None) => Screen::Record(Box::default()),
+                Err(message) => fallback_record(message),
+            }
         };
         Self { dark, screen }
     }
@@ -162,6 +182,27 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
 }
 
+/// The Record screen with a launch problem shown inline (MOD-04 fallback), never a blank window.
+fn fallback_record(message: String) -> Screen {
+    let mut state = record::State::default();
+    state.set_notice(message);
+    Screen::Record(Box::new(state))
+}
+
+/// Open the newest `.aura` in `dir` on Edit, or report why it cannot be opened.
+///
+/// The project is fully loaded before the screen is built, so a corrupt file or a missing source
+/// WAV becomes the `Err` message the shell shows on Record. `Ok(None)` means the folder has no
+/// project and the app starts on Record as usual.
+fn reopen_most_recent(dir: &Path, silent: bool) -> Result<Option<Box<edit::State>>, String> {
+    let Some(path) = autosave::most_recent_project(dir) else {
+        return Ok(None);
+    };
+    edit::State::open_project(&path, silent)
+        .map(|state| Some(Box::new(state)))
+        .map_err(|error| format!("Could not reopen {}: {error}", path.display()))
+}
+
 /// A `--open <path.wav>` (or `--open=<path.wav>`) argument.
 fn open_path(args: &[String]) -> Option<PathBuf> {
     let mut args = args.iter();
@@ -170,6 +211,20 @@ fn open_path(args: &[String]) -> Option<PathBuf> {
             return args.next().map(PathBuf::from);
         }
         if let Some(value) = arg.strip_prefix("--open=") {
+            return Some(PathBuf::from(value));
+        }
+    }
+    None
+}
+
+/// A `--open-project <path.aura>` (or `--open-project=<path.aura>`) argument.
+fn open_project_path(args: &[String]) -> Option<PathBuf> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--open-project" {
+            return args.next().map(PathBuf::from);
+        }
+        if let Some(value) = arg.strip_prefix("--open-project=") {
             return Some(PathBuf::from(value));
         }
     }
@@ -200,5 +255,122 @@ mod tests {
             None,
             "no value means no open"
         );
+    }
+
+    #[test]
+    fn open_project_reads_both_flag_forms() {
+        assert_eq!(
+            open_project_path(&args(&["--open-project", "take.aura"])),
+            Some(PathBuf::from("take.aura"))
+        );
+        assert_eq!(
+            open_project_path(&args(&["--open-project=C:\\t\\take-0001.aura"])),
+            Some(PathBuf::from("C:\\t\\take-0001.aura"))
+        );
+        assert_eq!(open_project_path(&args(&["--open", "take.wav"])), None);
+    }
+
+    #[test]
+    fn a_corrupt_project_falls_back_to_record_with_a_notice() {
+        let dir = test_dir("corrupt");
+        std::fs::write(dir.join("take-0001.aura"), b"not a project")
+            .expect("write the corrupt project");
+
+        let error = reopen_most_recent(&dir, true)
+            .err()
+            .expect("the corrupt project must fail");
+        assert!(error.contains("Could not reopen"), "real reason: {error}");
+        let screen = fallback_record(error);
+        match screen {
+            Screen::Record(state) => {
+                assert!(
+                    state
+                        .notice()
+                        .is_some_and(|notice| notice.contains("Could not reopen")),
+                    "the notice explains the fallback"
+                );
+            }
+            Screen::Edit(_) => panic!("a corrupt project must not open Edit"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_newest_project_reopens_on_edit() {
+        use aura_doc::{Edit, Project, Range};
+        use aura_io::{Wav, WavFormat, write_wav};
+
+        let dir = test_dir("reopen");
+        let take = dir.join("take-0001.wav");
+        let wav = Wav {
+            sample_rate: 8_000,
+            channels: 1,
+            samples: vec![0.1; 800],
+        };
+        write_wav(&take, &wav, WavFormat::Pcm16).expect("write the take");
+        let mut project = Project::new(wav);
+        project.push(Edit::FadeIn {
+            range: Range::new(0, 200),
+        });
+        let project_file = take.with_extension("aura");
+        project
+            .save(&project_file, &take)
+            .expect("save the project");
+
+        let state = reopen_most_recent(&dir, true)
+            .expect("the newest project loads")
+            .expect("a project exists");
+        assert_eq!(state.file_name(), "take-0001.wav");
+        assert_eq!(
+            state.project_edits_len(),
+            1,
+            "the autosaved edit list is back"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_project_with_a_missing_source_falls_back_with_the_real_notice() {
+        use aura_doc::Project;
+        use aura_io::{Wav, WavFormat, write_wav};
+
+        let dir = test_dir("missing-source");
+        let take = dir.join("take-0001.wav");
+        let wav = Wav {
+            sample_rate: 8_000,
+            channels: 1,
+            samples: vec![0.1; 800],
+        };
+        write_wav(&take, &wav, WavFormat::Pcm16).expect("write the take");
+        let project_file = take.with_extension("aura");
+        Project::new(wav)
+            .save(&project_file, &take)
+            .expect("save the project");
+        std::fs::remove_file(&take).expect("remove the source WAV");
+
+        let error = reopen_most_recent(&dir, true)
+            .err()
+            .expect("a missing source must fail, not panic");
+        assert!(error.contains("Could not reopen"), "real reason: {error}");
+        let screen = fallback_record(error);
+        match screen {
+            Screen::Record(state) => {
+                assert!(
+                    state
+                        .notice()
+                        .is_some_and(|notice| notice.contains("Could not reopen")),
+                    "the notice names the stale project"
+                );
+            }
+            Screen::Edit(_) => panic!("a stale project must not open Edit"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("aura-ui-app-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the test folder");
+        dir
     }
 }
