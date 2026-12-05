@@ -50,6 +50,13 @@ impl State {
     fn show_record(&mut self) {
         self.screen = Screen::Record(Box::default());
     }
+
+    /// A `--scene selection` hook: show a take with a visible selection (snapshots).
+    pub fn scene_selection(&mut self) {
+        if let Screen::Edit(edit) = &mut self.screen {
+            edit.set_scene_selection();
+        }
+    }
 }
 
 impl record::Host for State {

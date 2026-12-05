@@ -19,6 +19,10 @@ const FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/JetBrainsMono.ttf"),
 ];
 
+/// Snapshots: `--scene selection` opens a take with a selection set.
+type Scene = (&'static str, fn(&mut app::State));
+const APP_SCENES: &[Scene] = &[("selection", app::State::scene_selection)];
+
 /// Open the app window, or the component gallery with `--gallery`.
 pub fn run() {
     if rune::extra_args().iter().any(|arg| arg == "--gallery") {
@@ -30,7 +34,7 @@ pub fn run() {
 
 fn run_app() {
     let spec = rune::AppSpec::<app::State> {
-        scenes: &[],
+        scenes: APP_SCENES,
         fonts: FONTS,
         families: ("Instrument Sans", "JetBrains Mono"),
         min_size: Some((1024.0, 640.0)),
