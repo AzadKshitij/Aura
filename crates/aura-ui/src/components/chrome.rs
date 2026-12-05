@@ -2,6 +2,7 @@
 
 use rune::{El, Tx, el, row, text};
 
+use crate::icons::{Glyph, icon_at};
 use crate::theme::{MOTION, Theme, radius, space};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,11 +54,17 @@ fn caption<S: 'static>(t: &Theme, kind: Caption, maximized: bool, interactive: b
             };
         }
         Caption::Close => {
-            let cross = text("✕")
-                .nowrap()
-                .font(t.ui(12.0, 400.0))
-                .color(t.text)
-                .group_color(t.on_caption_close);
+            // Our own X, ink at rest and the system white once the red hover is under it. The two
+            // copies swap with group opacity so the glyph keeps the caption's system colour
+            // without a text "✕".
+            let cross = el()
+                .size(10.0, 10.0)
+                .child(icon_at(Glyph::Close, t.text, 0.625).group_opacity(1.0, 0.0))
+                .child(
+                    icon_at(Glyph::Close, t.on_caption_close, 0.625)
+                        .absolute(0.0, 0.0)
+                        .group_opacity(0.0, 1.0),
+                );
             button = button
                 .hover_fill(t.caption_close)
                 .press_fill(t.caption_close)

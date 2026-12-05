@@ -31,3 +31,11 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "74dbc7f9
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "74dbc7f9fbe1d1895f757e9a3ffa707d0c4571fa" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "74dbc7f9fbe1d1895f757e9a3ffa707d0c4571fa" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "74dbc7f9fbe1d1895f757e9a3ffa707d0c4571fa" }
+
+# Optimise the model dependencies even in debug builds so the acceptance
+# harness is not slowed by an unoptimised neural network and FFT.
+[profile.dev.package.nnnoiseless]
+opt-level = 3
+
+[profile.dev.package.easyfft]
+opt-level = 3

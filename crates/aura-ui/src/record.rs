@@ -29,7 +29,8 @@ use aura_record::{Level, Recorder};
 use rune::color::Color;
 use rune::{Align, Cx, El, Key, KeyEvent, Tx, col, el, row, text};
 
-use crate::components::{ChipTone, button_secondary, chip as chip_component, title_bar};
+use crate::components::{ChipTone, button_with_icon, chip as chip_component, title_bar};
+use crate::icons::{Glyph, icon_at};
 use crate::theme::{MOTION, Theme, initial_dark, radius, space};
 use crate::timecode::{format_khz, format_timecode, seconds_to_tenths};
 
@@ -552,18 +553,12 @@ fn record_button<S: Host>(t: &Theme, state: &State) -> El {
     let live = recording || state.recorder.as_ref().is_some_and(Recorder::is_running);
     let (size, shape, glyph) = if recording {
         // REC-06: the round record button becomes a 72 pt stop square.
-        (
-            72.0,
-            radius::MD,
-            el().size(24.0, 24.0).radius(4.0).fill(t.record_glyph),
-        )
+        (72.0, radius::MD, icon_at(Glyph::Stop, t.record_glyph, 2.0))
     } else {
         (
             80.0,
             radius::FULL,
-            el().size(20.0, 20.0)
-                .radius(radius::FULL)
-                .fill(t.record_glyph),
+            icon_at(Glyph::Record, t.record_glyph, 1.75),
         )
     };
 
@@ -715,7 +710,7 @@ fn error_row<S: Host>(t: &Theme, message: &str) -> El {
                 .color(t.error),
         )
         .child(
-            button_secondary(t, "Try again", false).on_press(|s: &mut S| {
+            button_with_icon(t, Glyph::Retry, "Try again", false).on_press(|s: &mut S| {
                 if let Some(state) = s.record_state_mut() {
                     state.retry();
                 }

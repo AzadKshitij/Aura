@@ -43,6 +43,18 @@ pub enum Glyph {
     Help,
     Plus,
     Close,
+    Record,
+    Stop,
+    Play,
+    Pause,
+    Speaker,
+    SpeakerMuted,
+    Cleanup,
+    Folder,
+    File,
+    Check,
+    Retry,
+    ChevronDown,
 }
 
 /// A piece of a glyph: an open polyline stroked with [`STROKE`], or a filled polygon.
@@ -327,6 +339,78 @@ pub fn drawing(glyph: Glyph) -> Drawing {
         Glyph::Close => Drawing::new()
             .stroke(vec![[3.2, 3.2], [12.8, 12.8]])
             .stroke(vec![[12.8, 3.2], [3.2, 12.8]]),
+        Glyph::Record => Drawing::new()
+            // A solid dot: the one disc in the set, for arming a take.
+            .fill(circle(8.0, 8.0, 5.5)),
+        Glyph::Stop => Drawing::new()
+            // A solid rounded square: Record's dot brought to a halt.
+            .fill(rounded_box(8.0, 8.0, 5.5, 1.7)),
+        Glyph::Play => Drawing::new()
+            // A solid triangle pointing right, from the transport's centre.
+            .fill(vec![[3.0, 2.4], [14.0, 8.0], [3.0, 13.6]]),
+        Glyph::Pause => Drawing::new()
+            // Two solid bars either side of the axis.
+            .fill(vec![[3.2, 2.4], [6.4, 2.4], [6.4, 13.6], [3.2, 13.6]])
+            .fill(vec![[9.6, 2.4], [12.8, 2.4], [12.8, 13.6], [9.6, 13.6]]),
+        Glyph::Speaker => Drawing::new()
+            // A horn with two sound arcs to its right.
+            .fill(vec![
+                [2.4, 5.6],
+                [4.8, 5.6],
+                [8.0, 2.6],
+                [8.0, 13.4],
+                [4.8, 10.4],
+                [2.4, 10.4],
+            ])
+            .stroke(arc(8.4, 8.0, 2.4, -55.0, 110.0))
+            .stroke(arc(8.4, 8.0, 4.4, -55.0, 110.0)),
+        Glyph::SpeakerMuted => Drawing::new()
+            // The same horn, with a cross where the arcs were.
+            .fill(vec![
+                [2.4, 5.6],
+                [4.8, 5.6],
+                [8.0, 2.6],
+                [8.0, 13.4],
+                [4.8, 10.4],
+                [2.4, 10.4],
+            ])
+            .stroke(vec![[9.9, 5.5], [14.1, 10.5]])
+            .stroke(vec![[14.1, 5.5], [9.9, 10.5]]),
+        Glyph::Cleanup => Drawing::new()
+            // Two solid sparkles: clean up is the set's one bit of magic.
+            .fill(star(7.0, 9.5, 5.4, 2.1))
+            .fill(star(12.6, 3.6, 2.2, 0.9)),
+        Glyph::Folder => Drawing::new()
+            // A tabbed folder outline, closed back to its start.
+            .stroke(vec![
+                [2.2, 3.6],
+                [6.4, 3.6],
+                [7.9, 5.0],
+                [13.8, 5.0],
+                [13.8, 13.4],
+                [2.2, 13.4],
+                [2.2, 3.6],
+            ]),
+        Glyph::File => Drawing::new()
+            // A page with a folded corner and two text lines.
+            .stroke(vec![
+                [3.4, 1.8],
+                [9.6, 1.8],
+                [12.6, 4.8],
+                [12.6, 14.2],
+                [3.4, 14.2],
+                [3.4, 1.8],
+            ])
+            .stroke(vec![[9.6, 1.8], [9.6, 4.8], [12.6, 4.8]])
+            .stroke(vec![[5.9, 8.2], [10.1, 8.2]])
+            .stroke(vec![[5.9, 10.9], [10.1, 10.9]]),
+        Glyph::Check => Drawing::new()
+            // One tick, drawn wide enough to sit level with the set.
+            .stroke(vec![[2.9, 8.6], [6.6, 12.4], [13.1, 3.6]]),
+        Glyph::Retry => circular_arrow(90.0),
+        Glyph::ChevronDown => Drawing::new()
+            // A downward chevron for the menus that open in place.
+            .stroke(vec![[2.9, 5.4], [8.0, 10.6], [13.1, 5.4]]),
     };
     art.centered()
 }
@@ -401,11 +485,52 @@ fn capsule(cx: f32, top: f32, bottom: f32, radius: f32) -> Vec<[f32; 2]> {
     points
 }
 
+/// A closed rounded square centred on `(cx, cy)`, `half` out on each side, with corner `radius`.
+/// It walks the four corners with the same arc sampler as [`capsule`], starting at the top right.
+fn rounded_box(cx: f32, cy: f32, half: f32, radius: f32) -> Vec<[f32; 2]> {
+    let (left, top) = (cx - half, cy - half);
+    let (right, bottom) = (cx + half, cy + half);
+    let mut points = arc(right - radius, top + radius, radius, 90.0, -90.0);
+    points.push([right, bottom - radius]);
+    points.extend(arc(right - radius, bottom - radius, radius, 0.0, -90.0));
+    points.push([left + radius, bottom]);
+    points.extend(arc(left + radius, bottom - radius, radius, -90.0, -90.0));
+    points.push([left, top + radius]);
+    points.extend(arc(left + radius, top + radius, radius, 180.0, -90.0));
+    points.push([right - radius, top]);
+    points
+}
+
+/// An eight-point star with `outer` pointing up, for the Cleanup sparkle.
+fn star(cx: f32, cy: f32, outer: f32, inner: f32) -> Vec<[f32; 2]> {
+    (0..8)
+        .map(|i| {
+            let radius = if i % 2 == 0 { outer } else { inner };
+            let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::FRAC_PI_4;
+            [cx + radius * angle.cos(), cy + radius * angle.sin()]
+        })
+        .collect()
+}
+
+/// A 270° circular arrow whose gap is centred on `gap` degrees, with a solid head at the arc's
+/// end, pointing along the sweep. Undo is the same construction with its gap on the right; this
+/// one exists so the set has a refresh arrow that is not just Redo.
+fn circular_arrow(gap: f32) -> Drawing {
+    let start = gap + 45.0;
+    let sweep = 270.0;
+    let end = (start + sweep).to_radians();
+    let radial = [end.cos(), -end.sin()];
+    let base = [8.0 + 5.9 * radial[0], 8.0 + 5.9 * radial[1]];
+    Drawing::new()
+        .stroke(arc(8.0, 8.0, 5.0, start, sweep))
+        .fill(arrowhead(base, [-end.sin(), -end.cos()], 2.8, 1.2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL: [Glyph; 19] = [
+    const ALL: [Glyph; 31] = [
         Glyph::Trim,
         Glyph::FadeIn,
         Glyph::FadeOut,
@@ -425,6 +550,18 @@ mod tests {
         Glyph::Help,
         Glyph::Plus,
         Glyph::Close,
+        Glyph::Record,
+        Glyph::Stop,
+        Glyph::Play,
+        Glyph::Pause,
+        Glyph::Speaker,
+        Glyph::SpeakerMuted,
+        Glyph::Cleanup,
+        Glyph::Folder,
+        Glyph::File,
+        Glyph::Check,
+        Glyph::Retry,
+        Glyph::ChevronDown,
     ];
 
     #[test]

@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aura-ai = { path = "../aura-ai" }
 aura-dsp = { path = "../aura-dsp" }
 aura-io = { path = "../aura-io" }
 serde = { version = "1", features = ["derive"] }

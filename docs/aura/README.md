@@ -34,8 +34,8 @@ If two documents disagree, stop and add a decision to `05` before coding.
 
 - Visuals: four screens exported (Record, Edit, Clean, Export). The component sticker sheets referenced by the design system were not exported.
 - Behavior: specified in `03` with stable IDs.
-- Code: working record → edit → clean → export path on Windows. `aura-record` captures the mic, `aura-doc` holds the edit list and 100-state undo, `aura-wave` builds peaks, `aura-dsp` does noise/hum/de-ess, `aura-io` reads, streams and exports WAV/FLAC, `aura-audio` plays through cpal, and `aura-ui` draws Record, Edit, Cleanup and Export. Edits are still in memory only; the project file and autosave come next.
-- Missing visual: first-run model setup (specified in `03` § First run).
+- Code: working record → edit → clean → export path on Windows. `aura-record` captures the mic, `aura-doc` holds the edit list and 100-state undo, `aura-wave` builds peaks, `aura-dsp` does hum/de-ess/loudness, `aura-ai` runs an embedded RNNoise-class noise model behind a backend registry (D-16, D-19), `aura-io` reads, streams and exports WAV/FLAC, `aura-audio` plays through cpal, and `aura-ui` draws Record, Edit, Cleanup and Export. Long renders run on workers (D-18). Edits are still in memory only; the project file and autosave come next.
+- Removed from scope by decision: first-run model setup (dropped by D-17; the model is embedded).
 
 ## Location
 

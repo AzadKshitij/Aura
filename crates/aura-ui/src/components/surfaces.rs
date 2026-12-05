@@ -3,7 +3,7 @@
 use rune::{El, Shadow, col, el, row, text};
 
 use crate::components::buttons::button_icon;
-use crate::icons::Glyph;
+use crate::icons::{Glyph, icon};
 use crate::theme::{MOTION, Theme, radius, space};
 
 fn ambient(t: &Theme) -> Shadow {
@@ -75,17 +75,20 @@ pub fn toast_action<S: 'static>(
     t: &Theme,
     message: &str,
     action: &str,
+    glyph: Glyph,
     shortcut: Option<&str>,
     on_action: impl Fn(&mut S) + 'static,
 ) -> El {
     let mut button = row()
         .h(24.0)
         .px(space::SM)
+        .gap(space::XS)
         .center()
         .radius(radius::SM)
         .role("button")
         .label(action)
         .help(action)
+        .child(icon(glyph, t.signal))
         .child(
             text(action)
                 .nowrap()
