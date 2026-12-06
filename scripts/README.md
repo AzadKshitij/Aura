@@ -2,18 +2,21 @@
 
 ## `acceptance.ps1`
 
-End-to-end acceptance harness for the ten scenarios in
-`docs/aura/03-interaction-spec.md` (lines 141–152).
+End-to-end acceptance harness for the scenarios behind
+`docs/aura/03-interaction-spec.md` (lines 141–152), plus the file-import scenarios.
+It prints fifteen results: twelve that drive the app and three SKIPs.
 
 ```powershell
-pwsh -NoProfile -File .\scripts\acceptance.ps1            # builds aura-app, then runs all ten
+pwsh -NoProfile -File .\scripts\acceptance.ps1            # builds aura-app, then runs every scenario
 pwsh -NoProfile -File .\scripts\acceptance.ps1 -SkipBuild # reuse target\debug\aura-app.exe
 ```
 
 Each scenario gets a fresh app process and a fresh folder under
-`%TEMP%\opencode\aura-acceptance-<stamp>\<scenario>\`. The harness sets
-`AURA_RECORDINGS_DIR` and `AURA_EXPORT_DIR` into that folder, so nothing under
-Documents is touched. Every app process is killed when the scenario ends.
+`%TEMP%\opencode\aura-acceptance-<stamp>\<scenario>\` with `recordings\`,
+`export\` and `imports\` in it. The harness sets `AURA_RECORDINGS_DIR`,
+`AURA_EXPORT_DIR` and `AURA_IMPORTS_DIR` into that folder for every app
+process, so nothing under Documents and nothing under `%APPDATA%\Aura` is
+touched. Every app process is killed when the scenario ends.
 
 The transport is real OS input: `WScript.Shell.AppActivate(<pid>)` followed by
 `SendKeys`. Reading and clicking use Windows UI Automation
@@ -57,3 +60,40 @@ Scenario 6 (input loss) is **SKIPPED**: unplugging the capture device would
 disturb the host audio stack and other running apps. The behaviour lives in
 `crates/aura-ui/src/record.rs` (amber "Input disconnected — recording silence"
 banner) and the 5 s silence window in REC-09.
+
+## Import scenarios
+
+`--open <wav|flac|mp3>` decodes the file, averages its channels to mono,
+resamples to 48 kHz and writes a 32-bit-float working WAV plus its `.aura`
+into the imports folder, then shows that working file on Edit. The original
+file is never written.
+
+- **12. Import FLAC onto Edit** — ffmpeg generates a 2 s, 44.1 kHz **stereo**
+  `tone.flac` in the scenario root (stereo on purpose, so the downmix is
+  exercised), the harness records its length and SHA-256, launches the app with
+  `--open tone.flac`, and asserts: the source is byte-identical afterwards; the
+  imports folder holds one `.wav` and one `.aura` whose stem is `tone`; the
+  working WAV header (first 44 bytes: tag at 20, channels at 22, rate at 24,
+  bits at 34) is IEEE float (format tag 3), 32-bit, 1 channel, 48 000 Hz; and
+  the `.aura` JSON has an `origin` naming the opened file. The app is then
+  killed and relaunched with **no arguments**: a bare launch must reopen the
+  newest project across recordings and imports, so Edit shows the `tone` take
+  again.
+- **13. Import MP3 onto Edit** — the same flow with
+  `-c:a libmp3lame -b:a 128k`; the original MP3 is checked unchanged by length
+  (not by SHA-256), everything else is identical.
+
+Both import scenarios **SKIP** with `ffmpeg not found` when ffmpeg is not on
+`PATH`; nothing else about them changes.
+
+## More SKIPs
+
+- **14. File drop import** — **SKIPPED**: a drop is an OLE drag-and-drop from
+  Explorer into the Aura window, and neither `SendKeys` nor UI Automation can
+  start a real Explorer drag. The decode/import path itself is covered by
+  scenarios 12 and 13.
+- **15. Drop replace confirmation** — **SKIPPED**: it only appears for a drop
+  that collides with the take on screen, which needs that same real drag.
+
+No PASS is claimed for either drop behaviour from this harness.
+

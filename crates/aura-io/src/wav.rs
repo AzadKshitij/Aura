@@ -185,6 +185,12 @@ pub enum IoError {
     Cancelled,
     /// An audio encoder failed.
     Encoder(String),
+    /// The file extension is not one Aura can import.
+    UnsupportedExtension { extension: String },
+    /// The audio is longer than the import limit allows.
+    TooLong { seconds: f64, max_seconds: f64 },
+    /// A FLAC or MP3 decoder reported an error.
+    Decode(String),
 }
 
 impl fmt::Display for IoError {
@@ -220,13 +226,26 @@ impl fmt::Display for IoError {
                 "stream ends with {samples} leftover samples, not a whole frame of {channels} channels"
             ),
             IoError::TooLarge { bytes } => {
-                write!(f, "{bytes} bytes exceeds the 4 GiB RIFF limit")
+                write!(f, "{bytes} bytes exceeds the 4 GiB audio limit")
             }
             IoError::FieldOverflow { field } => {
                 write!(f, "{field} does not fit its 32-bit WAV field")
             }
             IoError::Cancelled => write!(f, "export cancelled"),
             IoError::Encoder(message) => write!(f, "encoder error: {message}"),
+            IoError::UnsupportedExtension { extension } => {
+                write!(f, "unsupported audio file extension: .{extension}")
+            }
+            IoError::TooLong {
+                seconds,
+                max_seconds,
+            } => write!(
+                f,
+                "audio is {:.1} h long; the limit is {:.1} h",
+                seconds / 3600.0,
+                max_seconds / 3600.0
+            ),
+            IoError::Decode(message) => write!(f, "decode error: {message}"),
         }
     }
 }

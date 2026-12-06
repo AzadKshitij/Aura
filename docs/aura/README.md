@@ -34,7 +34,8 @@ If two documents disagree, stop and add a decision to `05` before coding.
 
 - Visuals: four screens exported (Record, Edit, Clean, Export). The component sticker sheets referenced by the design system were not exported.
 - Behavior: specified in `03` with stable IDs.
-- Code: working record → edit → clean → export path on Windows. `aura-record` captures the mic, `aura-doc` holds the edit list and 100-state undo, `aura-wave` builds peaks, `aura-dsp` does hum/de-ess/loudness, `aura-ai` runs an embedded RNNoise-class noise model behind a backend registry as the default and fallback (D-16, D-19), with an optional external DeepFilterNet CLI backend selected in the Cleanup model list and an explicit model downloader with progress and Cancel (D-20), `aura-io` reads, streams and exports WAV/FLAC, `aura-audio` plays through cpal, and `aura-ui` draws Record, Edit, Cleanup and Export. Long renders run on workers (D-18). Edits are still in memory only; the project file and autosave come next.
+- Code: working record → edit → clean → export path on Windows. `aura-record` captures the mic, `aura-doc` holds the edit list and 100-state undo, `aura-wave` builds peaks, `aura-dsp` does hum/de-ess/loudness, `aura-ai` runs an embedded RNNoise-class noise model behind a backend registry as the default and fallback (D-16, D-19), with an optional external DeepFilterNet CLI backend selected in the Cleanup model list and an explicit model downloader with progress and Cancel (D-20), `aura-io` reads and streams WAV/FLAC, `aura-audio` plays through cpal, and `aura-ui` draws Record, Edit, Cleanup and Export. Long renders run on workers (D-18). Edits are still in memory only; the project file and autosave come next.
+- Import: specified in `03` § Import and D-24. Aura opens WAV, FLAC, MP3 and `.aura` projects by drop, `Ctrl+O` or the Record overflow, converting each audio file to a mono 48 kHz working WAV in `%APPDATA%\Aura\imports` beside its `.aura`, with the original path kept as `origin` and 2 h / 4 GiB caps.
 - Kept out of the first-run flow by decision: model setup stays dropped (D-17; the model is embedded). Extra model files are optional and only fetched when the user presses download (D-20).
 
 ## Location
@@ -60,6 +61,8 @@ This set lives at `docs/aura/` in this repository. It is the behavioral contract
 - **Sheet**: a transient panel over the canvas (Cleanup, Export).
 - **Cleanup operation**: one adjustable group of passes (noise, hum, sibilance, loudness).
 - **Export**: flattening the edit list to a new file.
+- **Import**: the converted working copy of an opened audio file (mono, 48 kHz, 32-bit float) and its project in the imports folder, not the file the user handed over.
+- **Origin**: the untouched original path an import came from; metadata only, never written.
 
 ## Files
 

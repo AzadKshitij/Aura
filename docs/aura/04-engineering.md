@@ -14,12 +14,12 @@ This is the implementation shape implied by the behavior spec. It is not a final
 |---|---|---|
 | `aura-app` | Process, window lifecycle, command routing, wiring | Contain Rune view code |
 | `aura-ui` | Rune views, theme, input mapping, view models | Leak Rune types to other crates |
-| `aura-doc` | Project, take metadata, edit list, undo, autosave, the single render path (model noise, then DSP passes) | Touch the audio device |
+| `aura-doc` | Project, take metadata, edit list, undo, autosave, the single render path (model noise, then DSP passes), the import pipeline (decode with caps, mono downmix, resample, working-copy write, `origin`) | Touch the audio device |
 | `aura-audio` | Output device, transport, preview cache, scheduling | Decode or write files |
 | `aura-record` | WASAPI capture (mic and loopback), levels, device events | Apply cleanup |
-| `aura-dsp` | Trim, fade, normalize, gain, de-hum, de-ess, loudness | Know about the UI |
+| `aura-dsp` | Trim, fade, normalize, gain, de-hum, de-ess, loudness, sample-rate conversion for import (D-24) | Know about the UI |
 | `aura-ai` | Denoise backend trait + model registry, embedded noise model, the external DeepFilterNet CLI adapter, explicit model downloader, strength mapping, resampling, model metadata | Block the audio callback; touch the UI; touch the network except for explicit user-initiated model downloads (D-20) |
-| `aura-io` | WAV/MP3/FLAC read and write, paths, recovery, export | Own playback |
+| `aura-io` | WAV/MP3/FLAC read (Symphonia for FLAC and MP3, the existing reader for WAV) and write, paths, recovery, export | Own playback |
 | `aura-wave` | Peak pyramids, waveform geometry, hit testing | Render widgets |
 
 Rune appears only in `aura-ui`. `aura-app` passes plain data and commands across the boundary. Every crate keeps `#![forbid(unsafe_code)]`; the LADSPA helper that needed `unsafe` was withdrawn with D-20's narrowing.
@@ -36,7 +36,8 @@ struct Project {
 }
 
 struct Take {
-    source: PathBuf,   // immutable WAV
+    source: PathBuf,   // immutable WAV (the working copy, for an import)
+    origin: Option<PathBuf>, // untouched original an import came from (D-24)
     sample_rate: u32,
     channels: u16,     // mono in v1
     frames: u64,
@@ -55,6 +56,7 @@ enum EditOp {
 ```
 
 - The source is read-only. Every edit is a range operation on the edit list.
+- An import's `source` is its working copy under `%APPDATA%\Aura\imports` (`AURA_IMPORTS_DIR` overrides the folder); `origin` is metadata only and the original is opened read-only, never for writing (D-24).
 - `Cleanup` is one entry. Reapplying replaces its settings; it never stacks.
 - Undo stores edit-list snapshots. They are small because the audio is not copied.
 - Selection, zoom and playhead live in the UI and are not serialized.
@@ -63,6 +65,8 @@ enum EditOp {
 ## Pipelines
 
 **Record.** Device → 10 ms chunks → ring buffer → WAV writer (24-bit PCM, 48 kHz mono, **proposed**) plus an incremental peak builder → UI at 30 fps. Stop writes the RIFF sizes, flushes, then finalizes peaks. Capture and writing happen off the UI thread.
+
+**Import.** Read the chosen WAV, FLAC or MP3 in `aura-io` (Symphonia for FLAC and MP3, the existing WAV reader for WAV) with the caps applied while decoding: stop past 2 hours of decoded audio or a 4 GiB input and write nothing (D-24). Downmix to mono by channel average, resample to 48 kHz in `aura-dsp`, then write the F32 working WAV atomically (`.part`, then rename) into `%APPDATA%\Aura\imports`, save its `.aura` beside it, and record `origin`. The original is opened read-only and the whole conversion runs off the UI thread, so a failed or cancelled import leaves no working file (D-18, D-24).
 
 **Preview.** Source → edit list → f32 segment → preview cache. Cache key: take id + edit-list hash + range + cleanup settings. Playback streams from the cache, so transport never waits on DSP.
 
@@ -92,6 +96,7 @@ enum EditOp {
 ## Testing
 
 - **Unit:** range math, edit-list application, undo/redo, zero-crossing snap, WAV round-trip, resampling.
+- **Import:** committed FLAC and MP3 fixtures (44.1 kHz mono) and the stereo 44.1 kHz WAVs written by the `aura-doc` tests run through the pipeline and assert a mono 48 kHz F32 working WAV, an unchanged hash of the input, `origin` set and the `.aura` beside the working file. The caps are exercised with scaled-down limits (0.001 s, 0.5 s and 1 s, and 1000 bytes) plus the decode-time cap on a real 3 s MP3 written without an Xing header, so no multi-hour or 4 GiB file is needed; a corrupt and a cancelled import each assert no working file is left behind (D-24).
 - **Golden audio:** fixed WAV through trim, fade, normalize, gain and each cleanup pass; compare peak, RMS and sample hash where deterministic. The denoiser has its own golden tests in `crates/aura-ai/tests`: length, finiteness, determinism, a noise-only RMS drop and a speech-like retention tolerance, plus the amount-to-strength mapping.
 - **Responsiveness:** a UI test holds a worker busy on a long take and asserts the poll callback returns in under 50 ms with the processing indicator set.
 - **External denoisers:** adapter tests against a fake child process cover success, missing model, non-zero exit, crash mid-render and timeout, and assert Cleanup falls back to the embedded backend in each failure. Real-tool smoke tests (`deep-filter.exe`) run only when the explicit `AURA_DEEP_FILTER_EXE` override is set, and are skipped with a `SKIP:` line by the default `cargo test --workspace` (D-20). Downloader tests run against a local HTTP server with a fixture file, never an external network, and cover cancel, bad checksum and progress; a pinned-download smoke stays skipped unless `AURA_DOWNLOAD_SMOKE=1`.
@@ -99,7 +104,7 @@ enum EditOp {
 - **Integration:** record 5 s → select → trim → clean → export → reopen; assert file sizes and durations.
 - **UI:** view-model tests for every requirement ID. If Rune has no headless harness, test the view model and keep rendering thin.
 - **Benchmarks:** playback latency, preview time, export speed, peak build.
-- **Acceptance:** run the ten scenarios in `03-interaction-spec.md` before calling v1 done.
+- **Acceptance:** run every scenario in `03-interaction-spec.md` before calling v1 done.
 
 ## Build order
 
@@ -110,7 +115,8 @@ enum EditOp {
 5. `aura-dsp` + Cleanup: fade, normalize, gain, de-hum, de-ess, loudness.
 6. `aura-ai`: embedded noise model, strength mapping, then Cleanup uses it (D-16). No required first-run install (D-17). The external DeepFilterNet CLI adapter and the explicit downloader follow once the embedded path is green (D-20).
 7. Export: WAV, MP3, FLAC, progress, done, errors.
-8. Polish: keyboard map, confirmations, recovery, performance.
+8. Import (D-24): WAV, FLAC and MP3 decode, the mono/48 kHz conversion, the caps, the working copy and `Recent`. Do this before the polish pass, so the drop overlay and the replace confirmation land on a working import.
+9. Polish: keyboard map, confirmations, recovery, performance.
 
 ## Open engineering questions
 

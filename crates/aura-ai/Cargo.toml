@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aura-dsp = { path = "../aura-dsp" }
 aura-io = { path = "../aura-io" }
 nnnoiseless = { version = "0.5.2", default-features = false }
 # TLS for the explicit model download. `rustls` is pinned to the `ring`

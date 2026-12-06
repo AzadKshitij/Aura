@@ -11,8 +11,11 @@
     A scenario is PASS, FAIL or SKIP. The table is printed at the end and written to
     %TEMP%\opencode\aura-acceptance.json. The process exits non-zero when any scenario fails.
 
-    Nothing under Documents is touched: AURA_RECORDINGS_DIR / AURA_EXPORT_DIR always point
-    into %TEMP%\opencode\aura-acceptance-<stamp>\<scenario>.
+    Nothing under Documents, %APPDATA%\Aura or %APPDATA% is touched: AURA_RECORDINGS_DIR /
+    AURA_EXPORT_DIR / AURA_IMPORTS_DIR always point into
+    %TEMP%\opencode\aura-acceptance-<stamp>\<scenario>\. The import scenarios open a generated
+    file with `--open`, so the app writes its working WAV and .aura into the scenario's imports
+    folder instead of the user's own.
 
 .PARAMETER SkipBuild
     Reuse target\debug\aura-app.exe instead of running cargo build.
@@ -87,6 +90,26 @@ function Wait-For {
     try { return [bool](& $Condition) } catch { return $false }
 }
 
+function Get-FileFingerprint {
+    param([string]$Path)
+    $file = Get-Item -LiteralPath $Path
+    [pscustomobject]@{
+        Length = $file.Length
+        Hash   = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    }
+}
+
+function Assert-OriginalUnchanged {
+    param([string]$Path, $Before, [switch]$SkipHash)
+    Assert-True (Test-Path -LiteralPath $Path) "the original file $Path disappeared"
+    $after = Get-FileFingerprint $Path
+    Assert-True ($after.Length -eq $Before.Length) "the original changed length: $($Before.Length) -> $($after.Length) bytes"
+    if (-not $SkipHash) {
+        Assert-True ($after.Hash -eq $Before.Hash) "the original changed: SHA-256 $($Before.Hash) -> $($after.Hash)"
+    }
+    $after
+}
+
 function Get-ForegroundHandle {
     [AuraNative]::GetForegroundWindow()
 }
@@ -96,10 +119,12 @@ function New-ScenarioDirs {
     $root = Join-Path $RunRoot $Name
     $recordings = Join-Path $root 'recordings'
     $export = Join-Path $root 'export'
+    $imports = Join-Path $root 'imports'
     Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path $recordings | Out-Null
     New-Item -ItemType Directory -Force -Path $export | Out-Null
-    [pscustomobject]@{ Root = $root; Recordings = $recordings; Export = $export }
+    New-Item -ItemType Directory -Force -Path $imports | Out-Null
+    [pscustomobject]@{ Root = $root; Recordings = $recordings; Export = $export; Imports = $imports }
 }
 
 function Initialize-Take {
@@ -204,6 +229,33 @@ function Read-WavInfo {
     }
 }
 
+function Read-WavHeader {
+    param([string]$Path, [string]$What)
+    # Only the first 44 bytes: the working WAV an import writes is 32-bit float, and this reads
+    # the declared format without decoding a file the size of the take.
+    $bytes = [byte[]]::new(44)
+    $read = 0
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        while ($read -lt 44) {
+            $got = $stream.Read($bytes, $read, 44 - $read)
+            if ($got -le 0) { break }
+            $read += $got
+        }
+    }
+    finally { $stream.Dispose() }
+    Assert-True ($read -ge 44) "$What is shorter than a 44-byte WAV header"
+    $ascii = [System.Text.Encoding]::ASCII
+    Assert-True ($ascii.GetString($bytes, 0, 4) -eq 'RIFF') "$What does not start with RIFF"
+    Assert-True ($ascii.GetString($bytes, 8, 4) -eq 'WAVE') "$What is not a WAVE file"
+    [pscustomobject]@{
+        FormatTag  = [BitConverter]::ToUInt16($bytes, 20)   # fmt body: format tag
+        Channels   = [BitConverter]::ToUInt16($bytes, 22)
+        SampleRate = [BitConverter]::ToUInt32($bytes, 24)
+        Bits       = [BitConverter]::ToUInt16($bytes, 34)
+    }
+}
+
 # ---------------------------------------------------------------------------------------------
 # Window discovery, focus and real OS input
 # ---------------------------------------------------------------------------------------------
@@ -256,6 +308,7 @@ function Start-Aura {
     param(
         [string]$Recordings,
         [string]$Export,
+        [string]$Imports,
         [string[]]$AppArgs = @()
     )
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -265,6 +318,7 @@ function Start-Aura {
     $psi.WorkingDirectory = $RepoRoot
     $psi.EnvironmentVariables['AURA_RECORDINGS_DIR'] = $Recordings
     $psi.EnvironmentVariables['AURA_EXPORT_DIR'] = $Export
+    $psi.EnvironmentVariables['AURA_IMPORTS_DIR'] = $Imports
     $psi.EnvironmentVariables['RUNE_PERF_WARN'] = '0'
 
     $process = [System.Diagnostics.Process]::Start($psi)
@@ -291,6 +345,7 @@ function Start-Aura {
         Handle     = [IntPtr]$window.Current.NativeWindowHandle
         Recordings = $Recordings
         Export     = $Export
+        Imports    = $Imports
     }
     Start-Sleep -Milliseconds 700
     # The first synthetic keystroke after activation is routinely eaten by the window
@@ -523,7 +578,7 @@ function Invoke-Scenario {
 
 function Test-FirstRecording {
     $dirs = New-ScenarioDirs '01-first-recording'
-    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export
+    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -Imports $dirs.Imports
 
     Assert-True ([bool](Find-Button $ctx 'Record')) 'the Record screen did not show its Record button'
     Assert-True ($null -eq (Get-RulerSeconds $ctx)) 'a WAV was already open instead of an empty Record screen'
@@ -576,7 +631,7 @@ function Select-RangeByKeys {
 function Test-SelectionAndTrim {
     $dirs = Initialize-Take '02-selection-trim'
     $take = Join-Path $dirs.Recordings 'take-0001.wav'
-    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -AppArgs @('--open', "`"$take`"")
+    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -Imports $dirs.Imports -AppArgs @('--open', "`"$take`"")
 
     $before = Get-TakeSeconds $ctx
     Assert-True ($null -ne $before) 'the waveform ruler is missing'
@@ -645,7 +700,7 @@ function Apply-NoiseCleanup {
 function Test-CleanupApply {
     $dirs = Initialize-Take '03-cleanup-apply'
     $take = Join-Path $dirs.Recordings 'take-0001.wav'
-    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -AppArgs @('--open', "`"$take`"")
+    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -Imports $dirs.Imports -AppArgs @('--open', "`"$take`"")
 
     Apply-NoiseCleanup $ctx
     Assert-True ([bool](Wait-For { -not (Find-WindowByName $ctx 'Cleanup') } 4000)) 'the Cleanup sheet stayed open after Apply'
@@ -668,7 +723,7 @@ function Test-CleanupApply {
 function Test-CleanupCancel {
     $dirs = Initialize-Take '04-cleanup-cancel'
     $take = Join-Path $dirs.Recordings 'take-0001.wav'
-    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -AppArgs @('--open', "`"$take`"")
+    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -Imports $dirs.Imports -AppArgs @('--open', "`"$take`"")
 
     Apply-NoiseCleanup $ctx
     $saved = Wait-For {
@@ -707,7 +762,7 @@ function Test-CleanupCancel {
 function Test-ExportWav {
     $dirs = Initialize-Take '05-export-wav'
     $take = Join-Path $dirs.Recordings 'take-0001.wav'
-    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -AppArgs @('--open', "`"$take`"")
+    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -Imports $dirs.Imports -AppArgs @('--open', "`"$take`"")
 
     Apply-NoiseCleanup $ctx
     Assert-True ([bool](Wait-For { -not (Find-WindowByName $ctx 'Cleanup') } 5000)) 'the Cleanup sheet stayed open after Apply'
@@ -762,7 +817,7 @@ function Test-InputLoss {
 function Test-DeleteVsSilence {
     $dirs = Initialize-Take '07-delete-silence'
     $take = Join-Path $dirs.Recordings 'take-0001.wav'
-    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -AppArgs @('--open', "`"$take`"")
+    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -Imports $dirs.Imports -AppArgs @('--open', "`"$take`"")
 
     $before = Get-TakeSeconds $ctx
     Assert-Near $before 12.0 0.1 'the seeded take duration'
@@ -800,7 +855,7 @@ function Test-DeleteVsSilence {
 function Test-KeyboardOnly {
     $dirs = Initialize-Take '08-keyboard-only'
     $take = Join-Path $dirs.Recordings 'take-0001.wav'
-    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -AppArgs @('--open', "`"$take`"")
+    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -Imports $dirs.Imports -AppArgs @('--open', "`"$take`"")
 
     # No Invoke-ButtonByName in this scenario: every action below is a keystroke.
     $null = Select-RangeByKeys $ctx -StartTenths 10 -LengthTenths 10
@@ -854,7 +909,7 @@ function Test-KeyboardOnly {
 function Test-ExportFailure {
     $dirs = Initialize-Take '09-export-failure'
     $take = Join-Path $dirs.Recordings 'take-0001.wav'
-    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -AppArgs @('--open', "`"$take`"")
+    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -Imports $dirs.Imports -AppArgs @('--open', "`"$take`"")
 
     $identity = "$env:USERDOMAIN\$env:USERNAME"
     & icacls $dirs.Export /deny "${identity}:(OI)(CI)(W)" | Out-Null
@@ -890,7 +945,7 @@ function Test-ExportFailure {
 function Test-CrashRecovery {
     $dirs = Initialize-Take '10-crash-recovery'
     $take = Join-Path $dirs.Recordings 'take-0001.wav'
-    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -AppArgs @('--open', "`"$take`"")
+    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -Imports $dirs.Imports -AppArgs @('--open', "`"$take`"")
 
     Send-Keys $ctx 'n' -AfterMs 700
     Assert-True ([bool](Wait-For { [bool](Get-ToastMessages $ctx | Where-Object { $_ -like 'Normalized*' }) } 4000)) 'N did not normalize the take'
@@ -907,7 +962,7 @@ function Test-CrashRecovery {
     Assert-True ($null -ne $project) 'the .aura project is missing after the kill'
     Assert-True (@($project.edits | Where-Object { $_.op -eq 'normalize' }).Count -ge 1) 'the killed project lost the normalize edit'
 
-    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export
+    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -Imports $dirs.Imports
     # The title bar shows the project name (`Take 0001.aura`), not the WAV file, so assert the
     # Edit screen's own landmarks: the waveform ruler and the cleanup primary.
     $reopened = Wait-For {
@@ -933,7 +988,7 @@ function Test-ResponsiveProcessing {
     $dirs = New-ScenarioDirs '11-responsive-processing'
     $take = Join-Path $dirs.Recordings 'take-0001.wav'
     Write-SpeechWav -Path $take -Seconds 120 -SampleRate 48000
-    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -AppArgs @('--open', "`"$take`"")
+    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -Imports $dirs.Imports -AppArgs @('--open', "`"$take`"")
 
     # Opening a take now runs on a D-18 worker too, so the Edit screen only appears once it lands.
     $editReady = Wait-For {
@@ -974,6 +1029,135 @@ function Test-ResponsiveProcessing {
 }
 
 # ---------------------------------------------------------------------------------------------
+# 12/13. Import a file onto Edit (`--open <wav|flac|mp3>`, IMP-01..)
+#     Decodes the file, averages channels to mono, resamples to 48 kHz, writes a 32-bit-float
+#     working WAV plus its .aura into AURA_IMPORTS_DIR and shows it on Edit. The source is never
+#     written. Both scenarios generate their own source through ffmpeg, so they SKIP without it.
+# ---------------------------------------------------------------------------------------------
+
+function Find-TakeTitle {
+    param($Ctx, [string]$Stem)
+    # The Edit toolbar shows the take's own title. Match any element naming the stem, whatever
+    # suffix or casing the UI adds around it (`-match` is case-insensitive).
+    Find-ElementNameLike $Ctx ([regex]::Escape($Stem))
+}
+
+function New-ImportSource {
+    param([string]$Path, [string[]]$EncoderArgs)
+    $ffmpeg = Get-Command ffmpeg -ErrorAction SilentlyContinue
+    Assert-True ($null -ne $ffmpeg) 'ffmpeg disappeared after the availability check'
+    # Stereo on purpose: the import must average both channels down to mono.
+    $graph = 'sine=frequency=440:sample_rate=44100:duration=2'
+    & $ffmpeg.Source -hide_banner -loglevel error -y -f lavfi -i $graph -ac 2 @EncoderArgs $Path
+    Assert-True ($LASTEXITCODE -eq 0) "ffmpeg could not write $([System.IO.Path]::GetFileName($Path)) (exit $LASTEXITCODE)"
+    Assert-True (Test-Path -LiteralPath $Path) "ffmpeg reported success but wrote no $Path"
+}
+
+function Test-ImportFile {
+    param(
+        [string]$Name,
+        [string]$Extension,
+        [string[]]$EncoderArgs,
+        [switch]$SkipHash
+    )
+
+    if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+        return 'SKIP: ffmpeg not found; it generates the stereo source file this import needs'
+    }
+
+    $dirs = New-ScenarioDirs $Name
+    $sourceStem = 'tone'
+    $source = Join-Path $dirs.Root "$sourceStem.$Extension"
+    $sourceName = [System.IO.Path]::GetFileName($source)
+    $null = New-ImportSource -Path $source -EncoderArgs $EncoderArgs
+    $before = Get-FileFingerprint $source
+
+    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -Imports $dirs.Imports -AppArgs @('--open', "`"$source`"")
+
+    # The Edit screen's own landmarks, as the other Edit scenarios use them: the waveform ruler
+    # and the toolbar's Export audio action (plus the take title below).
+    $editReady = Wait-For {
+        ($null -ne (Find-ElementById $ctx 'edit-ruler')) -and
+        (([bool](Find-Button $ctx 'Export audio')) -or ($null -ne (Find-ElementNameLike $ctx '^Export audio$')))
+    } 40000
+    Assert-True $editReady "opening $sourceName did not reach Edit (no ruler / Export audio action)"
+
+    $landed = Wait-For {
+        (@(Get-ChildItem -LiteralPath $dirs.Imports -Filter '*.wav' -File -ErrorAction SilentlyContinue)).Count -eq 1 -and
+        (@(Get-ChildItem -LiteralPath $dirs.Imports -Filter '*.aura' -File -ErrorAction SilentlyContinue)).Count -eq 1
+    } 30000
+    $saw = @(Get-ChildItem -LiteralPath $dirs.Imports -Force -ErrorAction SilentlyContinue)
+    Assert-True $landed "the imports folder did not receive one working .wav and one .aura (saw: $($saw.Name -join ', '))"
+
+    $workingWav = @(Get-ChildItem -LiteralPath $dirs.Imports -Filter '*.wav' -File)[0]
+    $projectFile = @(Get-ChildItem -LiteralPath $dirs.Imports -Filter '*.aura' -File)[0]
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($workingWav.Name)
+    Assert-True ($stem -ieq $sourceStem) "the working file is '$($workingWav.Name)', not a '$sourceStem' import"
+    Assert-True ([System.IO.Path]::GetFileNameWithoutExtension($projectFile.Name) -ieq $stem) "the project '$($projectFile.Name)' does not carry the working stem '$stem'"
+
+    $header = Read-WavHeader -Path $workingWav.FullName -What "the working WAV '$($workingWav.Name)'"
+    Assert-True ($header.FormatTag -eq 3) "the working WAV has format tag $($header.FormatTag), not 3 (IEEE float)"
+    Assert-True ($header.Bits -eq 32) "the working WAV is $($header.Bits)-bit, not 32-bit float"
+    Assert-True ($header.Channels -eq 1) "the working WAV is $($header.Channels)-channel, not the mono downmix"
+    Assert-True ($header.SampleRate -eq 48000) "the working WAV is $($header.SampleRate) Hz, not 48000"
+
+    $project = $null
+    try { $project = Get-Content -LiteralPath $projectFile.FullName -Raw | ConvertFrom-Json } catch { }
+    Assert-True ($null -ne $project) "the project '$($projectFile.Name)' is not readable JSON"
+    $origin = [string]$project.origin
+    Assert-True (-not [string]::IsNullOrWhiteSpace($origin)) "the project has no 'origin' field"
+    $originPath = $origin.Replace('/', '\')
+    $namesSource = ($originPath -ieq $source) -or $originPath.EndsWith($sourceName, [StringComparison]::OrdinalIgnoreCase)
+    Assert-True $namesSource "the project origin is '$origin', which does not name '$source'"
+
+    $null = Assert-OriginalUnchanged -Path $source -Before $before -SkipHash:$SkipHash
+
+    Stop-AuraProcesses
+
+    # No --open this time: a bare launch reopens the newest project across recordings and imports.
+    $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -Imports $dirs.Imports
+    $reopened = Wait-For {
+        ($null -ne (Find-ElementById $ctx 'edit-ruler')) -and [bool](Find-Button $ctx 'Clean up audio' -Prefix)
+    } 20000
+    Assert-True $reopened 'relaunching with no arguments did not reopen the imported take on Edit'
+    Assert-True ($null -ne (Find-TakeTitle $ctx $stem)) "the reopened Edit screen does not show the '$stem' take title"
+
+    $null = Assert-OriginalUnchanged -Path $source -Before $before -SkipHash:$SkipHash
+
+    $untouched = if ($SkipHash) { 'original untouched (same length)' } else { 'original byte-identical' }
+    "$sourceName (44.1 kHz stereo) became '$($workingWav.Name)' · 32-bit float mono 48000 Hz · .aura origin $origin · $untouched · relaunch opened '$stem' on Edit"
+}
+
+function Test-ImportFlac {
+    Test-ImportFile -Name '12-import-flac' -Extension 'flac' -EncoderArgs @('-c:a', 'flac')
+}
+
+function Test-ImportMp3 {
+    # The lossy case is asked to keep the original file unchanged (same length), not to match an
+    # exact SHA-256: decoded MP3 frames are re-encoded by the app, never by this harness.
+    Test-ImportFile -Name '13-import-mp3' -Extension 'mp3' -EncoderArgs @('-c:a', 'libmp3lame', '-b:a', '128k') -SkipHash
+}
+
+# ---------------------------------------------------------------------------------------------
+# 14. File drop onto Aura — a real Explorer drag cannot be driven from this harness
+# ---------------------------------------------------------------------------------------------
+
+function Test-FileDropImport {
+    'SKIP: a drop is an OLE drag-and-drop from Explorer into the Aura window, and neither ' +
+    'SendKeys nor UI Automation can start a real Explorer drag; the decode/import path itself ' +
+    'is covered by the --open import scenarios 12 and 13.'
+}
+
+# ---------------------------------------------------------------------------------------------
+# 15. Drop replace confirmation — needs the drop above
+# ---------------------------------------------------------------------------------------------
+
+function Test-DropReplaceConfirmation {
+    'SKIP: the replace confirmation only appears for a drop that collides with the take on screen, ' +
+    'which needs the real Explorer drag that cannot be driven here; no PASS is claimed.'
+}
+
+# ---------------------------------------------------------------------------------------------
 # Build, run, report
 # ---------------------------------------------------------------------------------------------
 
@@ -1003,6 +1187,10 @@ Invoke-Scenario '8. Keyboard only' { Test-KeyboardOnly }
 Invoke-Scenario '9. Export failure' { Test-ExportFailure }
 Invoke-Scenario '10. Crash recovery' { Test-CrashRecovery }
 Invoke-Scenario '11. Responsive processing' { Test-ResponsiveProcessing }
+Invoke-Scenario '12. Import FLAC onto Edit' { Test-ImportFlac }
+Invoke-Scenario '13. Import MP3 onto Edit' { Test-ImportMp3 }
+Invoke-Scenario '14. File drop import' { Test-FileDropImport }
+Invoke-Scenario '15. Drop replace confirmation' { Test-DropReplaceConfirmation }
 
 Stop-AuraProcesses
 

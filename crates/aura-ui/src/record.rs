@@ -27,10 +27,14 @@ use std::time::Duration;
 use aura_io::{WavFormat, WavWriter};
 use aura_record::{Level, Recorder};
 use rune::color::Color;
-use rune::{Align, Cx, El, Key, KeyEvent, Tx, col, el, row, text};
+use rune::{Align, Cx, El, FileDialogOptions, Key, KeyEvent, Side, Tx, col, el, row, text};
 
-use crate::components::{ChipTone, button_with_icon, chip as chip_component, title_bar};
-use crate::icons::{Glyph, icon_at};
+use crate::components::{
+    ChipTone, button_icon, button_secondary, button_with_icon, chip as chip_component, title_bar,
+};
+use crate::edit;
+use crate::icons::{Glyph, icon, icon_at};
+use crate::library;
 use crate::theme::{MOTION, Theme, initial_dark, radius, space};
 use crate::timecode::{format_khz, format_timecode, seconds_to_tenths};
 
@@ -84,6 +88,14 @@ pub struct State {
     level: Level,
     /// Frame clock when `Recorder::is_running` first went false during the active take.
     input_lost_since: Option<f64>,
+    /// The `···` overflow menu is up (REC-12).
+    menu_open: bool,
+    /// The newest projects, loaded when the menu opens, for its Recent section.
+    recent: Vec<library::RecentEntry>,
+    /// The `About Aura` sheet is up.
+    about_open: bool,
+    /// The keyboard map sheet is up.
+    shortcuts_open: bool,
 }
 
 impl Default for State {
@@ -102,12 +114,55 @@ impl State {
             notice: None,
             level: Level::default(),
             input_lost_since: None,
+            menu_open: false,
+            recent: Vec::new(),
+            about_open: false,
+            shortcuts_open: false,
         };
         // A headless snapshot has no one to record for and must not grab the microphone.
         if !rune::is_headless() {
             state.open_input();
         }
         state
+    }
+
+    /// Open the `···` overflow (REC-12), loading the Recent section from the project folders.
+    pub fn open_menu(&mut self) {
+        self.menu_open = true;
+        self.about_open = false;
+        self.shortcuts_open = false;
+        self.recent = library::recent_projects(5);
+    }
+
+    /// Close the menu, the keyboard map and About, whichever are up.
+    pub fn close_overlays(&mut self) {
+        self.menu_open = false;
+        self.about_open = false;
+        self.shortcuts_open = false;
+    }
+
+    /// Whether a take is being captured right now, so an open or a drop must wait.
+    pub(crate) fn is_recording(&self) -> bool {
+        matches!(self.status, Status::Recording)
+    }
+
+    /// Whether any menu or sheet is over the Record page.
+    fn overlay_open(&self) -> bool {
+        self.menu_open || self.about_open || self.shortcuts_open
+    }
+
+    /// Show the keyboard map from the menu.
+    fn open_shortcuts(&mut self) {
+        self.menu_open = false;
+        self.about_open = false;
+        self.shortcuts_open = true;
+    }
+
+    /// Show the About sheet from the menu.
+    fn open_about(&mut self) {
+        self.menu_open = false;
+        self.shortcuts_open = false;
+        self.about_open = true;
     }
 
     /// Show a launch problem (a project that would not load) inline on Record, never a modal.
@@ -395,6 +450,14 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         && !event.mods.logo
         && !event.mods.shift;
 
+    // REC-12: an open menu or sheet closes first, before Esc stops the take.
+    if matches!(event.key, Key::Escape) && bare && state.overlay_open() {
+        if !tx.key_repeat() {
+            state.close_overlays();
+        }
+        return true;
+    }
+
     match &event.key {
         Key::Text(typed) if typed == " " && bare => {
             if !tx.key_repeat() {
@@ -420,6 +483,9 @@ pub trait Host: 'static {
     fn record_state(&self) -> Option<&State>;
     /// The record state mutably, when the Record screen owns the window.
     fn record_state_mut(&mut self) -> Option<&mut State>;
+    /// Open a file the person picked or dropped. The app shell replaces the screen with the
+    /// opening take; a host that only draws Record ignores it.
+    fn open_path(&mut self, _path: PathBuf) {}
 }
 
 impl Host for State {
@@ -444,12 +510,19 @@ pub fn view<S: Host>(shell: &S, cx: &mut Cx<S>) -> El {
         Some(recorder) => format!("MONO · {}", format_khz(recorder.sample_rate())),
         None => "MONO".to_owned(),
     };
-    let bar = title_bar::<S>(
-        &theme,
-        cx.is_maximized(),
-        chip_component(&theme, ChipTone::Neutral, &monitor, false),
-        true,
-    );
+    let trailing = row()
+        .gap(space::SM)
+        .child(chip_component(&theme, ChipTone::Neutral, &monitor, false))
+        .child(
+            button_icon(&theme, Glyph::More, "More", None, false)
+                .key("record-overflow")
+                .on_press(|s: &mut S| {
+                    if let Some(state) = s.record_state_mut() {
+                        state.open_menu();
+                    }
+                }),
+        );
+    let bar = title_bar::<S>(&theme, cx.is_maximized(), trailing, true);
 
     let content = col()
         .w_full()
@@ -473,12 +546,325 @@ pub fn view<S: Host>(shell: &S, cx: &mut Cx<S>) -> El {
         .child(record_button::<S>(&theme, state))
         .child(status_area::<S>(&theme, state));
 
-    col()
+    let mut root = col()
         .w_full()
         .h_full()
         .fill(theme.canvas)
         .child(bar)
-        .child(content)
+        .child(content);
+    // REC-12: the menu, then the map and About over it, in the order they open.
+    if state.menu_open {
+        root = root
+            .child(menu_scrim::<S>(&theme))
+            .child(menu_popover::<S>(state, &theme));
+    }
+    if state.shortcuts_open {
+        root = root
+            .child(sheet_scrim())
+            .child(shortcuts_layer::<S>(&theme));
+    }
+    if state.about_open {
+        root = root.child(sheet_scrim()).child(about_layer::<S>(&theme));
+    }
+    root
+}
+
+/// A transparent cover that closes the overflow on a press anywhere else.
+fn menu_scrim<S: Host>(t: &Theme) -> El {
+    el().absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(t.canvas.alpha(0.0))
+        .on_background_press(|s: &mut S| {
+            if let Some(state) = s.record_state_mut() {
+                state.menu_open = false;
+            }
+        })
+}
+
+/// The 20% dim under the keyboard map and About, as on Edit's sheets: it leaves the 56 pt title
+/// bar readable, and black dims in both themes.
+fn sheet_scrim() -> El {
+    el().pin(Some(0.0), Some(56.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(0.20))
+}
+
+/// The `···` overflow (REC-12): open a recording, the recent projects, the keyboard map and
+/// About. Anchored under its trigger in the title bar.
+fn menu_popover<S: Host>(state: &State, t: &Theme) -> El {
+    let mut list = col().w(236.0).gap(2.0);
+    list = list.child(menu_entry::<S>(
+        t,
+        Glyph::Folder,
+        "Open recording…",
+        "record-open",
+        true,
+        |s, tx| {
+            if let Some(state) = s.record_state_mut() {
+                state.menu_open = false;
+            }
+            tx.open_file(open_dialog_options(), |s: &mut S, result, _| match result {
+                Ok(Some(path)) => {
+                    if let Some(state) = s.record_state_mut() {
+                        state.close_overlays();
+                    }
+                    s.open_path(path);
+                }
+                Ok(None) => {}
+                Err(message) => {
+                    if let Some(state) = s.record_state_mut() {
+                        state.set_notice(message.to_string());
+                    }
+                }
+            });
+        },
+    ));
+    list = list.child(menu_label(t, "Recent"));
+    if state.recent.is_empty() {
+        list = list.child(menu_entry::<S>(
+            t,
+            Glyph::File,
+            "No recent projects",
+            "record-recent-empty",
+            false,
+            |_, _| {},
+        ));
+    } else {
+        for (index, entry) in state.recent.iter().take(5).enumerate() {
+            let path = entry.project_file.clone();
+            let key = format!("record-recent-{index}");
+            list = list.child(recent_row::<S>(t, entry, &key, move |s, _| {
+                if let Some(state) = s.record_state_mut() {
+                    state.close_overlays();
+                }
+                s.open_path(path.clone());
+            }));
+        }
+    }
+    list = list
+        .child(menu_divider(t))
+        .child(menu_entry::<S>(
+            t,
+            Glyph::Help,
+            "Keyboard shortcuts",
+            "record-shortcuts",
+            true,
+            |s, _| {
+                if let Some(state) = s.record_state_mut() {
+                    state.open_shortcuts();
+                }
+            },
+        ))
+        .child(menu_entry::<S>(
+            t,
+            Glyph::File,
+            "About",
+            "record-about",
+            true,
+            |s, _| {
+                if let Some(state) = s.record_state_mut() {
+                    state.open_about();
+                }
+            },
+        ));
+    crate::components::popover(t, list).w(252.0).anchored(
+        "record-overflow",
+        Side::Bottom,
+        Align::End,
+        6.0,
+    )
+}
+
+/// The dialog the picker opens: one audio take or a saved project.
+fn open_dialog_options() -> FileDialogOptions {
+    FileDialogOptions {
+        title: "Open recording".to_owned(),
+        ..FileDialogOptions::default()
+    }
+    .filter("Audio or project", &["wav", "flac", "mp3", "aura"])
+}
+
+/// One 40 pt menu row: a leading glyph and a label, hovered in the subtle surface.
+fn menu_entry<S: Host>(
+    t: &Theme,
+    glyph: Glyph,
+    label: &str,
+    key: &str,
+    enabled: bool,
+    action: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let mut body = row()
+        .key(key)
+        .h(40.0)
+        .w_full()
+        .px(space::SM)
+        .gap(space::SM)
+        .center_y()
+        .radius(radius::SM)
+        .fill(t.surface.alpha(0.0))
+        .role("button")
+        .label(label)
+        .child(icon(glyph, t.text).offset(0.0, -0.5))
+        .child(text(label).nowrap().font(t.ui(14.0, 500.0)).color(t.text));
+    if enabled {
+        body = body
+            .hover_fill(t.surface_subtle)
+            .press_fill(t.neutral_90)
+            .hover_motion(MOTION, MOTION)
+            .press_motion(MOTION, MOTION)
+            .focusable(true)
+            .focus_ring(2.0, 2.0, t.text)
+            .on_press_tx(action);
+    } else {
+        body = body.disabled(true).opacity(0.4);
+    }
+    body
+}
+
+/// A section title inside the menu.
+fn menu_label(t: &Theme, label: &str) -> El {
+    row().h(24.0).w_full().px(space::SM).items_center().child(
+        text(label)
+            .nowrap()
+            .font(t.mono(11.0, 600.0))
+            .color(t.text_muted),
+    )
+}
+
+/// The folder a recent project lives in, for the row's second line (IMP-05: "each with its name
+/// and folder").
+fn recent_folder(entry: &library::RecentEntry) -> Option<String> {
+    entry
+        .project_file
+        .parent()
+        .map(|folder| folder.to_string_lossy().into_owned())
+        .filter(|folder| !folder.is_empty())
+}
+
+/// A recent row's accessible label: the project's name and the folder it lives in.
+fn recent_label(entry: &library::RecentEntry) -> String {
+    match recent_folder(entry) {
+        Some(folder) => format!("{} — {folder}", entry.name),
+        None => entry.name.clone(),
+    }
+}
+
+/// One Recent row: the project's name over the folder it lives in, opening the project (IMP-05).
+fn recent_row<S: Host>(
+    t: &Theme,
+    entry: &library::RecentEntry,
+    key: &str,
+    action: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let folder = recent_folder(entry);
+    row()
+        .key(key)
+        .h(48.0)
+        .w_full()
+        .px(space::SM)
+        .gap(space::SM)
+        .center_y()
+        .radius(radius::SM)
+        .fill(t.surface.alpha(0.0))
+        .role("button")
+        .label(recent_label(entry))
+        .child(icon(Glyph::File, t.text).offset(0.0, -0.5))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(entry.name.clone())
+                        .nowrap()
+                        .truncate()
+                        .font(t.ui(14.0, 500.0))
+                        .color(t.text),
+                )
+                .children(folder.map(|folder| {
+                    // A path reads at both ends: the drive stays, and so does the folder that
+                    // tells two projects apart.
+                    text(folder)
+                        .nowrap()
+                        .truncate_middle()
+                        .font(t.ui(12.0, 500.0))
+                        .color(t.text_muted)
+                })),
+        )
+        .hover_fill(t.surface_subtle)
+        .press_fill(t.neutral_90)
+        .hover_motion(MOTION, MOTION)
+        .press_motion(MOTION, MOTION)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.text)
+        .on_press_tx(action)
+}
+
+/// A hairline between menu groups.
+fn menu_divider(t: &Theme) -> El {
+    el().w_full().h(1.0).my(space::XS).fill(t.hairline)
+}
+
+/// The keyboard map over Record: the same sheet Edit shows (S12a), closed by its X, Esc or a
+/// press on the dim.
+fn shortcuts_layer<S: Host>(t: &Theme) -> El {
+    let close =
+        button_icon(t, Glyph::Close, "Close shortcuts", None, false).on_press(|s: &mut S| {
+            if let Some(state) = s.record_state_mut() {
+                state.close_overlays();
+            }
+        });
+    col()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .child(edit::shortcuts_sheet(t, close).modal(true, |s: &mut S| {
+            if let Some(state) = s.record_state_mut() {
+                state.close_overlays();
+            }
+        }))
+}
+
+/// The About sheet: the build's version and the one-sentence promise.
+fn about_layer<S: Host>(t: &Theme) -> El {
+    col()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .child(about_sheet::<S>(t))
+}
+
+fn about_sheet<S: Host>(t: &Theme) -> El {
+    let content = col()
+        .w_full()
+        .gap(space::SM)
+        .child(
+            text(env!("CARGO_PKG_VERSION"))
+                .nowrap()
+                .font(t.mono(13.0, 500.0))
+                .color(t.text_muted),
+        )
+        .child(
+            text("Records and cleans up voice on this PC. Local by default: no account, no cloud.")
+                .wrap()
+                .font(t.ui(14.0, 400.0))
+                .color(t.text),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .child(button_secondary(t, "Close", false).on_press(|s: &mut S| {
+                    if let Some(state) = s.record_state_mut() {
+                        state.close_overlays();
+                    }
+                })),
+        );
+    // `false`: the sheet's own X has no handler, so the typed `Close` below is the one control;
+    // Esc and a press on the dim also close it.
+    crate::components::sheet(t, "About Aura", 360.0, content, false).modal(true, |s: &mut S| {
+        if let Some(state) = s.record_state_mut() {
+            state.close_overlays();
+        }
+    })
 }
 
 fn input_pill(t: &Theme, state: &State) -> El {
@@ -827,6 +1213,102 @@ pub(crate) fn recordings_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Record screen with no device open, so a test never takes the microphone.
+    fn unrecorded() -> State {
+        State {
+            dark: Some(false),
+            recorder: None,
+            take: None,
+            status: Status::Idle,
+            notice: None,
+            level: Level::default(),
+            input_lost_since: None,
+            menu_open: false,
+            recent: Vec::new(),
+            about_open: false,
+            shortcuts_open: false,
+        }
+    }
+
+    #[test]
+    fn open_menu_shows_the_overflow_and_loads_at_most_five_recents() {
+        let mut state = unrecorded();
+        state.open_menu();
+        assert!(state.menu_open, "the overflow is up");
+        assert!(
+            state.recent.len() <= 5,
+            "the Recent section holds at most five projects, found {}",
+            state.recent.len()
+        );
+
+        // IMP-05: a row names the project and the folder it lives in.
+        let entry = library::RecentEntry {
+            project_file: PathBuf::from(r"C:\Users\ada\Documents\Aura Recordings\take-0001.aura"),
+            name: "take-0001".to_owned(),
+            origin: None,
+        };
+        assert_eq!(
+            recent_folder(&entry).as_deref(),
+            Some(r"C:\Users\ada\Documents\Aura Recordings"),
+            "the row's second line is the project's folder"
+        );
+        assert_eq!(
+            recent_label(&entry),
+            r"take-0001 — C:\Users\ada\Documents\Aura Recordings",
+            "the accessible label names both"
+        );
+    }
+
+    #[test]
+    fn close_overlays_clears_the_menu_the_map_and_about() {
+        let mut state = unrecorded();
+        state.menu_open = true;
+        state.shortcuts_open = true;
+        state.about_open = true;
+        state.close_overlays();
+        assert!(!state.menu_open, "the menu closes");
+        assert!(!state.shortcuts_open, "the keyboard map closes");
+        assert!(!state.about_open, "About closes");
+    }
+
+    #[test]
+    fn an_idle_screen_is_not_recording() {
+        let mut state = unrecorded();
+        assert!(!state.is_recording(), "idle is not recording");
+        state.status = Status::Recording;
+        assert!(state.is_recording(), "a live take reports recording");
+    }
+
+    #[test]
+    fn escape_closes_the_overflow_first() {
+        let mut state = unrecorded();
+        state.open_menu();
+        let mut tx = Tx::default();
+        assert!(
+            on_key(
+                &mut state,
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: Default::default(),
+                },
+                &mut tx
+            ),
+            "Esc is the menu's"
+        );
+        assert!(!state.menu_open, "the menu closes");
+        assert!(
+            !on_key(
+                &mut state,
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: Default::default(),
+                },
+                &mut tx
+            ),
+            "with nothing open, an idle screen lets Esc through"
+        );
+    }
 
     #[test]
     fn saved_time_is_minutes_and_tenths() {

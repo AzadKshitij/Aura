@@ -28,8 +28,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audio;
 pub mod export;
 pub mod wav;
 
+pub use audio::{
+    AudioInfo, ImportLimits, SUPPORTED_EXTENSIONS, is_supported_audio, probe_audio, read_audio,
+    read_audio_limited,
+};
 pub use export::{ExportFormat, ExportReport, export};
 pub use wav::{IoError, Wav, WavFormat, WavWriter, read_wav, write_wav};

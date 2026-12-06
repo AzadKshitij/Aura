@@ -102,6 +102,8 @@ These are required by the behavior spec and must be reflected in any new visual:
 7. **~~Primary label color.~~** Superseded by D-23: primary labels are white on signal, in both themes.
 8. **First-run model sheet.** Missing from the export; specified in `03` § First run.
 9. **Component sticker sheets.** The design system references `components/*.html`, but they were not exported. Build from the four screens until they exist; do not invent a second component style.
+10. **Whole-window drop overlay.** While a file is dragged over the window, an ink scrim at 24% covers everything and a centered `Drop to open` label sits in a 999 px chip on `surface`. The accept state uses ink text and the signal hairline; the reject state swaps the label for the one inline reason row in `error-tint` / `error`, the same row as the recoverable-error state, and nothing else moves. No dashed border, no drop zone card, no second accent color. The overlay is the only state that covers the whole window and it ends when the drag leaves or drops.
+11. **Replace confirmation sheet.** A drop onto a loaded take opens a sheet at the Export sheet's 440 px and radius, with the same ambient shadow and tokens: title `Open this file?` (`Headline large`), one body sentence stating what is kept (“Your current take stays saved and can be reopened from `Recent`.”), `Cancel` as a secondary button and `Open` as the primary. No third action, no icon, no danger styling; `Esc` cancels. This is the third GLB-04 confirmation and it reuses the Export sheet rather than adding a component.
 
 ## Do and don't
 

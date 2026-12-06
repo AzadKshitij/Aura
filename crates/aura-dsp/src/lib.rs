@@ -11,6 +11,8 @@
 //! * [`de_ess`] — CLN-06 sibilance reduction, 4–9 kHz split.
 //! * [`apply_cleanup`] with [`CleanupSettings`] — run the enabled passes in the
 //!   order the sheet lists them.
+//! * [`resample`] — the app's single resampler: [`resample::resample_to`] and
+//!   [`resample::scaled_len`], deterministic and exact-length.
 //!
 //! Every processor preserves length, is deterministic, keeps pure silence at
 //! pure silence, and produces finite output for any input. Parameters are
@@ -41,6 +43,7 @@ mod deess;
 mod dehum;
 mod fft;
 mod noise;
+pub mod resample;
 mod util;
 
 pub use deess::{DeEssSettings, de_ess};

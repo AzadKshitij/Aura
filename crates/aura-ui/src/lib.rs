@@ -14,6 +14,7 @@ pub mod components;
 pub mod edit;
 pub mod gallery;
 pub mod icons;
+pub mod library;
 pub mod record;
 pub mod theme;
 mod timecode;
@@ -28,7 +29,9 @@ const FONTS: &[&[u8]] = &[
 /// de-ess on; `--scene export` opens the Export sheet; `--scene shortcuts` opens the `?` keyboard
 /// map; `--scene menu` opens the `···` overflow, `--scene fade` the Fade menu, and
 /// `--scene icons-zoomed` the 4× fade-icon proof; `--scene record` shows the Record screen even
-/// when a take was opened. Drive one with, for example:
+/// when a take was opened. `--scene record-menu` opens the Record screen's `···` overflow,
+/// `--scene drop` the accept overlay over Record, and `--scene drop-confirm` the replace question
+/// over a take opened with `--open`. Drive one with, for example:
 ///
 /// `aura-app --open take.wav --theme light --scene cleanup --settle --snap cleanup-sheet-light.png`
 ///
@@ -44,6 +47,9 @@ const FONTS: &[&[u8]] = &[
 type Scene = (&'static str, fn(&mut app::State));
 const APP_SCENES: &[Scene] = &[
     ("record", app::State::scene_record),
+    ("record-menu", app::State::scene_record_menu),
+    ("drop", app::State::scene_drop),
+    ("drop-confirm", app::State::scene_drop_confirm),
     ("selection", app::State::scene_selection),
     ("trim", app::State::scene_trim),
     ("cleanup", app::State::scene_cleanup),

@@ -45,12 +45,16 @@
 
 #![forbid(unsafe_code)]
 
+use std::path::{Path, PathBuf};
+
 use aura_dsp::{CleanupSettings, apply_cleanup};
 use aura_io::Wav;
 
+mod import;
 mod project_file;
 
-pub use project_file::{FORMAT_ID, FORMAT_VERSION, ProjectError};
+pub use import::{ImportError, Imported, import_audio, import_audio_limited};
+pub use project_file::{FORMAT_ID, FORMAT_VERSION, ProjectError, read_origin};
 
 /// The most committed states undo can step back through (MOD-05, EDT-28).
 pub const UNDO_LIMIT: usize = 100;
@@ -137,12 +141,26 @@ pub struct Rendered {
     pub failures: Vec<(&'static str, String)>,
 }
 
+/// A summary of a project's identity and take format, cheap to copy for a UI.
+#[derive(Debug, Clone)]
+pub struct ProjectInfo {
+    /// The original imported file, when the take came from an import.
+    pub origin: Option<PathBuf>,
+    /// Sample rate of the take, in Hz.
+    pub sample_rate: u32,
+    /// Channel count of the take.
+    pub channels: u16,
+    /// Number of sample frames.
+    pub frames: u64,
+}
+
 /// The in-memory project: source take, edit list, and undo/redo history.
 ///
 /// Undo and redo store edit-list snapshots; audio is never copied into history.
 #[derive(Debug, Clone)]
 pub struct Project {
     source: Wav,
+    origin: Option<PathBuf>,
     edits: Vec<Edit>,
     undo: Vec<Vec<Edit>>,
     redo: Vec<Vec<Edit>>,
@@ -153,6 +171,7 @@ impl Project {
     pub fn new(source: Wav) -> Self {
         Self {
             source,
+            origin: None,
             edits: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -162,6 +181,27 @@ impl Project {
     /// The immutable source take.
     pub fn source(&self) -> &Wav {
         &self.source
+    }
+
+    /// The original imported file, if this project came from an import.
+    pub fn origin(&self) -> Option<&Path> {
+        self.origin.as_deref()
+    }
+
+    /// Record the original imported file this project was created from.
+    pub fn with_origin(mut self, origin: impl Into<PathBuf>) -> Self {
+        self.origin = Some(origin.into());
+        self
+    }
+
+    /// A cheap summary of the project's origin and take format.
+    pub fn info(&self) -> ProjectInfo {
+        ProjectInfo {
+            origin: self.origin.clone(),
+            sample_rate: self.source.sample_rate,
+            channels: self.source.channels,
+            frames: self.source.frames() as u64,
+        }
     }
 
     /// Sample rate of the take, in Hz.

@@ -44,6 +44,7 @@ use crate::components::{
     segmented, segmented_with_disabled, slider, title_bar_with, toast_action, toggle,
 };
 use crate::icons::{Glyph, icon, icon_at};
+use crate::library;
 use crate::theme::{MOTION, Theme, radius, space};
 use crate::timecode::{format_khz, format_timecode, seconds_to_tenths};
 
@@ -850,8 +851,11 @@ struct OpenedTake {
     /// A take with no adjacent project is scheduled for its first autosave (MOD-04).
     fresh_take: bool,
     silent: bool,
-    /// An inline, non-modal notice (an adjacent project that could not be read).
+    /// An inline, non-modal notice (an adjacent project that could not be read, or a renamed
+    /// import).
     notice: Option<String>,
+    /// The name the toolbar shows instead of the working WAV's: an import's original file name.
+    name: Option<String>,
 }
 
 /// A take the worker could not read; the real message is shown inline on Edit (a `--open` take is
@@ -866,7 +870,8 @@ struct UnopenedTake {
 
 /// What an opening worker produced.
 enum Opened {
-    Take(OpenedTake),
+    /// Boxed: the loaded take is far larger than an error, and only one crosses back.
+    Take(Box<OpenedTake>),
     Unopened(UnopenedTake),
 }
 
@@ -903,15 +908,49 @@ pub struct Opening {
     fail: FailKind,
     /// The one opening worker.
     shared: Arc<OpenShared>,
+    /// Set to ask the worker to stop; the cancellation is checked before the read and the render.
+    cancel: Arc<AtomicBool>,
     /// When the worker started; [`Opening::settle`] bounds its wait from here.
     started: Instant,
 }
 
+/// What a cancelled opening worker reports; the shell restores the screen it came from.
+const CANCELLED: &str = "Opening cancelled.";
+
+/// The formats the app can open, for a message a person can act on.
+const OPEN_FORMATS: &str = "Aura opens WAV, FLAC, MP3 and .aura projects.";
+
 impl Opening {
-    /// Open `path` as the Edit screen's take, with the same branching as the old synchronous
-    /// [`State::open`]: an adjacent `.aura` wins, a corrupt one falls back to the WAV with a
-    /// notice, and an unreadable WAV becomes an inline error State (never a shell error).
+    /// Open `path` as the Edit screen: a `.aura` project loads, and a supported audio file first
+    /// looks for its adjacent `.aura` (MOD-04, crash recovery) before falling back to an import.
+    ///
+    /// The precedence is: an adjacent `<take>.aura` wins and the take opens in place exactly as
+    /// [`Opening::begin_take`] does, so a take that already has edits — or one Aura itself
+    /// recorded — reopens those edits, and a corrupt adjacent project falls back to the WAV with
+    /// an inline notice; only a file with no adjacent project is imported into
+    /// [`library::imports_dir`] and edited there. Anything the app cannot open at all is the
+    /// shell's `Err`, so the window it came from comes back with the reason written on it.
     pub fn begin(path: &Path, silent: bool) -> Self {
+        if is_project_file(path) {
+            // A `.aura` is a saved project; a load failure is the shell's `Err` (MOD-04).
+            Self::start(path.to_path_buf(), FailKind::Open, silent)
+        } else if aura_io::is_supported_audio(path) {
+            // A take Aura already saved a project for keeps its edit list; importing it would
+            // start from the raw audio and lose those edits. The in-place path keeps a corrupt
+            // project an inline notice instead of a shell error.
+            if autosave::project_path_for_take(path).exists() {
+                Self::start(path.to_path_buf(), FailKind::Take, silent)
+            } else {
+                Self::start_import(path.to_path_buf(), silent)
+            }
+        } else {
+            Self::start_rejected(path.to_path_buf())
+        }
+    }
+
+    /// Open `path` as a take in place, reading its adjacent `.aura` when there is one. A read
+    /// failure is an inline Edit error, never a shell error (the `--open` take behaviour).
+    pub fn begin_take(path: &Path, silent: bool) -> Self {
         Self::start(path.to_path_buf(), FailKind::Take, silent)
     }
 
@@ -927,19 +966,66 @@ impl Opening {
     }
 
     fn start(path: PathBuf, fail: FailKind, silent: bool) -> Self {
-        let name = path.file_name().map_or_else(
-            || path.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
+        let name = display_name(&path);
         let project = matches!(fail, FailKind::Open | FailKind::Reopen).then(|| path.clone());
-        let shared = spawn_opening(path.clone(), project, silent);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let shared = spawn_opening(path.clone(), project, silent, Arc::clone(&cancel));
         Self {
             path,
             name,
             fail,
             shared,
+            cancel,
             started: Instant::now(),
         }
+    }
+
+    /// Import a supported audio file into the library, then render it, all on the worker. A
+    /// failure is the shell's `Err` (a refused or unreadable file), so the screen the person came
+    /// from comes back with the reason rather than being replaced by an error editor.
+    fn start_import(origin: PathBuf, silent: bool) -> Self {
+        let name = display_name(&origin);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let shared = spawn_import(origin.clone(), silent, Arc::clone(&cancel));
+        Self {
+            path: origin,
+            name,
+            fail: FailKind::Open,
+            shared,
+            cancel,
+            started: Instant::now(),
+        }
+    }
+
+    /// A path the app cannot open at all. The shell restores the screen it came from and writes
+    /// the reason there, so `--open notes.txt` is a notice, not a blank error editor.
+    fn start_rejected(path: PathBuf) -> Self {
+        Self::preset(path, FailKind::Open, Err(OPEN_FORMATS.to_owned()))
+    }
+
+    /// An [`Opening`] whose outcome is already known (nothing is read, nothing is spawned).
+    fn preset(path: PathBuf, fail: FailKind, outcome: Result<Opened, String>) -> Self {
+        let name = display_name(&path);
+        let shared = Arc::new(OpenShared::new());
+        *shared
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+        shared.finished.store(true, Ordering::Release);
+        Self {
+            path,
+            name,
+            fail,
+            shared,
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+        }
+    }
+
+    /// Ask the worker to stop and ignore its result. Idempotent; the shell restores the screen it
+    /// came from when it calls this.
+    pub fn cancel(&mut self) {
+        self.cancel.store(true, Ordering::Release);
     }
 
     /// The take's file name, shown on the opening page.
@@ -956,7 +1042,7 @@ impl Opening {
         let outcome = self.shared.take_outcome();
         Some(match outcome {
             Some(Ok(opened)) => Ok(match opened {
-                Opened::Take(take) => State::from_opened(take),
+                Opened::Take(take) => State::from_opened(*take),
                 Opened::Unopened(unopened) => State::from_unopened(unopened),
             }),
             Some(Err(error)) => Err(self.fail.message(&self.path, &error)),
@@ -1018,7 +1104,7 @@ impl State {
     /// The read, render and peaks run on an [`Opening`] worker (D-18); this entry point settles it,
     /// so a window's `Opening` screen and this synchronous open share one code path.
     pub fn open(path: &Path, silent: bool) -> Self {
-        let mut opening = Opening::begin(path, silent);
+        let mut opening = Opening::begin_take(path, silent);
         match opening.settle() {
             Some(Ok(state)) => state,
             // A take never reports a shell error (an unreadable WAV is already an inline-error
@@ -1123,6 +1209,7 @@ impl State {
             fresh_take,
             silent,
             notice,
+            name,
         } = opened;
         let source = absolute_source(&path);
         let autosave = if fresh_take {
@@ -1131,6 +1218,9 @@ impl State {
             Autosave::new(project_file, source, 0)
         };
         let mut state = Self::base(&path, autosave, silent);
+        if let Some(name) = name {
+            state.name = name;
+        }
         state.notice = notice;
         let RenderedTake {
             peaks,
@@ -1203,6 +1293,11 @@ impl State {
     /// The inline load notice when an adjacent project could not be read.
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
+    }
+
+    /// Show a message inline; the shell uses this when it restores a screen after a failed open.
+    pub(crate) fn set_notice(&mut self, message: String) {
+        self.notice = Some(message);
     }
 
     /// The title bar's format chip: `48 kHz · Mono · 16-bit` from the real take. Aura records and
@@ -1462,12 +1557,12 @@ impl State {
 
     /// Whether a sheet is the top layer (Cleanup, Export or shortcuts). GLB-01 gates the
     /// keyboard on it; the transport uses it too so mouse and keys follow the same rule.
-    fn sheet_open(&self) -> bool {
+    pub(crate) fn sheet_open(&self) -> bool {
         self.cleanup_open || self.export_open || self.shortcuts_open
     }
 
     /// Whether a take is loaded and has at least one frame.
-    fn has_take(&self) -> bool {
+    pub(crate) fn has_take(&self) -> bool {
         self.loaded.is_ok() && self.take_frames() > 0
     }
 
@@ -2904,7 +2999,7 @@ fn run_action(state: &mut State, action: EditAction, tx: &mut Tx) {
 
 /// Whether `event` is the platform command chord on `ch`: Ctrl on Windows, Cmd on macOS. Rune
 /// sends it as `Key::Command`; a headless script may instead send `Key::Text` with `ctrl` set.
-fn is_command_key(event: &KeyEvent, ch: char) -> bool {
+pub(crate) fn is_command_key(event: &KeyEvent, ch: char) -> bool {
     let command = event.mods.cmd || event.mods.ctrl;
     if !command || event.mods.alt || event.mods.logo {
         return false;
@@ -3559,10 +3654,11 @@ fn take_title_element(name: &str, t: &Theme) -> El {
 /// words split on `-`, `_` and spaces; an em dash separates clauses (the first word of each is
 /// capitalised, as the take label after the dash is a name); `.aura` names the project.
 pub fn take_title(file_name: &str) -> String {
-    let stem = file_name
-        .strip_suffix(".wav")
-        .or_else(|| file_name.strip_suffix(".WAV"))
-        .or_else(|| file_name.strip_suffix(".aura"))
+    // An import keeps its original file name (IMP-02), so the audio extensions a source can
+    // carry are stripped too; the title always names the project.
+    let stem = [".wav", ".WAV", ".flac", ".FLAC", ".mp3", ".MP3", ".aura"]
+        .iter()
+        .find_map(|extension| file_name.strip_suffix(extension))
         .unwrap_or(file_name);
 
     let mut title = String::new();
@@ -4071,23 +4167,31 @@ fn shortcuts_scrim() -> El {
         .fill(Color::BLACK.alpha(0.20))
 }
 
-/// A full-window layer that centers the 440 pt shortcuts sheet (S12a).
+/// A full-window layer that centers the 440 pt shortcuts sheet (S12a). The sheet itself is
+/// host-agnostic ([`shortcuts_sheet`]) so the Record screen can open the same map; this layer adds
+/// Edit's close control, and the modal dismissal that makes Esc and a click outside close it.
 fn shortcuts_layer<S: Host>(t: &Theme) -> El {
-    col()
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .center()
-        .child(shortcuts_sheet::<S>(t))
-}
-
-/// The `?` sheet: one 440 pt surface listing the 03 § Keyboard map, grouped by Record / Edit /
-/// Selection / Transport. Closed by X, Esc (top layer) or a click outside, like every sheet.
-fn shortcuts_sheet<S: Host>(t: &Theme) -> El {
     let close =
         button_icon(t, Glyph::Close, "Close shortcuts", None, false).on_press(|s: &mut S| {
             if let Some(state) = s.edit_state_mut() {
                 state.close_shortcuts();
             }
         });
+    col()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .child(shortcuts_sheet(t, close).modal(true, |s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.close_shortcuts();
+            }
+        }))
+}
+
+/// The `?` sheet: one 440 pt surface listing the 03 § Keyboard map, grouped by Record / Edit /
+/// Selection / Transport. Host-agnostic: the caller passes its own close control, wired to its
+/// own state, and adds the modal dismissal. Closed by X, Esc (top layer) or a click outside, like
+/// every sheet.
+pub(crate) fn shortcuts_sheet(t: &Theme, close: El) -> El {
     let header = row()
         .w_full()
         .items_center()
@@ -4136,13 +4240,6 @@ fn shortcuts_sheet<S: Host>(t: &Theme) -> El {
         })
         .role("dialog")
         .label("Keyboard shortcuts")
-        // GLB-01: Esc, X and click-outside are the standard close paths; Esc is handled as the
-        // top layer in `on_key`, and this modal also dismisses on it.
-        .modal(true, |s: &mut S| {
-            if let Some(state) = s.edit_state_mut() {
-                state.close_shortcuts();
-            }
-        })
         .child(header)
         .child(
             col()
@@ -6047,12 +6144,23 @@ fn spawn_render(project: Project) -> Arc<RenderShared> {
 }
 
 /// Start an opening worker: read the take or project, render the edit list and build the peaks, all
-/// off the UI thread (D-18). The window paints the opening page while it runs.
-fn spawn_opening(path: PathBuf, project_file: Option<PathBuf>, silent: bool) -> Arc<OpenShared> {
+/// off the UI thread (D-18). The window paints the opening page while it runs. `cancel` stops it
+/// before the read and before the render.
+fn spawn_opening(
+    path: PathBuf,
+    project_file: Option<PathBuf>,
+    silent: bool,
+    cancel: Arc<AtomicBool>,
+) -> Arc<OpenShared> {
     let shared = Arc::new(OpenShared::new());
     let worker = Arc::clone(&shared);
+    let stopped = Arc::clone(&cancel);
     std::thread::spawn(move || {
-        let result = open_take(path, project_file, silent);
+        let result = if stopped.load(Ordering::Relaxed) {
+            Err(CANCELLED.to_owned())
+        } else {
+            open_take(path, project_file, silent, &cancel)
+        };
         *worker
             .outcome
             .lock()
@@ -6062,17 +6170,110 @@ fn spawn_opening(path: PathBuf, project_file: Option<PathBuf>, silent: bool) -> 
     shared
 }
 
+/// Start an import worker: copy a supported audio file into [`library::imports_dir`], then render
+/// the project over the working WAV and build its peaks (D-18). Nothing is written beside the
+/// original, and the original is only read.
+fn spawn_import(origin: PathBuf, silent: bool, cancel: Arc<AtomicBool>) -> Arc<OpenShared> {
+    let shared = Arc::new(OpenShared::new());
+    let worker = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let result = import_take(origin, silent, &cancel);
+        *worker
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+        worker.finished.store(true, Ordering::Release);
+    });
+    shared
+}
+
+/// Import one audio file and render it on the import worker. A refused or unreadable file, or a
+/// cancelled open, is the shell's `Err` with the real reason: the screen the person came from
+/// comes back with it, so a failed import never replaces the take they were editing. The working
+/// WAV lives under the imports folder, so nothing is ever autosaved beside the original.
+fn import_take(origin: PathBuf, silent: bool, cancel: &AtomicBool) -> Result<Opened, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED.to_owned());
+    }
+    let destination = library::imports_dir();
+    let imported =
+        aura_doc::import_audio(&origin, &destination).map_err(|error| error.to_string())?;
+    // The person may have cancelled while the file decoded and wrote; that open leaves no
+    // working file behind (D-18).
+    if discard_cancelled_import(cancel, &imported) {
+        return Err(CANCELLED.to_owned());
+    }
+    let name = imported
+        .origin
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    let project_file = imported.working_path.with_extension("aura");
+    let working = imported.working_path.clone();
+    let rendered = render_project(imported.project);
+    // The person may have cancelled while it rendered; the result is never installed, so the
+    // working WAV it wrote is removed (D-18).
+    if cancel.load(Ordering::Relaxed) {
+        discard_working_file(&working);
+        return Err(CANCELLED.to_owned());
+    }
+    let (take, project) = match rendered {
+        Ok(rendered) => rendered,
+        // A render failure opens nothing, so the working WAV has no owner: remove it.
+        Err(message) => {
+            discard_working_file(&working);
+            return Err(message);
+        }
+    };
+    Ok(Opened::Take(Box::new(OpenedTake {
+        path: imported.working_path,
+        project_file,
+        project,
+        take,
+        fresh_take: true,
+        silent,
+        notice: imported.notice,
+        name,
+    })))
+}
+
+/// Remove a working WAV an import wrote but will not open. Best effort: a file already gone, or
+/// one another process holds, changes nothing the person can see.
+fn discard_working_file(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// Drop a working WAV an import had already written once the person cancelled the open (or a
+/// newer open replaced it), so a cancelled import leaves no file behind. Returns whether it
+/// discarded.
+fn discard_cancelled_import(cancel: &AtomicBool, imported: &aura_doc::Imported) -> bool {
+    if !cancel.load(Ordering::Relaxed) {
+        return false;
+    }
+    discard_working_file(&imported.working_path);
+    true
+}
+
 /// Load and render one take on the opening worker, mirroring the five outcomes of the old
 /// synchronous open (D-18): a ready take, a WAV with a corrupt-project notice, an unreadable WAV
 /// (an inline error State), a project-file load error, or an I/O read failure (also an inline
-/// error State).
-fn open_take(path: PathBuf, project_file: Option<PathBuf>, silent: bool) -> Result<Opened, String> {
+/// error State). `cancel` stops it before the render.
+fn open_take(
+    path: PathBuf,
+    project_file: Option<PathBuf>,
+    silent: bool,
+    cancel: &AtomicBool,
+) -> Result<Opened, String> {
     match project_file {
         Some(project_file) => {
             let (project, source) =
                 Project::load(&project_file).map_err(|error| error.to_string())?;
+            // A reopened import keeps its original file name in the title; the project records it.
+            let name = project_origin_name(&project);
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CANCELLED.to_owned());
+            }
             let (take, project) = render_project(project)?;
-            Ok(Opened::Take(OpenedTake {
+            Ok(Opened::Take(Box::new(OpenedTake {
                 path: source,
                 project_file,
                 project,
@@ -6080,18 +6281,23 @@ fn open_take(path: PathBuf, project_file: Option<PathBuf>, silent: bool) -> Resu
                 fresh_take: false,
                 silent,
                 notice: None,
-            }))
+                name,
+            })))
         }
         None => {
             // The cheap exists() check runs on the worker, so `begin` itself never touches disk.
             let target = autosave::project_path_for_take(&path);
             if !target.exists() {
-                return Ok(open_wav(path, target, None, silent));
+                return open_wav(path, target, None, silent, cancel);
             }
             match Project::load(&target) {
                 Ok((project, source)) => {
+                    let name = project_origin_name(&project);
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(CANCELLED.to_owned());
+                    }
                     let (take, project) = render_project(project)?;
-                    Ok(Opened::Take(OpenedTake {
+                    Ok(Opened::Take(Box::new(OpenedTake {
                         path: source,
                         project_file: target,
                         project,
@@ -6099,11 +6305,12 @@ fn open_take(path: PathBuf, project_file: Option<PathBuf>, silent: bool) -> Resu
                         fresh_take: false,
                         silent,
                         notice: None,
-                    }))
+                        name,
+                    })))
                 }
                 Err(error) => {
                     let notice = format!("Could not load {}: {error}", target.display());
-                    Ok(open_wav(path, target, Some(notice), silent))
+                    open_wav(path, target, Some(notice), silent, cancel)
                 }
             }
         }
@@ -6112,35 +6319,70 @@ fn open_take(path: PathBuf, project_file: Option<PathBuf>, silent: bool) -> Resu
 
 /// Read a WAV and render it on the opening worker. A `notice` means a corrupt adjacent project was
 /// skipped; the WAV then opens without a pending autosave so it is not overwritten (MOD-04).
-fn open_wav(path: PathBuf, project_file: PathBuf, notice: Option<String>, silent: bool) -> Opened {
+fn open_wav(
+    path: PathBuf,
+    project_file: PathBuf,
+    notice: Option<String>,
+    silent: bool,
+    cancel: &AtomicBool,
+) -> Result<Opened, String> {
     let fresh_take = notice.is_none();
     match read_wav(&path) {
-        Ok(wav) => match render_project(Project::new(wav)) {
-            Ok((take, project)) => Opened::Take(OpenedTake {
-                path,
-                project_file,
-                project,
-                take,
-                fresh_take,
-                silent,
-                notice,
-            }),
-            Err(message) => Opened::Unopened(UnopenedTake {
-                path,
-                project_file,
-                message,
-                silent,
-                notice,
-            }),
-        },
-        Err(error) => Opened::Unopened(UnopenedTake {
+        Ok(wav) => {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CANCELLED.to_owned());
+            }
+            match render_project(Project::new(wav)) {
+                Ok((take, project)) => Ok(Opened::Take(Box::new(OpenedTake {
+                    path,
+                    project_file,
+                    project,
+                    take,
+                    fresh_take,
+                    silent,
+                    notice,
+                    name: None,
+                }))),
+                Err(message) => Ok(Opened::Unopened(UnopenedTake {
+                    path,
+                    project_file,
+                    message,
+                    silent,
+                    notice,
+                })),
+            }
+        }
+        Err(error) => Ok(Opened::Unopened(UnopenedTake {
             path,
             project_file,
             message: error.to_string(),
             silent,
             notice,
-        }),
+        })),
     }
+}
+
+/// A `.aura` project path by extension, case-insensitive.
+fn is_project_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("aura"))
+}
+
+/// The original file name a project records for an import, so a reopened import titles itself the
+/// way the person knows it (`Voice Memo.flac`) rather than by its working WAV copy.
+fn project_origin_name(project: &Project) -> Option<String> {
+    project
+        .origin()
+        .and_then(|origin| origin.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
+/// The file name the opening page and the toolbar show, or the full path when it has none.
+fn display_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// Start the explicit model download worker (D-20). The worker fetches and verifies the pinned
@@ -7537,7 +7779,7 @@ mod tests {
         let _ = std::fs::remove_file(path.with_extension("aura"));
 
         let started = Instant::now();
-        let mut opening = Opening::begin(&path, true);
+        let mut opening = Opening::begin_take(&path, true);
         let elapsed = started.elapsed();
         eprintln!("Opening::begin returned in {elapsed:?}");
         assert!(
@@ -7576,7 +7818,7 @@ mod tests {
         let target = path.with_extension("aura");
         std::fs::write(&target, b"not a project").expect("write the corrupt project");
 
-        let mut opening = Opening::begin(&path, true);
+        let mut opening = Opening::begin_take(&path, true);
         let state = match opening.settle() {
             Some(Ok(state)) => state,
             Some(Err(error)) => panic!("a corrupt project still opens the WAV: {error}"),
@@ -7604,7 +7846,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("aura"));
 
-        let mut opening = Opening::begin(&path, true);
+        let mut opening = Opening::begin_take(&path, true);
         let state = match opening.settle() {
             Some(Ok(state)) => state,
             Some(Err(error)) => {
@@ -7618,6 +7860,320 @@ mod tests {
         };
         assert!(!message.is_empty(), "the real message is kept");
         assert_eq!(state.duration_secs, 0.0);
+    }
+
+    #[test]
+    fn begin_take_still_opens_a_take_in_place() {
+        let (path, _) = write_test_take(vec![0.1; 800], 8_000, "in-place");
+        let _ = std::fs::remove_file(path.with_extension("aura"));
+
+        let mut opening = Opening::begin_take(&path, true);
+        let state = match opening.settle() {
+            Some(Ok(state)) => state,
+            Some(Err(error)) => panic!("the take must open in place: {error}"),
+            None => panic!("the opening must settle"),
+        };
+        assert_eq!(
+            state.file_name(),
+            path.file_name().unwrap().to_string_lossy(),
+            "the title is the take's own name"
+        );
+        assert_eq!(
+            state.path(),
+            path.as_path(),
+            "begin_take never imports, so the path stays the take"
+        );
+        assert!(state.loaded.is_ok(), "the take itself opened");
+        drop(state);
+
+        let _ = std::fs::remove_file(path.with_extension("aura"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn opening_an_unsupported_file_is_a_shell_error_without_touching_disk() {
+        let dir = std::env::temp_dir().join(format!("aura-ui-unsupported-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the test folder");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, b"not audio").expect("write the notes");
+
+        let mut opening = Opening::begin(&path, true);
+        let error = match opening.settle() {
+            Some(Err(error)) => error,
+            Some(Ok(_)) => panic!("an unsupported file must not open an editor"),
+            None => panic!("the opening must settle"),
+        };
+        assert_eq!(
+            error,
+            format!(
+                "Could not open {}: Aura opens WAV, FLAC, MP3 and .aura projects.",
+                path.display()
+            ),
+            "the shell restores the screen it came from with the reason"
+        );
+        assert!(
+            !dir.join("notes.aura").exists(),
+            "nothing is autosaved beside the dropped file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_audio_file_with_an_adjacent_project_reopens_its_edits_in_place() {
+        use aura_io::{WavFormat, write_wav};
+
+        let dir =
+            std::env::temp_dir().join(format!("aura-ui-adjacent-begin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the test folder");
+        let path = dir.join("take-0001.wav");
+        let wav = Wav {
+            sample_rate: 8_000,
+            channels: 1,
+            samples: vec![0.1; 800],
+        };
+        write_wav(&path, &wav, WavFormat::Pcm16).expect("write the take");
+        let target = path.with_extension("aura");
+        let mut project = Project::new(wav);
+        project.push(Edit::FadeIn {
+            range: Range::new(0, 200),
+        });
+        project
+            .save(&target, &path)
+            .expect("save the adjacent project");
+
+        let mut opening = Opening::begin(&path, true);
+        let state = match opening.settle() {
+            Some(Ok(state)) => state,
+            Some(Err(error)) => panic!("the adjacent project must open: {error}"),
+            None => panic!("the opening must settle"),
+        };
+        assert_eq!(
+            state.project_edits_len(),
+            1,
+            "the adjacent project's edit list wins over a fresh import"
+        );
+        assert_eq!(
+            state.path(),
+            path.as_path(),
+            "the take opens in place, not as a working copy"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read the test folder")
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["take-0001.aura".to_owned(), "take-0001.wav".to_owned()],
+            "the import did not run"
+        );
+        drop(state);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_adjacent_project_on_begin_falls_back_to_the_wav_with_an_inline_notice() {
+        use aura_io::{WavFormat, write_wav};
+
+        let dir =
+            std::env::temp_dir().join(format!("aura-ui-adjacent-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the test folder");
+        let path = dir.join("take-0001.wav");
+        write_wav(
+            &path,
+            &Wav {
+                sample_rate: 8_000,
+                channels: 1,
+                samples: vec![0.1; 800],
+            },
+            WavFormat::Pcm16,
+        )
+        .expect("write the take");
+        std::fs::write(path.with_extension("aura"), b"not a project")
+            .expect("write the corrupt project");
+
+        let mut opening = Opening::begin(&path, true);
+        let state = match opening.settle() {
+            Some(Ok(state)) => state,
+            Some(Err(error)) => {
+                panic!("a corrupt project is an inline notice, not a shell error: {error}")
+            }
+            None => panic!("the opening must settle"),
+        };
+        assert!(
+            state
+                .notice()
+                .is_some_and(|notice| notice.contains("Could not load")),
+            "the notice says the project could not be loaded, got {:?}",
+            state.notice()
+        );
+        assert_eq!(
+            state.path(),
+            path.as_path(),
+            "the WAV opens in place, not as a working copy"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read the test folder")
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["take-0001.aura".to_owned(), "take-0001.wav".to_owned()],
+            "no working copy was made; the corrupt project was left as it was"
+        );
+        drop(state);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_import_title_is_the_original_name_while_the_path_is_the_working_wav() {
+        let (take, wav) = write_test_take(vec![0.1; 800], 8_000, "import-name");
+        let (rendered, project) = render_project(Project::new(wav)).expect("render the take");
+        let dir = std::env::temp_dir().join(format!("aura-ui-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the test folder");
+        let working = dir.join("voice.wav");
+
+        let state = State::from_opened(OpenedTake {
+            path: working.clone(),
+            project_file: working.with_extension("aura"),
+            project,
+            take: rendered,
+            fresh_take: true,
+            silent: true,
+            notice: None,
+            name: Some("voice.flac".to_owned()),
+        });
+        assert_eq!(
+            state.file_name(),
+            "voice.flac",
+            "the title is the original name"
+        );
+        assert_eq!(
+            state.path(),
+            working.as_path(),
+            "the take is the working WAV"
+        );
+        assert!(
+            state
+                .path()
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("wav")),
+            "an import edits a WAV copy"
+        );
+        drop(state);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&take);
+    }
+
+    #[test]
+    fn a_reopened_import_titles_itself_with_its_original_file_name() {
+        use aura_io::{WavFormat, write_wav};
+
+        let dir =
+            std::env::temp_dir().join(format!("aura-ui-reopen-origin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the test folder");
+        let working = dir.join("voice memo.wav");
+        let wav = Wav {
+            sample_rate: 8_000,
+            channels: 1,
+            samples: vec![0.1; 800],
+        };
+        write_wav(&working, &wav, WavFormat::Pcm16).expect("write the working WAV");
+        let project_file = dir.join("voice memo.aura");
+        Project::new(wav)
+            .with_origin(PathBuf::from(r"C:\music\voice memo.flac"))
+            .save(&project_file, &working)
+            .expect("save the import's project");
+
+        let mut opening = Opening::begin_project(&project_file, true);
+        let state = match opening.settle() {
+            Some(Ok(state)) => state,
+            Some(Err(error)) => panic!("the import's project must open: {error}"),
+            None => panic!("the opening must settle"),
+        };
+        assert_eq!(
+            state.file_name(),
+            "voice memo.flac",
+            "a reopened import keeps the original file name"
+        );
+        assert_eq!(
+            state.path(),
+            working.as_path(),
+            "the take is the working WAV copy"
+        );
+        drop(state);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_or_late_import_removes_its_working_file() {
+        let dir =
+            std::env::temp_dir().join(format!("aura-ui-discard-working-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the test folder");
+        let working = dir.join("voice memo.wav");
+        std::fs::write(&working, b"a working copy").expect("write the working file");
+
+        discard_working_file(&working);
+        assert!(
+            !working.exists(),
+            "a render failure or a late cancel leaves no working copy"
+        );
+        // A file already gone is best effort, never a panic.
+        discard_working_file(&working);
+        assert!(!working.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancelled_import_discards_the_working_file_it_wrote() {
+        let dir =
+            std::env::temp_dir().join(format!("aura-ui-cancelled-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the test folder");
+        let working = dir.join("voice memo.wav");
+        std::fs::write(&working, b"a working copy").expect("write the working file");
+        let imported = aura_doc::Imported {
+            project: Project::new(Wav {
+                sample_rate: 48_000,
+                channels: 1,
+                samples: vec![0.0; 48],
+            }),
+            working_path: working.clone(),
+            origin: PathBuf::from(r"C:\music\voice memo.flac"),
+            notice: None,
+        };
+
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            discard_cancelled_import(&cancelled, &imported),
+            "a cancelled import discards what it wrote"
+        );
+        assert!(!working.exists(), "the working copy is gone");
+
+        std::fs::write(&working, b"a working copy").expect("write the working file again");
+        let running = AtomicBool::new(false);
+        assert!(
+            !discard_cancelled_import(&running, &imported),
+            "an import still running keeps its file"
+        );
+        assert!(working.exists(), "the working copy stays");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7927,11 +8483,16 @@ mod tests {
     // --- S7c: edit actions, clip gain, undo/redo (EDT-12/14/19/26/28) --------------------
 
     /// Write a mono test take and open it as a headless Edit screen.
+    ///
+    /// A project a previous run autosaved beside the same pid-and-label path is removed first:
+    /// `State::open` reopens an adjacent `.aura`, so a recycled pid would otherwise start the test
+    /// from last run's edit list.
     fn edit_state(samples: Vec<f32>, rate: u32, label: &str) -> (State, PathBuf) {
         use aura_io::{WavFormat, write_wav};
 
         let path =
             std::env::temp_dir().join(format!("aura-ui-s7c-{label}-{}.wav", std::process::id()));
+        let _ = std::fs::remove_file(path.with_extension("aura"));
         let wav = Wav {
             sample_rate: rate,
             channels: 1,
@@ -9936,5 +10497,8 @@ mod tests {
             "Podcast intro — Take 02.aura"
         );
         assert_eq!(take_title("MY-GREAT-TAKE.wav"), "My great take.aura");
+        // An imported file keeps its own name, so its audio extension is stripped too.
+        assert_eq!(take_title("voice memo.flac"), "Voice memo.aura");
+        assert_eq!(take_title("MIX.MP3"), "Mix.aura");
     }
 }

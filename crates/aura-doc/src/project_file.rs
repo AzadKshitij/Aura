@@ -7,19 +7,24 @@
 //!
 //! # Schema
 //!
-//! The file is UTF-8 JSON. Top-level fields are all required:
+//! The file is UTF-8 JSON. Top-level fields are all required except `origin`:
 //!
 //! ```json
 //! {
 //!   "format": "aura.project",
 //!   "version": 1,
 //!   "source": "take.wav",
+//!   "origin": "C:\\music\\voice.mp3",
 //!   "sample_rate": 48000,
 //!   "channels": 2,
 //!   "frames": 1024,
 //!   "edits": []
 //! }
 //! ```
+//!
+//! `origin` records the original imported file. It is optional: a project that
+//! did not come from an import omits it, and a file written before imported
+//! audio existed loads with no origin.
 //!
 //! Each edit is a tagged object, `"op"` naming the variant:
 //! `gain`, `fade_in`, `fade_out`, `normalize`, `silence`, `delete` and
@@ -208,6 +213,11 @@ struct ProjectFile {
     format: String,
     version: u32,
     source: String,
+    /// The original imported file, when the take came from an import. Omitted
+    /// from the JSON when `None`, so a project without an origin writes exactly
+    /// the v1 shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
     sample_rate: u32,
     channels: u16,
     frames: u64,
@@ -224,6 +234,9 @@ struct ProjectFileRaw {
     format: String,
     version: u32,
     source: String,
+    /// Optional: a file written before imported audio existed has no `origin`.
+    #[serde(default)]
+    origin: Option<String>,
     sample_rate: u32,
     channels: u16,
     frames: u64,
@@ -443,6 +456,11 @@ impl Project {
     /// project file's directory. The audio is not written; only the edit list
     /// and the take's format are.
     ///
+    /// The project's [`origin`](Project::origin), when set, is recorded as an
+    /// optional `origin` field, stored verbatim with no canonicalisation or
+    /// relative rewriting. An origin that is not valid UTF-8 is rejected with
+    /// [`ProjectError::NonUtf8Path`].
+    ///
     /// The write is atomic: the JSON goes to `<path>.tmp` in the same
     /// directory, is flushed to disk, then renamed over `path`. A failure
     /// leaves the previous file untouched.
@@ -451,6 +469,10 @@ impl Project {
             .to_str()
             .ok_or(ProjectError::NonUtf8Path)?
             .to_owned();
+        let origin = match &self.origin {
+            Some(origin) => Some(origin.to_str().ok_or(ProjectError::NonUtf8Path)?.to_owned()),
+            None => None,
+        };
 
         let mut edits = Vec::with_capacity(self.edits.len());
         for edit in &self.edits {
@@ -462,6 +484,7 @@ impl Project {
             format: FORMAT_ID.to_owned(),
             version: FORMAT_VERSION,
             source,
+            origin,
             sample_rate: self.source.sample_rate,
             channels: self.source.channels,
             frames: self.source.frames() as u64,
@@ -541,6 +564,7 @@ impl Project {
         Ok((
             Project {
                 source: wav,
+                origin: raw.origin.map(PathBuf::from),
                 edits,
                 undo: Vec::new(),
                 redo: Vec::new(),
@@ -548,6 +572,25 @@ impl Project {
             source_path,
         ))
     }
+}
+
+/// Read only the `origin` field from a project file, without reading the WAV.
+///
+/// This is a **display helper**, not a loader: it parses just the optional
+/// top-level `origin` string and ignores every other field, so it does not
+/// validate the project, its version, its edit list or its source WAV, and it
+/// never opens the WAV the project points at. A file without an `origin` field
+/// (every file written before imports existed) returns `Ok(None)`.
+pub fn read_origin(project_file: &Path) -> Result<Option<PathBuf>, ProjectError> {
+    #[derive(Deserialize)]
+    struct OriginOnly {
+        #[serde(default)]
+        origin: Option<String>,
+    }
+
+    let bytes = fs::read(project_file).map_err(IoError::Io)?;
+    let parsed: OriginOnly = serde_json::from_slice(&bytes)?;
+    Ok(parsed.origin.map(PathBuf::from))
 }
 
 /// Resolve a recorded source path against the project file's directory.
@@ -1191,5 +1234,114 @@ mod tests {
             "expected NonFinite for the gain, got {err}"
         );
         assert!(!file.exists(), "nothing was written");
+    }
+
+    #[test]
+    fn origin_round_trips() {
+        let dir = TempDir::new("origin");
+        let (project, source) = sample_project(&dir);
+        let origin = PathBuf::from(r"C:\music\voice.mp3");
+        let project = project.with_origin(origin.clone());
+        let file = dir.file("take.aura");
+
+        project.save(&file, &source).unwrap();
+        assert_eq!(
+            read_json(&file)["origin"],
+            serde_json::json!("C:\\music\\voice.mp3"),
+            "the origin is stored verbatim"
+        );
+
+        let (loaded, _) = Project::load(&file).unwrap();
+        assert_eq!(loaded.origin(), Some(origin.as_path()));
+
+        // A project without an origin writes no key and loads with none.
+        let plain = Project::new(read_wav(&source).unwrap());
+        let plain_file = dir.file("plain.aura");
+        plain.save(&plain_file, &source).unwrap();
+        assert!(
+            read_json(&plain_file).get("origin").is_none(),
+            "no origin key when the project has no origin"
+        );
+        let (loaded_plain, _) = Project::load(&plain_file).unwrap();
+        assert_eq!(loaded_plain.origin(), None);
+    }
+
+    #[test]
+    fn an_old_file_without_origin_still_loads() {
+        // A file written before imported audio existed has no `origin` field.
+        let dir = TempDir::new("old-file");
+        let source = dir.file("take.wav");
+        write_wav(&source, &source_wav(), WavFormat::Pcm16).unwrap();
+        let frames = read_wav(&source).unwrap().frames();
+        let file = dir.file("take.aura");
+        fs::write(
+            &file,
+            format!(
+                r#"{{
+                    "format": "aura.project",
+                    "version": 1,
+                    "source": "take.wav",
+                    "sample_rate": 48000,
+                    "channels": 2,
+                    "frames": {frames},
+                    "edits": []
+                }}"#
+            ),
+        )
+        .unwrap();
+
+        let (loaded, resolved) = Project::load(&file).unwrap();
+        assert_eq!(resolved, source);
+        assert_eq!(loaded.origin(), None, "an old file has no origin");
+        assert!(loaded.edits().is_empty());
+    }
+
+    #[test]
+    fn read_origin_reads_the_field_without_the_wav() {
+        // `source` points at a WAV that does not exist: reading the origin must
+        // not try to open it.
+        let dir = TempDir::new("read-origin");
+        let file = dir.file("take.aura");
+        fs::write(
+            &file,
+            br#"{
+                "format": "aura.project",
+                "version": 1,
+                "source": "missing.wav",
+                "origin": "C:\\music\\voice.mp3",
+                "sample_rate": 48000,
+                "channels": 2,
+                "frames": 1024,
+                "edits": []
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_origin(&file).unwrap(),
+            Some(PathBuf::from(r"C:\music\voice.mp3")),
+            "the origin is read without touching the source WAV"
+        );
+        assert!(
+            Project::load(&file).is_err(),
+            "loading, by contrast, needs the missing WAV"
+        );
+
+        // A file with no origin field returns None.
+        let plain = dir.file("plain.aura");
+        fs::write(
+            &plain,
+            br#"{
+                "format": "aura.project",
+                "version": 1,
+                "source": "take.wav",
+                "sample_rate": 48000,
+                "channels": 2,
+                "frames": 1024,
+                "edits": []
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(read_origin(&plain).unwrap(), None);
     }
 }

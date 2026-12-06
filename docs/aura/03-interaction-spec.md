@@ -10,10 +10,10 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 
 ## Model
 
-- **MOD-01 One take per window.** Every recording is written to disk immediately in `Documents\Aura Recordings`. Starting a new take never destroys the old file.
+- **MOD-01 One take per window.** Every recording is written to disk immediately in `Documents\Aura Recordings`. Starting a new take never destroys the old file. An imported audio file becomes a working copy (IMP-02); the original is never modified.
 - **MOD-02 Immutable source.** The take WAV is never rewritten. Trim, fade, normalize, clip gain and cleanup are ordered entries in an edit list; the waveform renders from that list.
 - **MOD-03 Selection and playhead.** A selection is a time range; the playhead is a point. They are independent. Zoom, scroll and selection are view state and never dirty the project.
-- **MOD-04 Autosave.** The edit list saves 1 s after the last change to `<take>.aura`. There is no Save dialog and no Save As. A crash reopens the last autosave.
+- **MOD-04 Autosave.** The edit list saves 1 s after the last change to `<take>.aura`, beside the take in `Documents\Aura Recordings`; an import autosaves beside its working WAV in the imports folder (IMP-02). There is no Save dialog and no Save As. A crash reopens the last autosave.
 - **MOD-05 Undo.** Undo/redo moves a pointer through 100 states. It covers every audio edit and cleanup. It does not cover selection, zoom, scroll or playhead.
 - **MOD-06 Export flattens.** Export renders the edit list to a new file. The source and the project stay untouched.
 - **MOD-07 One primary action per state.** Record → Clean up → Export. No state shows two competing primary buttons.
@@ -22,8 +22,8 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 
 - **GLB-01 Keyboard scope.** Shortcuts work when the window has focus, except while a text field is focused. `Esc` always resolves the topmost layer first: preview → sheet → selection.
 - **GLB-02 Toasts.** Destructive actions show a 6 s toast at bottom-left with `Undo`. Hover pauses the timer. One toast at a time; a new one replaces the old.
-- **GLB-03 Errors.** Recoverable errors are inline rows with one recovery action. Only discard and new-recording use a modal confirmation.
-- **GLB-04 Confirmations.** Exactly two: discard a take, and start a new recording over an existing one. Both state what is kept.
+- **GLB-03 Errors.** Recoverable errors are inline rows with one recovery action. Only discard, new-recording and a drop that replaces the open take use a modal confirmation.
+- **GLB-04 Confirmations.** Three: discard a take, start a new recording over an existing one, and replace the open take with a dropped file (IMP-04). Each states what is kept.
 - **GLB-05 Window.** Minimum 1024 × 640; remembers size and position. Under 1200 px the three edit actions collapse into an `Edit` menu. Under 900 px a sheet goes full width.
 - **GLB-06 Reduced motion.** When the OS requests it, sheets and toasts use opacity only, 0 ms.
 - **GLB-07 Performance.** Click to sound < 50 ms; zoom < 16 ms; cleanup preview < 300 ms after a change; export ≥ 20× realtime for WAV, ≥ 5× for MP3.
@@ -41,7 +41,7 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 - **REC-09 Input loss.** If the input disappears, keep recording silence for 5 s with an amber banner “Input disconnected — recording silence”. If it does not return, stop and keep the take.
 - **REC-10 Disk low.** Warn at 5 minutes of remaining space. Stop safely at 30 seconds. Never leave an unfinalized WAV.
 - **REC-11 Short take.** A take under 0.5 s is discarded with “Too short, try again”. Never open an empty editor.
-- **REC-12 Overflow.** `Open recording…`, `Recent` (5), `Settings`, `Keyboard shortcuts`, `About`.
+- **REC-12 Overflow.** `Open recording…`, `Recent` (5), ~~`Settings`~~, `Keyboard shortcuts`, `About`. `Settings` is dropped because v1 has no settings screen (D-24).
 
 ## Edit
 
@@ -118,6 +118,15 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 - **EXP-11 Errors.** Disk full, permission and encoder failures are inline with `Try again`. The source is untouched and the partial file is removed.
 - **EXP-12 Overwrite.** If the target exists, show inline “Replace existing file?” with `Replace` and `Cancel`.
 
+## Import
+
+- **IMP-01 Inputs.** Aura opens an existing WAV, FLAC or MP3 file, and a saved `.aura` project. Any other file is rejected with one inline row: `Aura opens WAV, FLAC, MP3 and .aura projects.`
+- **IMP-02 Working copy.** An audio file is decoded, downmixed to mono by channel average, resampled to 48 kHz and written as a 32-bit-float WAV in `%APPDATA%\Aura\imports` (`AURA_IMPORTS_DIR` overrides the folder). Its `.aura` project is saved beside it and records the original path as `origin`. The working WAV is the project source; the original bytes are never modified. Opening a `.aura` reopens its working copy, not the original.
+- **IMP-03 Caps.** An import is refused before any working file is written when the decoded audio exceeds 2 hours, or the input file exceeds 4 GiB. The refusal is one inline row naming the cap. A failed or cancelled import writes no working file and leaves the user on the screen they were on.
+- **IMP-04 Drop.** A drop anywhere on the window opens the file; while a file is dragged over the window it shows the `Drop to open` overlay (delta 10). One file per drop. The drop is rejected with one inline reason and the current screen kept when it carries several files, a folder, an unsupported type, while recording, or while a sheet is open. On Edit with a take loaded it asks first — `Cancel` keeps the take, `Open` switches (GLB-04, delta 11).
+- **IMP-05 Recent and launch.** `Recent` lists up to 5 projects across recordings and imports, newest first, each with its name and folder. A launch with no arguments reopens the newest project.
+- **IMP-06 Open command.** `Ctrl+O` and the Record overflow's `Open recording…` open the native file picker filtered to WAV, FLAC, MP3 and `.aura`. Neither asks to replace: the take stays saved and the opened project takes the window.
+
 ## First run
 
 Superseded by D-17: the model is embedded in the binary, so there is no setup sheet, no
@@ -140,6 +149,7 @@ first run: they download only from a press in the Cleanup model list (D-20).
 | `Delete` / `Backspace` | Ripple delete / silence |
 | `T` / `F` / `N` / `C` | Trim / fade / normalize / cleanup |
 | `Ctrl+E` | Export |
+| `Ctrl+O` | Open a recording or project |
 | `+` / `−` / `0` / `Shift+Z` | Zoom in / out / fit / to selection |
 | `Home` / `End` | Start / end |
 | `←` / `→` | Nudge 10 ms (`Shift` 1 s) |
@@ -160,3 +170,6 @@ first run: they download only from a press in the Cleanup model list (D-20).
 9. **Export failure.** Given a destination with no space, export shows the inline error, removes the partial file, and the take is unchanged.
 10. **Crash recovery.** Given an edited take, when the process is killed and reopened, the edit list is restored to the last autosave and the source WAV is intact.
 11. **Responsive processing.** Given a long take (2 minutes or more), when the user applies Cleanup or Normalize, the window keeps painting: the processing indicator (`Applying…` for cleanup) is visible, the accessibility tree answers within 2 s while the render runs, and the result lands with the usual toast. No frame is blocked for the length of the render.
+12. **Open a compressed file.** Given a 3-minute FLAC or MP3 on disk, when the user drops it on the window, the import lands on Edit as a mono 48 kHz working copy, the working WAV and its `.aura` sit in the imports folder, `origin` names the dropped file, and that file's size and hash are unchanged.
+13. **Drop onto a loaded take.** Given a take open on Edit, when the user drops a second file, the confirmation appears before anything is written; `Cancel` keeps the current take, its edit list and its screen, and only `Open` switches to the new import.
+14. **Rejected drop.** Given a folder (or two files at once) dragged onto the window, one inline reason appears, no working file is created, and the screen behind it does not change.

@@ -34,7 +34,9 @@ In:
 - Trim, ripple delete, silence, fade, normalize, clip gain, undo/redo.
 - Cleanup: noise removal (on-device model), de-hum, de-ess, loudness.
 - Export WAV, MP3, FLAC at 44.1/48/96 kHz where the format allows.
-- Autosave, crash recovery, first-run model install.
+- Open an existing WAV, FLAC or MP3 file or a saved `.aura` project by drag-and-drop, `Ctrl+O` or the Record overflow. The import becomes a mono 48 kHz working copy beside its project and the original is never modified (D-24).
+- `Recent` for the last 5 projects across recordings and imports, and a launch with no arguments reopens the newest.
+- Autosave and crash recovery.
 - Keyboard-first editing with a complete shortcut map.
 
 Out:
