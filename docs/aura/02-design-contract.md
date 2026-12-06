@@ -27,6 +27,7 @@ The Stitch export is the visual reference. This document records the parts an im
 | `hairline` | `#E3DED4` | 1 px rules and borders |
 | `signal` | `#FF4D2E` | Record, playhead, primary action, selection edge |
 | `signal-hover` | `#E63E20` | Primary hover |
+| `on-signal` | `#FFFFFF` | Primary button label (D-23) |
 | `selection-tint` | `#FBE9E3` | Selected range |
 | `ready` | `#4F7A5B` | On-device, meters |
 | `ready-tint` | `#EAF1EC` | On-device chip |
@@ -39,7 +40,7 @@ The Stitch export is the visual reference. This document records the parts an im
 
 No other colors. No gradients, glass, blur, neon or 3D.
 
-**Primary button label is `ink`, not white.** The design system specifies `on-signal: #171614` (5.8:1). The current export uses white text on vermilion (about 3.3:1); correct it during implementation. White is acceptable for the record glyph, not for labels.
+**Primary button labels are white.** D-23 supersedes D-14: every signal-filled button carries white text in both themes (about 3.3:1 on the light signal), matching the record glyph. The ink-on-vermilion rule is dropped.
 
 ## Typography
 
@@ -59,7 +60,7 @@ Minimum 14 px for UI text; 12 px only for metadata, ruler ticks and values. All 
 
 ## Components
 
-- **Primary button**: signal fill, ink label, 40 px tall, 8 px radius; hover `signal-hover`; disabled 40%; focus 2 px ink ring.
+- **Primary button**: signal fill, white label, 40 px tall (32 pt inside the Edit toolbar), 8 px radius (6 pt in the toolbar); hover `signal-hover`; disabled 40%; focus 2 px ink ring.
 - **Secondary button**: surface, 1 px hairline, ink label; hover `surface-subtle`.
 - **Icon button**: 28 × 28, 6 px radius, hairline; always has a tooltip and an accessible label.
 - **Input**: 40 px, surface, hairline, 8 px radius; focus 2 px ink ring, no glow.
@@ -95,9 +96,10 @@ These are required by the behavior spec and must be reflected in any new visual:
 2. **Export entry point.** Add `Export…` to the overflow menu, `Ctrl+E`, and the post-cleanup primary action.
 3. **Remove ARMED and S.** One track is always armed and cannot solo. Replace the track header badge with `MONO · 48 kHz`.
 4. **Replace the debug card.** “Before / After · Drag divider” becomes a one-time coach mark on the divider, dismissed after the first drag.
-5. **Move the primary cleanup action.** “Clean up audio →” leaves the top toolbar; place it bottom-right of the canvas or in a footer action bar.
+5. **~~Move the primary cleanup action.~~** Superseded by D-22: cleanup stays in the top toolbar as
+   its own button, beside `Export audio →`.
 6. **Format-dependent export fields.** WAV, MP3 and FLAC expose different second-row options.
-7. **Primary label color.** Ink on vermilion, per the design system, not white.
+7. **~~Primary label color.~~** Superseded by D-23: primary labels are white on signal, in both themes.
 8. **First-run model sheet.** Missing from the export; specified in `03` § First run.
 9. **Component sticker sheets.** The design system references `components/*.html`, but they were not exported. Build from the four screens until they exist; do not invent a second component style.
 

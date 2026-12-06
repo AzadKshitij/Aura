@@ -19,7 +19,16 @@ version = "0.0.1"
 rust-version = "1.100"
 
 [workspace.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "74dbc7f9fbe1d1895f757e9a3ffa707d0c4571fa" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "74dbc7f9fbe1d1895f757e9a3ffa707d0c4571fa", features = ["native-file-dialog"] }
+
+[profile.dev]
+# Full symbols for our own crates: we debug our code, not the dependencies.
+debug = true
+
+# Dependencies keep line tables only. Enough for useful backtraces and for
+# stepping into third-party code, without shipping every crate's full DWARF.
+[profile.dev.package."*"]
+debug = "line-tables-only"
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "74dbc7f9fbe1d1895f757e9a3ffa707d0c4571fa" }

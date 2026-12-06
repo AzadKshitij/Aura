@@ -30,15 +30,15 @@ use aura_io::{ExportFormat, ExportReport, Wav, WavFormat, export, read_wav};
 use aura_wave::{Peaks, Timeline};
 use rune::color::Color;
 use rune::{
-    Align, Cursor, Cx, El, Key, KeyEvent, Phase, ScrollSpec, Shadow, Shape, Side, TextEdit, Tx,
-    canvas, col, el, memo, row, text,
+    Align, Cursor, Cx, El, FileDialogOptions, Key, KeyEvent, Phase, ScrollSpec, Shadow, Shape,
+    Side, TextEdit, Tx, canvas, col, el, memo, row, text,
 };
 
 use crate::autosave::{self, Autosave, SaveState};
 use crate::components::{
-    ChipTone, SliderSpec, button_icon, button_primary, button_toolbar, button_with_icon, chip,
-    input_field, menu_row, popover, segmented, segmented_with_disabled, slider, title_bar_with,
-    toast_action, toggle,
+    ChipTone, SliderSpec, button_icon, button_primary, button_primary_toolbar, button_quiet,
+    button_toolbar, button_with_icon, chip, input_field, menu_row, popover, segmented,
+    segmented_with_disabled, slider, title_bar_with, toast_action, toggle,
 };
 use crate::icons::{Glyph, icon, icon_at};
 use crate::theme::{MOTION, Theme, radius, space};
@@ -2099,6 +2099,13 @@ impl State {
         self.export_focus_pending = true;
     }
 
+    /// Point later exports at the folder the native picker returned (EXP-06). The choice lasts
+    /// for the session, so the next export starts where this one will write.
+    fn set_export_dir(&mut self, dir: PathBuf) {
+        self.export_dir = dir;
+        self.export_open_error = None;
+    }
+
     /// Close the sheet, unless a worker is still running (EXP-02: Esc cancels only when idle).
     pub fn close_export(&mut self) {
         if self.export_is_running() {
@@ -3256,36 +3263,40 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
     .child(transport_bar::<S>(state, t))
 }
 
-/// The one structural action in the toolbar's primary slot: clean up, or export once cleaned.
+/// The toolbar's primary action: always `Export audio →`, at the bar's 32 pt control height. It
+/// no longer swaps to cleanup, which has its own button (EDT-15, EXP-01).
 fn primary_action<S: Host>(state: &State, t: &Theme) -> El {
-    if state.has_applied_cleanup() {
-        let mut button = button_primary(t, "Export audio →", !state.has_take())
-            .key("primary-action")
-            .help("Export the rendered edit list")
-            .help_keys(["Ctrl+E"]);
-        if state.has_take() {
-            button = button.on_press_tx(|s: &mut S, tx| {
-                if let Some(state) = s.edit_state_mut() {
-                    state.open_export();
-                    tx.wake_after(Duration::from_millis(16));
-                }
-            });
-        }
-        button
-    } else {
-        let mut button = button_primary(t, "Clean up audio →", !state.has_take())
-            .key("primary-action")
-            .help("Clean up audio")
-            .help_keys(["C"]);
-        if state.has_take() {
-            button = button.on_press(|s: &mut S| {
-                if let Some(state) = s.edit_state_mut() {
-                    state.open_cleanup();
-                }
-            });
-        }
-        button
+    let mut button = button_primary_toolbar(t, "Export audio →", !state.has_take())
+        .key("primary-action")
+        .help("Export the rendered edit list")
+        .help_keys(["Ctrl+E"]);
+    if state.has_take() {
+        button = button.on_press_tx(|s: &mut S, tx| {
+            if let Some(state) = s.edit_state_mut() {
+                state.open_export();
+                tx.wake_after(Duration::from_millis(16));
+            }
+        });
     }
+    button
+}
+
+/// The `Clean up audio` toolbar button (EDT-15): opens the Cleanup sheet before and after the
+/// first apply, so the applied settings stay reachable (CLN-11).
+fn cleanup_action<S: Host>(state: &State, t: &Theme) -> El {
+    let enabled = state.has_take();
+    let mut button = button_toolbar(t, Glyph::Cleanup, "Clean up audio", !enabled)
+        .key("toolbar-cleanup")
+        .help("Clean up audio")
+        .help_keys(["C"]);
+    if enabled {
+        button = button.on_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.open_cleanup();
+            }
+        });
+    }
+    button
 }
 
 /// The overflow control in the title bar: `···`, before the caption buttons.
@@ -3353,7 +3364,8 @@ pub fn take_title(file_name: &str) -> String {
 }
 
 /// The toolbar's items, in order, at any width: the five edit verbs, the hairline before the
-/// readout, the selection readout while one exists, the flexible spacer, and the primary action.
+/// readout, the selection readout while one exists, the flexible spacer, and the two take-level
+/// actions (cleanup and export) on the right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolbarItem {
     Trim,
@@ -3364,6 +3376,7 @@ pub enum ToolbarItem {
     Divider,
     Readout,
     Spacer,
+    Cleanup,
     Primary,
 }
 
@@ -3380,6 +3393,7 @@ pub fn toolbar_items(state: &State) -> Vec<ToolbarItem> {
         items.push(ToolbarItem::Readout);
     }
     items.push(ToolbarItem::Spacer);
+    items.push(ToolbarItem::Cleanup);
     items.push(ToolbarItem::Primary);
     items
 }
@@ -3438,9 +3452,10 @@ pub fn toolbar_readout(
 }
 
 /// The docked 44 pt toolbar: Trim, Fade, Normalize, Delete and Silence as secondary buttons, a
-/// hairline, the selection readout, a flexible spacer and the primary action. Every other action
-/// lives in the `···` menu, so the bar matches the reference while every control stays reachable
-/// (EDT-12/13/14/26, EDT-25).
+/// hairline, the selection readout, a flexible spacer, then `Clean up audio` and the primary
+/// `Export audio →`. Every other action lives in the `···` menu, so the bar matches the reference
+/// while every control stays reachable (EDT-12/13/14/15/26, EDT-25, EXP-01). Both right-hand
+/// actions are 32 pt tall, like the verbs, so the bar reads as one row.
 fn toolbar<S: Host>(state: &State, t: &Theme, width: f32) -> El {
     let mut bar = row()
         .w_full()
@@ -3502,6 +3517,7 @@ fn toolbar<S: Host>(state: &State, t: &Theme, width: f32) -> El {
                 )
             }
             ToolbarItem::Spacer => bar.child(el().grow(1.0)),
+            ToolbarItem::Cleanup => bar.child(cleanup_action::<S>(state, t)),
             ToolbarItem::Primary => bar.child(primary_action::<S>(state, t)),
         };
     }
@@ -4150,12 +4166,51 @@ fn export_form<S: Host>(state: &State, t: &Theme) -> El {
                 .color(t.text_muted),
         );
     }
-    body.child(control_label(t, "Destination")).child(
-        text(state.export_path().display().to_string())
-            .wrap()
-            .font(t.mono(12.0, 500.0))
-            .color(t.text_muted),
-    )
+    let destination = state.export_path().display().to_string();
+    let destination_row = row()
+        .w_full()
+        .h(40.0)
+        .px(space::SM)
+        .gap(space::SM)
+        .items_center()
+        .radius(radius::SM)
+        .fill(t.canvas)
+        .border(1.0, t.hairline)
+        .child(icon(Glyph::Folder, t.text_muted))
+        .child(
+            text(destination.clone())
+                .grow(1.0)
+                .truncate_middle()
+                .help(destination)
+                .font(t.mono(12.0, 500.0))
+                .color(t.text),
+        )
+        .child(
+            button_quiet(t, "Change…", false)
+                .key("export-change-dir")
+                .help("Choose where the file is saved")
+                .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                    let Some(state) = s.edit_state_mut() else {
+                        return;
+                    };
+                    // EXP-06: the native folder picker, starting in the current destination.
+                    let options = FileDialogOptions {
+                        title: "Choose export folder".to_owned(),
+                        directory: Some(state.export_dir.clone()),
+                        ..FileDialogOptions::default()
+                    };
+                    tx.open_folder(options, |s: &mut S, result, _tx| {
+                        if let Ok(Some(dir)) = result
+                            && let Some(state) = s.edit_state_mut()
+                        {
+                            state.set_export_dir(dir);
+                        }
+                    });
+                }),
+        );
+
+    body.child(control_label(t, "Destination"))
+        .child(destination_row)
 }
 
 /// The done state: moss check, `Exported`, the name, size and duration (EXP-10).
@@ -6597,6 +6652,26 @@ mod tests {
         assert_eq!(sanitize_file_stem("CON"), "CON_");
         assert_eq!(sanitize_file_stem("lpt1"), "lpt1_");
         assert_eq!(sanitize_file_stem("console"), "console");
+    }
+
+    #[test]
+    fn a_picked_folder_becomes_the_next_export_destination() {
+        let (mut state, take) = edit_state(vec![0.1; 8_000], 8_000, "export-dir");
+        state.open_export();
+        let picked = std::env::temp_dir().join("aura-ui-picked-folder");
+
+        state.set_export_dir(picked.clone());
+
+        assert_eq!(
+            state.export_dir, picked,
+            "later exports use the picked folder"
+        );
+        assert_eq!(
+            state.export_path(),
+            picked.join(state.export_file_name()),
+            "the destination line and the write share one folder"
+        );
+        let _ = std::fs::remove_file(&take);
     }
 
     #[test]
@@ -9136,7 +9211,7 @@ mod tests {
     }
 
     #[test]
-    fn the_toolbar_at_1440_is_the_five_verbs_readout_spacer_and_primary() {
+    fn the_toolbar_at_1440_is_the_five_verbs_readout_spacer_cleanup_and_export() {
         let (mut state, path) = edit_state(vec![0.1; 8_000 * 30], 8_000, "toolbar-1440");
         state.set_scene_selection();
 
@@ -9151,9 +9226,10 @@ mod tests {
                 ToolbarItem::Divider,
                 ToolbarItem::Readout,
                 ToolbarItem::Spacer,
+                ToolbarItem::Cleanup,
                 ToolbarItem::Primary,
             ],
-            "the bar carries exactly the reference's items"
+            "the bar carries the five verbs, the readout and both take-level actions"
         );
 
         // Without a selection the readout is absent and everything else stays put.
@@ -9168,6 +9244,7 @@ mod tests {
                 ToolbarItem::Silence,
                 ToolbarItem::Divider,
                 ToolbarItem::Spacer,
+                ToolbarItem::Cleanup,
                 ToolbarItem::Primary,
             ]
         );
@@ -9200,7 +9277,7 @@ mod tests {
     }
 
     #[test]
-    fn every_width_from_1024_to_1920_keeps_the_verbs_and_primary() {
+    fn every_width_from_1024_to_1920_keeps_the_verbs_and_take_actions() {
         let (mut state, path) = edit_state(vec![0.1; 8_000 * 30], 8_000, "toolbar-widths");
         state.set_scene_selection();
         let bounds = state.selection_bounds();
@@ -9218,6 +9295,7 @@ mod tests {
                 ToolbarItem::Divider,
                 ToolbarItem::Readout,
                 ToolbarItem::Spacer,
+                ToolbarItem::Cleanup,
                 ToolbarItem::Primary,
             ] {
                 assert!(
@@ -9242,6 +9320,7 @@ mod tests {
                 ToolbarItem::Normalize,
                 ToolbarItem::Delete,
                 ToolbarItem::Silence,
+                ToolbarItem::Cleanup,
                 ToolbarItem::Primary,
             ] {
                 assert!(items.contains(&verb), "{width} pt keeps {verb:?}");

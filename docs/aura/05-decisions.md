@@ -28,6 +28,10 @@ A decision is added here before it changes a requirement. Status values: **accep
 
 - **D-19 · Model backends are pluggable behind a registry.** Accepted 2026-12-05. `aura-ai` exposes a `DenoiseBackend` trait (name, version, size, sample-rate handling, mono f32 denoise) and a `ModelRegistry` that lists the available models and picks the default. The embedded RNNoise-class backend is the only implementation in v1. The Cleanup noise row renders through the registry and the `On device` chip reads its metadata from the same registry, so a second backend can be added without touching `aura-ui`. Cost: one trait-object indirection per denoise call; the registry is a compile-time list, not a plugin loader.
 
+- **D-22 · Cleanup gets its own toolbar button; export is always the primary.** Accepted 2026-12-06. The Edit toolbar keeps `Clean up audio` as a secondary button on the right, beside `Export audio →` as the primary; both are 32 pt tall like the bar's other buttons. This supersedes design-contract delta 5 (cleanup leaves the top toolbar) and the conditional primary of EXP-01. Reason: once cleanup was applied the old swap removed the only visible way back into the Cleanup sheet, and a 40 pt primary broke the bar's rhythm. Cost: one more button in the bar; at 1024 pt the selection readout truncates earlier, and the primary no longer advertises cleanup before the first apply.
+
+- **D-23 · Primary buttons use white labels.** Accepted 2026-12-06 (product owner). `on-signal` becomes white in both themes for every signal-filled button. This supersedes D-14 and design-contract delta 7. Reason: the owner prefers white on the vermilion buttons; it matches the record glyph that was already white. Cost: light-theme contrast drops from 5.8:1 to about 3.3:1.
+
 ## Open questions
 
 1. **Ripple versus silence.** Is `Delete` ripple and `Backspace` silence the right pair? (D-07)
@@ -46,3 +50,5 @@ A decision is added here before it changes a requirement. Status values: **accep
 - **2026-12-05** — D-15 added: window placement is not persisted; GLB-05's memory clause is dropped, its minimum size and narrow-width rules stay.
 - **2026-12-05** — D-16..D-18 added: embedded model denoiser replaces the gate; first-run install and `Learn noise` superseded; long renders move to workers with a processing state. CLN-02/04/10/12, FR-01/02, `04`, README status updated.
 - **2026-12-05** — D-19 added: model backends sit behind a trait and a registry so a later ONNX/OpenVINO model needs no UI change; open question 9 records that future backend.
+- **2026-12-06** — D-22 added: cleanup keeps a toolbar button and export is always the primary, both 32 pt; delta 5 and EXP-01's conditional primary are superseded.
+- **2026-12-06** — D-23 added: primary button labels are white in both themes; D-14 and delta 7 are superseded.

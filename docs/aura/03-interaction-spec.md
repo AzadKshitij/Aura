@@ -64,7 +64,8 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 - **EDT-12 Trim.** Requires a selection. Removes outside the selection, moves the playhead to 0, clears the selection, refits the waveform. Toast: “Trimmed 16.2 s · Undo”. Shortcut `T`.
 - **EDT-13 Fade.** Requires a selection. Popover: In / Out / Both, Duration (default = selection; Both = half at each end), Curve (Equal power default, Linear), `Apply`. Disabled with “Select a range first”. Shortcut `F`.
 - **EDT-14 Normalize.** Popover: Target (Peak −1.0 dBFS default, Loudness −16 LUFS), Apply to (Whole take default, Selection), readout “Peak −3.2 → −1.0 dB (+2.2)”. Shortcut `N`.
-- **EDT-15 Cleanup.** `Clean up audio →` opens the Cleanup sheet. Shortcut `C`.
+- **EDT-15 Cleanup.** `Clean up audio` in the toolbar opens the Cleanup sheet, before and after the
+  first apply, so the applied settings stay reachable. Shortcut `C`.
 - **EDT-16 Track name.** Double-click the name to edit inline. `Enter` commits, `Esc` reverts, 60 characters.
 - **EDT-17 Mute.** `M` mutes the monitor only: waveform dims to 40%, export is unaffected. Tooltip says “Mute monitor”.
 - **EDT-18 Solo.** `S` is disabled with “One track”. Remove it in the visual.
@@ -98,7 +99,9 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 
 ## Export
 
-- **EXP-01 Entry.** Overflow → `Export…`, `Ctrl+E`, and after cleanup the Edit primary becomes `Export audio →`. This fixes the missing entry point in the Stitch screen.
+- **EXP-01 Entry.** Overflow → `Export…`, `Ctrl+E`, and `Export audio →` as the toolbar's primary
+  action from the first take, beside `Clean up audio`. This fixes the missing entry point in the
+  Stitch screen.
 - **EXP-02 Sheet.** 440 px, centered, dims the canvas 20%. `Esc` cancels unless exporting.
 - **EXP-03 Filename.** `<take> cleaned`, selected on open. Invalid characters are stripped. Empty disables the action. An existing name auto-suffixes “ (2)”.
 - **EXP-04 Format.** WAV / MP3 / FLAC. The second row changes:
@@ -106,7 +109,8 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
   - MP3: 128/192/256/320 kbps; 44.1/48 kHz.
   - FLAC: 44.1/48/96 kHz; 16/24; Fast/Best.
 - **EXP-05 Loudness.** Mirrors Cleanup. Choosing a target here turns the cleanup Loudness pass on.
-- **EXP-06 Destination.** Default `Documents\Aura Recordings`; `Change…` opens the native picker; remembered across exports.
+- **EXP-06 Destination.** Default `Documents\Aura Recordings`; `Change…` opens the native folder
+  picker, and the choice is remembered for later exports in the session.
 - **EXP-07 Estimate.** Exact for WAV, approximate for MP3/FLAC; updates with format and duration.
 - **EXP-08 Action.** `Enter` submits. The form locks; playback stops.
 - **EXP-09 Progress.** The footer becomes “Rendering 42% · 0:18 left” plus `Cancel export`; a 2 px line runs across the sheet. The app stays responsive. Cancel deletes the `.part`.

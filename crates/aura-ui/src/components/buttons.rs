@@ -47,6 +47,52 @@ pub fn button_primary(t: &Theme, label: &str, disabled: bool) -> El {
     interact(body, t, disabled)
 }
 
+/// The toolbar's primary action: [`button_primary`]'s fill and label at the bar's 32 pt control
+/// height and 6 pt radius, so it lines up with the secondary verbs beside it.
+pub fn button_primary_toolbar(t: &Theme, label: &str, disabled: bool) -> El {
+    let mut body = row()
+        .h(32.0)
+        .px(space::MD)
+        .radius(radius::SM)
+        .center()
+        .fill(t.signal)
+        .role("button")
+        .label(label)
+        .child(
+            text(label)
+                .nowrap()
+                .font(t.ui(14.0, 500.0))
+                .color(t.on_signal),
+        );
+    if !disabled {
+        body = body.hover_fill(t.signal_hover).press_fill(t.signal_hover);
+    }
+    interact(body, t, disabled)
+}
+
+/// A quiet inline action: a label only, no fill or hairline, muted until hovered. For controls
+/// that sit inside another bordered row, such as the export destination's `Change…`.
+pub fn button_quiet(t: &Theme, label: &str, disabled: bool) -> El {
+    let mut body = row()
+        .h(28.0)
+        .px(space::SM)
+        .radius(radius::SM)
+        .center()
+        .fill(t.clear())
+        .role("button")
+        .label(label)
+        .child(
+            text(label)
+                .nowrap()
+                .font(t.ui(14.0, 500.0))
+                .color(t.text_muted),
+        );
+    if !disabled {
+        body = body.hover_fill(t.surface_subtle).press_fill(t.neutral_90);
+    }
+    interact(body, t, disabled)
+}
+
 /// A quiet surface action: surface fill, 1 px hairline, ink label.
 pub fn button_secondary(t: &Theme, label: &str, disabled: bool) -> El {
     let mut body = row()
