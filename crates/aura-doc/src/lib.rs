@@ -29,10 +29,12 @@
 //!
 //! Cleanup has no range: it processes the whole take as it exists when it runs.
 //! [`Project::render`] deinterleaves each channel and cleans it at the project
-//! sample rate: the embedded RNNoise model in [`aura_ai::denoise`] removes
+//! sample rate: the registry's default backend in [`aura_ai::registry`] removes
 //! broadband noise first (CLN-04, D-16), then [`aura_dsp::apply_cleanup`] runs
 //! the remaining passes (de-hum, de-ess). Channels are independent: a stereo take
-//! is cleaned like two mono takes.
+//! is cleaned like two mono takes. An external backend that fails at run time is
+//! replaced by the embedded model, and [`Project::render_reporting`] reports it so
+//! the Cleanup row can say so (D-20).
 //!
 //! ## Project file (MOD-04)
 //!
@@ -122,6 +124,17 @@ pub enum Edit {
     Cleanup { settings: CleanupSettings },
     /// Remove `range` and ripple: later audio moves left to close the gap.
     Delete { range: Range },
+}
+
+/// A render's audio plus any denoiser backend that failed and was replaced by
+/// the embedded model (D-20).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rendered {
+    /// The rendered audio.
+    pub wav: Wav,
+    /// `(backend name, error message)` for each backend that failed, in the
+    /// order it was tried. Empty when every backend that ran succeeded.
+    pub failures: Vec<(&'static str, String)>,
 }
 
 /// The in-memory project: source take, edit list, and undo/redo history.
@@ -267,15 +280,43 @@ impl Project {
     /// the model noise pass then the remaining DSP passes at the project sample
     /// rate, reinterleave.
     pub fn render(&self) -> Wav {
+        self.render_reporting().wav
+    }
+
+    /// Render like [`render`](Self::render), and report every denoiser backend
+    /// that failed and was replaced by the embedded model (D-20).
+    ///
+    /// The audio is always usable: a backend that fails or crashes while running
+    /// is listed in [`Rendered::failures`] and the embedded model's output is used
+    /// instead. A backend whose files are missing never reaches the registry, so
+    /// it produces no failure entry; the Cleanup sheet marks it as not installed.
+    pub fn render_reporting(&self) -> Rendered {
+        self.render_with(aura_ai::registry())
+    }
+
+    /// Render with an explicit registry, so a test can prove the fallback report
+    /// without changing the process-wide selection (D-20).
+    fn render_with(&self, registry: &aura_ai::ModelRegistry) -> Rendered {
         let channels = usize::from(self.source.channels);
         let mut samples = self.source.samples.clone();
+        let mut failures = Vec::new();
         for edit in &self.edits {
-            apply(edit, &mut samples, channels, self.source.sample_rate);
+            apply(
+                edit,
+                &mut samples,
+                channels,
+                self.source.sample_rate,
+                registry,
+                &mut failures,
+            );
         }
-        Wav {
-            sample_rate: self.source.sample_rate,
-            channels: self.source.channels,
-            samples,
+        Rendered {
+            wav: Wav {
+                sample_rate: self.source.sample_rate,
+                channels: self.source.channels,
+                samples,
+            },
+            failures,
         }
     }
 
@@ -299,8 +340,16 @@ fn clamp(range: Range, frames: usize) -> Range {
     }
 }
 
-/// Apply one edit to an interleaved sample buffer.
-fn apply(edit: &Edit, samples: &mut Vec<f32>, channels: usize, sample_rate: u32) {
+/// Apply one edit to an interleaved sample buffer, recording any denoiser
+/// fallback in `failures` (D-20).
+fn apply(
+    edit: &Edit,
+    samples: &mut Vec<f32>,
+    channels: usize,
+    sample_rate: u32,
+    registry: &aura_ai::ModelRegistry,
+    failures: &mut Vec<(&'static str, String)>,
+) {
     if channels == 0 {
         return;
     }
@@ -328,7 +377,14 @@ fn apply(edit: &Edit, samples: &mut Vec<f32>, channels: usize, sample_rate: u32)
                 samples[base..base + channels].fill(0.0);
             }
         }
-        Edit::Cleanup { settings } => cleanup(samples, channels, sample_rate, &settings),
+        Edit::Cleanup { settings } => cleanup(
+            samples,
+            channels,
+            sample_rate,
+            &settings,
+            registry,
+            failures,
+        ),
         Edit::Delete { range } => {
             let r = clamp(range, frames);
             if !r.is_empty() {
@@ -340,7 +396,18 @@ fn apply(edit: &Edit, samples: &mut Vec<f32>, channels: usize, sample_rate: u32)
 
 /// Clean each channel independently: deinterleave, run the model noise pass then
 /// the remaining DSP passes, reinterleave (CLN-04, D-16).
-fn cleanup(samples: &mut [f32], channels: usize, sample_rate: u32, settings: &CleanupSettings) {
+///
+/// A backend that fails falls back to the embedded model inside the registry;
+/// the failure is recorded in `failures` once per backend, not once per channel
+/// (D-20).
+fn cleanup(
+    samples: &mut [f32],
+    channels: usize,
+    sample_rate: u32,
+    settings: &CleanupSettings,
+    registry: &aura_ai::ModelRegistry,
+    failures: &mut Vec<(&'static str, String)>,
+) {
     if channels == 0 || settings.is_empty() {
         return;
     }
@@ -352,10 +419,17 @@ fn cleanup(samples: &mut [f32], channels: usize, sample_rate: u32, settings: &Cl
             .step_by(channels)
             .copied()
             .collect();
-        // The app's noise path is the embedded model; aura-dsp stays the
-        // DSP-only fallback and runs here with noise removal disabled.
+        // The app's noise path is the registry's default backend; a failed
+        // external backend falls back to the embedded model here. aura-dsp stays
+        // the DSP-only fallback and runs with noise removal disabled.
         if let Some(db) = settings.noise_removal {
-            channel = aura_ai::registry().denoise(&channel, sample_rate, db);
+            let run = registry.run(&channel, sample_rate, db);
+            for (name, error) in &run.failures {
+                if !failures.iter().any(|(seen, _)| seen == name) {
+                    failures.push((*name, error.to_string()));
+                }
+            }
+            channel = run.samples;
         }
         let rest = CleanupSettings {
             noise_removal: None,
@@ -969,8 +1043,25 @@ mod tests {
     /// Run the real production cleanup on a one-channel buffer. This calls the
     /// same `cleanup()` the render path uses, so the test cannot drift from it.
     fn production_cleanup(input: &[f32], sample_rate: u32, settings: &CleanupSettings) -> Vec<f32> {
+        production_cleanup_with(
+            input,
+            sample_rate,
+            settings,
+            aura_ai::registry(),
+            &mut Vec::new(),
+        )
+    }
+
+    /// [`production_cleanup`] over an explicit registry, for the fallback tests.
+    fn production_cleanup_with(
+        input: &[f32],
+        sample_rate: u32,
+        settings: &CleanupSettings,
+        registry: &aura_ai::ModelRegistry,
+        failures: &mut Vec<(&'static str, String)>,
+    ) -> Vec<f32> {
         let mut buffer = input.to_vec();
-        super::cleanup(&mut buffer, 1, sample_rate, settings);
+        super::cleanup(&mut buffer, 1, sample_rate, settings, registry, failures);
         buffer
     }
 
@@ -1174,6 +1265,84 @@ mod tests {
         assert_ne!(
             left_out, right_out,
             "the channels carried different content"
+        );
+    }
+
+    #[test]
+    fn a_failed_backend_is_reported_once_and_the_take_still_renders() {
+        /// An external backend that is installed but fails every run.
+        struct BrokenBackend;
+
+        impl aura_ai::DenoiseBackend for BrokenBackend {
+            fn info(&self) -> aura_ai::ModelInfo {
+                aura_ai::ModelInfo {
+                    name: "Broken test backend",
+                    version: "test",
+                    size_bytes: 0,
+                    sample_rate: 48_000,
+                }
+            }
+
+            fn denoise(
+                &self,
+                _input: &[f32],
+                _sample_rate: u32,
+                _reduction_db: f32,
+            ) -> Result<Vec<f32>, aura_ai::DenoiseError> {
+                Err(aura_ai::DenoiseError::Process {
+                    code: Some(9),
+                    stderr: "boom".into(),
+                })
+            }
+        }
+
+        let left = noise_signal(4096, 43);
+        let right = noise_signal(4096, 47);
+        let mut interleaved = Vec::with_capacity(left.len() * 2);
+        for (l, r) in left.iter().zip(right.iter()) {
+            interleaved.push(*l);
+            interleaved.push(*r);
+        }
+        let mut project = Project::new(Wav {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: interleaved,
+        });
+        project.set_cleanup(cleanup_b());
+
+        let registry = aura_ai::registry_with_backend(BrokenBackend);
+        let report = project.render_with(&registry);
+
+        assert_eq!(
+            report.failures.len(),
+            1,
+            "a stereo take reports the failing backend once, not once per channel"
+        );
+        assert_eq!(report.failures[0].0, "Broken test backend");
+        assert!(
+            report.failures[0].1.contains("boom"),
+            "the backend's real message is kept, got {}",
+            report.failures[0].1
+        );
+
+        // The fallback is exactly the embedded model, channel by channel.
+        let embedded = aura_ai::registry_from(aura_ai::config::BackendSelection::Embedded);
+        let mut fallback_failures = Vec::new();
+        let left_expected = production_cleanup_with(
+            &left,
+            48_000,
+            &cleanup_b(),
+            &embedded,
+            &mut fallback_failures,
+        );
+        assert!(
+            fallback_failures.is_empty(),
+            "the embedded model never fails"
+        );
+        let left_out: Vec<f32> = report.wav.samples.iter().step_by(2).copied().collect();
+        assert_eq!(
+            left_out, left_expected,
+            "the failing external backend left the embedded model's audio in place"
         );
     }
 

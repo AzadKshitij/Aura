@@ -6,4 +6,20 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aura-io = { path = "../aura-io" }
 nnnoiseless = { version = "0.5.2", default-features = false }
+# TLS for the explicit model download. `rustls` is pinned to the `ring`
+# provider on purpose: ureq's own `rustls` feature pulls `aws-lc-rs`, which
+# needs NASM on Windows. `rustls-no-provider` keeps the choice ours, and the
+# bundled Mozilla roots mean no system certificate store is required.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tempfile = "3"
+ureq = { version = "3.6", default-features = false, features = [
+    "rustls-no-provider",
+    "rustls-webpki-roots",
+] }
+
+[dev-dependencies]
+# A throwaway certificate for the loopback TLS test, so no network or shared
+# secret is involved in proving that https works.
+rcgen = "0.14"

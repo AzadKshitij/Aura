@@ -18,11 +18,13 @@ This is the implementation shape implied by the behavior spec. It is not a final
 | `aura-audio` | Output device, transport, preview cache, scheduling | Decode or write files |
 | `aura-record` | WASAPI capture (mic and loopback), levels, device events | Apply cleanup |
 | `aura-dsp` | Trim, fade, normalize, gain, de-hum, de-ess, loudness | Know about the UI |
-| `aura-ai` | Denoise backend trait + model registry, embedded noise model, strength mapping, resampling, model metadata | Block the audio callback; touch the network or the UI |
+| `aura-ai` | Denoise backend trait + model registry, embedded noise model, the external DeepFilterNet CLI adapter, explicit model downloader, strength mapping, resampling, model metadata | Block the audio callback; touch the UI; touch the network except for explicit user-initiated model downloads (D-20) |
 | `aura-io` | WAV/MP3/FLAC read and write, paths, recovery, export | Own playback |
 | `aura-wave` | Peak pyramids, waveform geometry, hit testing | Render widgets |
 
-Rune appears only in `aura-ui`. `aura-app` passes plain data and commands across the boundary.
+Rune appears only in `aura-ui`. `aura-app` passes plain data and commands across the boundary. Every crate keeps `#![forbid(unsafe_code)]`; the LADSPA helper that needed `unsafe` was withdrawn with D-20's narrowing.
+
+**Packaging invariant.** Production discovers the external tool relative to the installed app directory: `tools/deep-filter.exe` beside the `aura-app` executable (D-20). `AURA_TOOLS_DIR` and `AURA_DEEP_FILTER_EXE` override that layout for development and tests; no machine-specific absolute path is a production default. The backend chosen in the Cleanup model list is saved in `%APPDATA%\Aura\denoise-backend.txt` (`AURA_SETTINGS_DIR` overrides the folder) and restored at startup; `AURA_DENOISE_BACKEND` still wins over the saved file. A model downloaded from that list lands in the same `tools/` directory and is verified against a pinned SHA-256 before it is used.
 
 ## Data model
 
@@ -92,6 +94,8 @@ enum EditOp {
 - **Unit:** range math, edit-list application, undo/redo, zero-crossing snap, WAV round-trip, resampling.
 - **Golden audio:** fixed WAV through trim, fade, normalize, gain and each cleanup pass; compare peak, RMS and sample hash where deterministic. The denoiser has its own golden tests in `crates/aura-ai/tests`: length, finiteness, determinism, a noise-only RMS drop and a speech-like retention tolerance, plus the amount-to-strength mapping.
 - **Responsiveness:** a UI test holds a worker busy on a long take and asserts the poll callback returns in under 50 ms with the processing indicator set.
+- **External denoisers:** adapter tests against a fake child process cover success, missing model, non-zero exit, crash mid-render and timeout, and assert Cleanup falls back to the embedded backend in each failure. Real-tool smoke tests (`deep-filter.exe`) run only when the explicit `AURA_DEEP_FILTER_EXE` override is set, and are skipped with a `SKIP:` line by the default `cargo test --workspace` (D-20). Downloader tests run against a local HTTP server with a fixture file, never an external network, and cover cancel, bad checksum and progress; a pinned-download smoke stays skipped unless `AURA_DOWNLOAD_SMOKE=1`.
+- **Real recording:** a gated test (`AURA_REAL_RECORDING` plus `AURA_REAL_CLEAN`) runs a noisy take and its clean reference through the registry and reports the SNR, the quiet-window noise floor and the speech correlation for RNNoise and the CLI. It writes every cleaned take to `%TEMP%` for listening, so a regression in noise removal is measurable, not just "the file was written".
 - **Integration:** record 5 s → select → trim → clean → export → reopen; assert file sizes and durations.
 - **UI:** view-model tests for every requirement ID. If Rune has no headless harness, test the view model and keep rendering thin.
 - **Benchmarks:** playback latency, preview time, export speed, peak build.
@@ -104,7 +108,7 @@ enum EditOp {
 3. `aura-record` + Record: capture, live waveform, stop, save.
 4. `aura-audio`: playback, transport, follow.
 5. `aura-dsp` + Cleanup: fade, normalize, gain, de-hum, de-ess, loudness.
-6. `aura-ai`: embedded noise model, strength mapping, then Cleanup uses it (D-16). No first-run install (D-17).
+6. `aura-ai`: embedded noise model, strength mapping, then Cleanup uses it (D-16). No required first-run install (D-17). The external DeepFilterNet CLI adapter and the explicit downloader follow once the embedded path is green (D-20).
 7. Export: WAV, MP3, FLAC, progress, done, errors.
 8. Polish: keyboard map, confirmations, recovery, performance.
 

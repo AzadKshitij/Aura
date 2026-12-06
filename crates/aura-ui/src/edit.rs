@@ -23,6 +23,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use aura_ai::config::BackendSelection;
+use aura_ai::download::DownloadError;
+use aura_ai::models::ModelDownload;
 use aura_audio::{Output, Player};
 use aura_doc::{Edit, Project, Range};
 use aura_dsp::{CleanupSettings, DeEssSettings, DeHumSettings, HumTarget};
@@ -37,8 +40,8 @@ use rune::{
 use crate::autosave::{self, Autosave, SaveState};
 use crate::components::{
     ChipTone, SliderSpec, button_icon, button_primary, button_primary_toolbar, button_quiet,
-    button_toolbar, button_with_icon, chip, input_field, menu_row, popover, segmented,
-    segmented_with_disabled, slider, title_bar_with, toast_action, toggle,
+    button_secondary, button_toolbar, button_with_icon, chip, input_field, menu_row, popover,
+    segmented, segmented_with_disabled, slider, title_bar_with, toast_action, toggle,
 };
 use crate::icons::{Glyph, icon, icon_at};
 use crate::theme::{MOTION, Theme, radius, space};
@@ -116,6 +119,8 @@ pub const SHORTCUTS_SHEET_WIDTH: f32 = 440.0;
 pub const EXPORT_DIR_ENV: &str = "AURA_EXPORT_DIR";
 /// How often the UI polls a running export for progress and completion.
 const EXPORT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How often the UI polls a running model download for progress and completion (D-20).
+const MODEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How often the UI wakes while a D-18 render (edit refresh, cleanup apply or preview) is pending.
 const RENDER_POLL_INTERVAL: Duration = Duration::from_millis(16);
 /// The longest [`State::settle_render`] waits for its workers before it stops blocking a test.
@@ -278,6 +283,16 @@ pub struct State {
     cleanup_draft: CleanupDraft,
     /// The one expanded pass row, if any (CLN-03).
     cleanup_expanded: Option<CleanupPass>,
+    /// The denoiser backend chosen for this run (D-19, D-20); mirrors
+    /// [`aura_ai::selection`].
+    cleanup_backend: BackendSelection,
+    /// The explicit model download running now, if any (D-20).
+    model_download: Option<ModelDownloadRun>,
+    /// The last download result, shown under the backend picker (D-20).
+    model_status: ModelDownloadStatus,
+    /// The backend that failed and fell back to the embedded model in the last
+    /// render, with its error, so the noise row can say so (D-20).
+    cleanup_fallback: Option<(&'static str, String)>,
     /// The before/after divider, 0..=1. Session view state, never saved (CLN-09).
     cleanup_divider: f32,
     /// The cleaned peaks for the current draft, memoized by settings + take version.
@@ -464,17 +479,23 @@ pub fn divider_labels(fraction: f32) -> (u8, u8) {
 }
 
 /// A memo key over the pending settings plus the take version. [`CleanupSettings`] holds floats
-/// and no `Hash`, so the key compares each value's bits.
+/// and no `Hash`, so the key compares each value's bits. The chosen backend is part of the key so
+/// switching the denoiser rebuilds the preview (D-19, D-20).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CleanupPreviewKey {
     noise: Option<u32>,
     hum: Option<(u8, u8, u32)>,
     deess: Option<(u32, u32)>,
+    /// The backend's stable token, so a switch is a different preview.
+    backend: &'static str,
+    /// Whether that backend is installed, so a just-downloaded model re-renders.
+    ready: bool,
     take_version: u64,
 }
 
 impl CleanupPreviewKey {
     fn new(settings: CleanupSettings, take_version: u64) -> Self {
+        let backend = aura_ai::selection();
         Self {
             noise: settings.noise_removal.map(f32::to_bits),
             hum: settings.de_hum.map(|hum| {
@@ -487,6 +508,8 @@ impl CleanupPreviewKey {
             deess: settings
                 .de_ess
                 .map(|deess| (deess.center_hz.to_bits(), deess.amount.to_bits())),
+            backend: backend.key(),
+            ready: aura_ai::backend_ready(backend),
             take_version,
         }
     }
@@ -607,6 +630,83 @@ enum ExportPhase {
     Failed(String),
 }
 
+/// A running explicit model download (D-20).
+struct ModelDownloadRun {
+    shared: Arc<ModelDownloadShared>,
+    /// The backend the download will enable.
+    selection: BackendSelection,
+}
+
+/// The last download result for the sheet's status line (D-20).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum ModelDownloadStatus {
+    /// No download has run for the current choice.
+    #[default]
+    Idle,
+    /// The file is installed and the backend is now the registry's default.
+    Installed,
+    /// The person pressed `Cancel`; nothing was installed.
+    Cancelled,
+    /// The real failure message (network, checksum, disk).
+    Failed(String),
+}
+
+/// How a model download ended (D-20).
+enum ModelDownloadOutcome {
+    Installed,
+    Cancelled,
+    Failed(String),
+}
+
+/// Shared with one model-download worker (D-20): progress, the cancel flag and the outcome.
+///
+/// The UI thread never joins the worker. [`poll`] reads `finished` with acquire ordering and
+/// takes the outcome once, so the download keeps running while the sheet is closed.
+struct ModelDownloadShared {
+    /// The reported fraction as `f32` bits, monotonic in `0.0..=1.0`.
+    progress: AtomicU32,
+    /// Set by `Cancel`; the downloader removes its `.part` file and returns `Cancelled`.
+    cancel: AtomicBool,
+    /// Set once, after the outcome is stored.
+    finished: AtomicBool,
+    /// The worker's result; present exactly when `finished` is set.
+    outcome: Mutex<Option<ModelDownloadOutcome>>,
+}
+
+impl ModelDownloadShared {
+    fn new() -> Self {
+        Self {
+            progress: AtomicU32::new(0.0f32.to_bits()),
+            cancel: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            outcome: Mutex::new(None),
+        }
+    }
+
+    fn set_progress(&self, fraction: f32) {
+        self.progress.store(fraction.to_bits(), Ordering::Relaxed);
+    }
+
+    fn progress(&self) -> f32 {
+        f32::from_bits(self.progress.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    fn take_outcome(&self) -> Option<ModelDownloadOutcome> {
+        self.outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
 /// Shared with one D-18 render worker: the cancel flag and the finished outcome.
 ///
 /// The UI thread never joins the worker. [`poll`] reads `finished` with acquire ordering and
@@ -655,6 +755,9 @@ struct RenderedTake {
     sample_rate: u32,
     channels: u16,
     duration_secs: f64,
+    /// `(backend name, error)` for a denoiser that failed and fell back to the
+    /// embedded model during this render (D-20). Empty when nothing fell back.
+    fallbacks: Vec<(&'static str, String)>,
 }
 
 /// What a running render is for; it decides how a finished job is installed (D-18).
@@ -984,6 +1087,10 @@ impl State {
             cleanup_error: None,
             cleanup_draft: CleanupDraft::default(),
             cleanup_expanded: Some(CleanupPass::Noise),
+            cleanup_backend: aura_ai::selection(),
+            model_download: None,
+            model_status: ModelDownloadStatus::Idle,
+            cleanup_fallback: None,
             cleanup_divider: 0.5,
             cleanup_preview: RefCell::new(None),
             preview_failed: None,
@@ -1031,10 +1138,12 @@ impl State {
             sample_rate,
             channels,
             duration_secs,
+            fallbacks,
         } = take;
         state.sample_rate = sample_rate;
         state.channels = channels;
         state.duration_secs = duration_secs;
+        state.cleanup_fallback = fallbacks.into_iter().next();
         state.view = View::full(duration_secs);
         // Open from the render we already built, so opening does not render a second time (D-18).
         let player = Player::from_rendered(&project, Arc::clone(&rendered));
@@ -1509,10 +1618,12 @@ impl State {
             sample_rate,
             channels,
             duration_secs,
+            fallbacks,
         } = take;
         self.sample_rate = sample_rate;
         self.channels = channels;
         self.duration_secs = duration_secs;
+        self.cleanup_fallback = fallbacks.into_iter().next();
         self.take_version = self.take_version.wrapping_add(1);
         if let Ok(loaded) = &mut self.loaded {
             loaded.peaks = peaks;
@@ -1629,10 +1740,12 @@ impl State {
             },
             RenderKind::Preview { key } => match outcome {
                 Some(Ok(take)) => {
+                    let fallbacks = take.fallbacks;
                     *self.cleanup_preview.borrow_mut() = Some(CleanupPreview {
                         key,
                         peaks: Rc::new(take.peaks),
                     });
+                    self.cleanup_fallback = fallbacks.into_iter().next();
                     self.preview_failed = None;
                 }
                 // A failed (or empty) preview is latched so `maybe_start_preview` stops
@@ -1723,6 +1836,116 @@ impl State {
         let info = aura_ai::registry().default_model().info();
         let kb = info.size_bytes / 1024;
         format!("On device · {} {} · {} KB", info.name, info.version, kb)
+    }
+
+    /// Choose the denoise backend from the Cleanup sheet's model list (D-19, D-20).
+    ///
+    /// The switch is immediate and remembered for the next launch. An external backend whose
+    /// files are missing is still selectable: the registry falls back to the embedded model until
+    /// the model is downloaded, and the sheet says so.
+    fn choose_backend(&mut self, selection: BackendSelection) {
+        if self.cleanup_backend == selection {
+            return;
+        }
+        self.cleanup_backend = selection;
+        self.model_status = ModelDownloadStatus::Idle;
+        if let Err(error) = aura_ai::select(selection) {
+            self.model_status = ModelDownloadStatus::Failed(format!(
+                "The backend works now, but this choice will not survive a restart: {error}"
+            ));
+        }
+        self.refresh_after_backend_change();
+    }
+
+    /// Re-render the take when the denoise backend changed under an applied Cleanup (D-20): the
+    /// stored Cleanup edit runs whatever backend is current, so the waveform must follow.
+    fn refresh_after_backend_change(&mut self) {
+        if self.applied_cleanup().noise_removal.is_some() {
+            self.schedule_refresh(KEEP_VIEW);
+        }
+    }
+
+    /// The running download's fraction, or `None` when nothing downloads.
+    fn model_download_progress(&self) -> Option<f32> {
+        self.model_download
+            .as_ref()
+            .map(|run| run.shared.progress())
+    }
+
+    /// Start the explicit download for the chosen external backend (D-20).
+    ///
+    /// Nothing downloads on its own: this runs only from a press on `Download`. The sheet stays
+    /// usable, the progress bar follows real bytes, and `Cancel` sets the worker's flag, which
+    /// removes the partial file.
+    fn start_model_download(&mut self, tx: &mut Tx) {
+        if self.model_download.is_some() {
+            return;
+        }
+        let Some(model) = aura_ai::models::for_selection(self.cleanup_backend) else {
+            return;
+        };
+        self.model_status = ModelDownloadStatus::Idle;
+        let shared = spawn_model_download(model);
+        self.model_download = Some(ModelDownloadRun {
+            shared,
+            selection: model.selection,
+        });
+        tx.wake_after(MODEL_POLL_INTERVAL);
+    }
+
+    /// `Cancel`: the worker removes its `.part` and reports `Cancelled`.
+    fn cancel_model_download(&mut self) {
+        if let Some(run) = &self.model_download {
+            run.shared.request_cancel();
+        }
+    }
+
+    /// Install a finished download's outcome and make the new tool active. Returns whether the
+    /// state changed.
+    fn finish_model_download(&mut self) -> bool {
+        let Some(run) = &self.model_download else {
+            return false;
+        };
+        if !run.shared.is_finished() {
+            return false;
+        }
+        let installed = run.selection;
+        let outcome = run.shared.take_outcome();
+        self.model_download = None;
+        match outcome {
+            Some(ModelDownloadOutcome::Installed) => {
+                // The registry slot must be rebuilt so the just-installed tool is the default
+                // (D-20). The choice itself was saved when it was picked.
+                aura_ai::select_for_session(self.cleanup_backend);
+                if self.cleanup_backend != installed {
+                    // The person moved to another backend while this one downloaded; keep its
+                    // status quiet and do not report it as active.
+                    self.model_status = ModelDownloadStatus::Idle;
+                } else if aura_ai::backend_ready(installed) {
+                    self.model_status = ModelDownloadStatus::Installed;
+                    self.refresh_after_backend_change();
+                } else {
+                    // The download succeeded but the file is not where the
+                    // backend looks for it; say so instead of claiming it is in use.
+                    self.model_status = ModelDownloadStatus::Failed(format!(
+                        "The {} file was installed, but it is not where the backend looks for \
+                         it. Check the tools folder beside the app.",
+                        installed.display_name()
+                    ));
+                }
+            }
+            Some(ModelDownloadOutcome::Cancelled) => {
+                self.model_status = ModelDownloadStatus::Cancelled;
+            }
+            Some(ModelDownloadOutcome::Failed(message)) => {
+                self.model_status = ModelDownloadStatus::Failed(message);
+            }
+            None => {
+                self.model_status =
+                    ModelDownloadStatus::Failed("The download ended without a result".to_owned());
+            }
+        }
+        true
     }
 
     /// Wait for any edit/apply and any preview worker to finish and install their result through
@@ -2568,6 +2791,10 @@ impl Drop for State {
         if let ExportPhase::Running(run) = &self.export_phase {
             run.shared.request_cancel();
         }
+        // A download stops with the screen; its worker removes the partial file (D-20).
+        if let Some(run) = &self.model_download {
+            run.shared.request_cancel();
+        }
         // A pending render is cancelled; its worker exits on its own (D-18).
         if let Some(job) = &self.render_job {
             job.shared.request_cancel();
@@ -2634,6 +2861,15 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             // Progress lives in an atomic the worker updates; poll it while it runs (EXP-09).
             state.update_export_eta(now);
             tx.wake_after(EXPORT_POLL_INTERVAL);
+            changed = true;
+        }
+    }
+    if state.model_download.is_some() {
+        if state.finish_model_download() {
+            changed = true;
+        } else {
+            // The download reports real bytes; poll it while it runs (D-20).
+            tx.wake_after(MODEL_POLL_INTERVAL);
             changed = true;
         }
     }
@@ -4399,41 +4635,37 @@ fn export_action_button<S: Host>(state: &State, t: &Theme, label: &str) -> El {
 fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
     let applied = state.has_applied_cleanup();
     let chip_label = State::model_chip_label();
-    let mut chips =
+    let chips =
         row()
             .gap(space::SM)
             .items_center()
             .child(chip(t, ChipTone::Ready, &chip_label, true));
-    if applied {
-        chips = chips.child(chip(t, ChipTone::Ready, "Applied", true));
-    }
 
-    let header = col()
+    let mut title_row = row()
         .w_full()
+        .items_center()
         .gap(space::SM)
         .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(space::SM)
-                .child(
-                    text("Cleanup")
-                        .nowrap()
-                        .font(t.ui(22.0, 600.0))
-                        .color(t.text),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    button_icon(t, Glyph::Close, "Close cleanup", None, false).on_press(
-                        |s: &mut S| {
-                            if let Some(state) = s.edit_state_mut() {
-                                state.close_cleanup();
-                            }
-                        },
-                    ),
-                ),
+            text("Cleanup")
+                .nowrap()
+                .font(t.ui(22.0, 600.0))
+                .color(t.text),
         )
-        .child(chips);
+        .child(el().grow(1.0));
+    if applied {
+        // The Applied chip lives beside the title: the model chip can be as
+        // wide as the sheet on its own row, and the two never overflow.
+        title_row = title_row.child(chip(t, ChipTone::Ready, "Applied", true));
+    }
+    title_row = title_row.child(
+        button_icon(t, Glyph::Close, "Close cleanup", None, false).on_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.close_cleanup();
+            }
+        }),
+    );
+
+    let header = col().w_full().gap(space::SM).child(title_row).child(chips);
 
     let rows = col()
         .w_full()
@@ -4443,7 +4675,7 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
             state,
             CleanupPass::Noise,
             "Noise removal",
-            "Suppresses room tone",
+            noise_row_description(state),
             &noise_value(state.cleanup_draft),
             cleanup_noise_controls::<S>(t, state),
         ))
@@ -4694,7 +4926,7 @@ fn cleanup_row<S: Host>(
 fn cleanup_noise_controls<S: Host>(t: &Theme, state: &State) -> El {
     let draft = state.cleanup_draft;
     let display = noise_value(draft);
-    col()
+    let mut body = col()
         .w_full()
         .gap(space::SM)
         .child(control_label(t, "Amount"))
@@ -4745,6 +4977,166 @@ fn cleanup_noise_controls<S: Host>(t: &Theme, state: &State) -> El {
                     }),
             ),
         )
+        .child(cleanup_model_controls::<S>(t, state));
+    if let Some((backend, error)) = &state.cleanup_fallback
+        && state.cleanup_draft.noise_on
+    {
+        // D-20: a backend that failed is replaced by the embedded model, and the row says so.
+        body = body.child(
+            text(format!(
+                "{backend} failed, so the take used RNNoise: {error}"
+            ))
+            .wrap()
+            .font(t.ui(12.0, 400.0))
+            .color(t.warning),
+        );
+    }
+    body
+}
+
+/// The model list in the noise row (D-19, D-20): the embedded model first, then the two external
+/// backends. An external model that is not installed offers `Download`; a running download shows
+/// real progress and `Cancel`. Nothing downloads without a press, and a failure is reported here
+/// with a retry that is another explicit press.
+fn cleanup_model_controls<S: Host>(t: &Theme, state: &State) -> El {
+    let mut list = col().w_full().gap(space::XS);
+    for selection in BackendSelection::all() {
+        let active = state.cleanup_backend == selection;
+        let ready = aura_ai::backend_ready(selection);
+        let status = match (selection, ready) {
+            (BackendSelection::Embedded, _) => "Built in",
+            (_, true) => "Installed",
+            (_, false) => "Not installed",
+        };
+        let mut dot = el()
+            .size(14.0, 14.0)
+            .radius(radius::FULL)
+            .border(1.0, if active { t.text } else { t.hairline });
+        if active {
+            dot = dot.child(
+                el().size(6.0, 6.0)
+                    .absolute(4.0, 4.0)
+                    .radius(radius::FULL)
+                    .fill(t.text),
+            );
+        }
+        let mut option = row()
+            .w_full()
+            .h(40.0)
+            .px(space::SM)
+            .gap(space::SM)
+            .items_center()
+            .radius(radius::SM)
+            .role("radio")
+            .label(format!("{}, {status}", selection.display_name()))
+            .checked(active)
+            .child(dot)
+            .child(
+                col()
+                    .gap(1.0)
+                    .child(
+                        text(selection.display_name())
+                            .nowrap()
+                            .font(t.ui(13.0, 500.0))
+                            .color(t.text),
+                    )
+                    .child(
+                        text(status)
+                            .nowrap()
+                            .font(t.ui(11.0, 400.0))
+                            .color(t.text_muted),
+                    ),
+            );
+        if active {
+            option = option.fill(t.surface_subtle);
+        }
+        option = option
+            .hover_fill(t.surface_subtle)
+            .hover_motion(MOTION, MOTION)
+            .focusable(true)
+            .focus_ring(2.0, 2.0, t.text)
+            .on_press(move |s: &mut S| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.choose_backend(selection);
+                }
+            });
+        list = list.child(option);
+    }
+
+    let mut body = col()
+        .w_full()
+        .gap(space::SM)
+        .child(control_label(t, "Model"))
+        .child(list);
+
+    if let Some(fraction) = state.model_download_progress() {
+        let percent = (fraction * 100.0).round().clamp(0.0, 100.0) as i32;
+        body = body.child(export_progress_bar(t, fraction)).child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(space::SM)
+                .child(
+                    text(format!("Downloading… {percent}%"))
+                        .nowrap()
+                        .grow(1.0)
+                        .font(t.ui(12.0, 400.0))
+                        .color(t.text_muted),
+                )
+                .child(button_secondary(t, "Cancel", false).on_press(|s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.cancel_model_download();
+                    }
+                })),
+        );
+    } else if aura_ai::models::for_selection(state.cleanup_backend).is_some()
+        && !aura_ai::backend_ready(state.cleanup_backend)
+    {
+        body = body.child(
+            row()
+                .w_full()
+                .gap(space::SM)
+                .items_center()
+                .child(
+                    text("Not installed — the take uses RNNoise until you download it.")
+                        .wrap()
+                        .grow(1.0)
+                        .font(t.ui(12.0, 400.0))
+                        .color(t.text_muted),
+                )
+                .child(
+                    button_secondary(t, "Download", false).on_press_tx(|s: &mut S, tx| {
+                        if let Some(state) = s.edit_state_mut() {
+                            state.start_model_download(tx);
+                        }
+                    }),
+                ),
+        );
+    }
+
+    match &state.model_status {
+        ModelDownloadStatus::Idle => {}
+        ModelDownloadStatus::Installed => {
+            body = body.child(
+                text("Installed. The next cleanup and preview use it.")
+                    .wrap()
+                    .font(t.ui(12.0, 400.0))
+                    .color(t.ready),
+            );
+        }
+        ModelDownloadStatus::Cancelled => {
+            body = body.child(
+                text("Download cancelled. Nothing was installed.")
+                    .wrap()
+                    .font(t.ui(12.0, 400.0))
+                    .color(t.text_muted),
+            );
+        }
+        ModelDownloadStatus::Failed(message) => {
+            body = body.child(text(message).wrap().font(t.ui(12.0, 400.0)).color(t.error));
+        }
+    }
+    body
 }
 
 fn cleanup_hum_controls<S: Host>(t: &Theme, state: &State) -> El {
@@ -5038,6 +5430,21 @@ fn noise_value(draft: CleanupDraft) -> String {
         return "Off".to_owned();
     }
     format!("−{:.0} dB", draft.noise_db.abs())
+}
+
+/// The noise row's second line (D-20): it says when the take fell back to the embedded model,
+/// both for a runtime failure and for a picked backend whose files are not installed. The detail
+/// lives in the expanded controls; this keeps the collapsed row honest too.
+fn noise_row_description(state: &State) -> &'static str {
+    let missing = state.cleanup_draft.noise_on
+        && state.cleanup_backend != BackendSelection::Embedded
+        && !aura_ai::backend_ready(state.cleanup_backend);
+    let fell_back = state.cleanup_draft.noise_on && state.cleanup_fallback.is_some();
+    if fell_back || missing {
+        "Using RNNoise fallback"
+    } else {
+        "Suppresses room tone"
+    }
 }
 
 fn hum_value(draft: CleanupDraft) -> String {
@@ -5599,7 +6006,10 @@ fn unique_export_path(dir: &Path, file_name: &str) -> PathBuf {
 /// The project comes back too, so an opening worker can hand it to the Edit state without a clone.
 fn render_project(project: Project) -> Result<(RenderedTake, Project), String> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let rendered = project.render();
+        // `render_reporting` keeps the audio and names any backend that failed and
+        // was replaced by the embedded model (D-20).
+        let report = project.render_reporting();
+        let rendered = report.wav;
         let mono = mono_samples(&rendered);
         let take = RenderedTake {
             peaks: Peaks::build(mono.as_ref(), rendered.sample_rate),
@@ -5607,6 +6017,7 @@ fn render_project(project: Project) -> Result<(RenderedTake, Project), String> {
             channels: rendered.channels,
             duration_secs: rendered.duration_secs(),
             rendered: Arc::new(rendered),
+            fallbacks: report.failures,
         };
         (take, project)
     }));
@@ -5730,6 +6141,39 @@ fn open_wav(path: PathBuf, project_file: PathBuf, notice: Option<String>, silent
             notice,
         }),
     }
+}
+
+/// Start the explicit model download worker (D-20). The worker fetches and verifies the pinned
+/// model, reporting progress from real bytes; `Cancel` sets its flag and the downloader removes
+/// the partial file. The body is caught with `catch_unwind`, so a panic still records an outcome
+/// and the sheet cannot stay stuck in a running state.
+fn spawn_model_download(model: &'static ModelDownload) -> Arc<ModelDownloadShared> {
+    let shared = Arc::new(ModelDownloadShared::new());
+    let worker = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            aura_ai::models::download(model, &worker.cancel, |progress| {
+                let total = progress.total.unwrap_or(model.size_bytes).max(1);
+                let fraction = progress.downloaded as f32 / total as f32;
+                worker.set_progress(fraction.clamp(0.0, 1.0));
+            })
+        }));
+        let outcome = match result {
+            Ok(Ok(())) => ModelDownloadOutcome::Installed,
+            Ok(Err(DownloadError::Cancelled)) => ModelDownloadOutcome::Cancelled,
+            Ok(Err(error)) => ModelDownloadOutcome::Failed(error.to_string()),
+            Err(payload) => ModelDownloadOutcome::Failed(format!(
+                "Download worker panicked: {}",
+                panic_payload_text(payload)
+            )),
+        };
+        *worker
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+        worker.finished.store(true, Ordering::Release);
+    });
+    shared
 }
 
 /// Start the export worker over the editor's cached render. The worker only encodes; the
@@ -8283,6 +8727,83 @@ mod tests {
         assert!(label.contains("RNNoise"), "the model name is in the chip");
         assert!(label.contains("0.5.2"), "the version is in the chip");
         assert!(label.contains("85 KB"), "the size is whole KB, got {label}");
+    }
+
+    /// A finished download whose worker stored `outcome`.
+    fn finished_download(
+        selection: BackendSelection,
+        outcome: ModelDownloadOutcome,
+    ) -> ModelDownloadRun {
+        let shared = Arc::new(ModelDownloadShared::new());
+        shared.set_progress(0.75);
+        *shared
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+        shared.finished.store(true, Ordering::Release);
+        ModelDownloadRun { shared, selection }
+    }
+
+    #[test]
+    fn a_cancelled_model_download_installs_nothing_and_says_so() {
+        let (mut state, path) = edit_state(vec![0.1; 800], 8_000, "model-cancel");
+        state.cleanup_backend = BackendSelection::DeepFilterExe;
+        state.model_download = Some(finished_download(
+            BackendSelection::DeepFilterExe,
+            ModelDownloadOutcome::Cancelled,
+        ));
+
+        assert!(state.finish_model_download(), "the finished run is taken");
+        assert!(state.model_download.is_none());
+        assert_eq!(state.model_status, ModelDownloadStatus::Cancelled);
+        assert_eq!(
+            state.cleanup_backend,
+            BackendSelection::DeepFilterExe,
+            "a cancel leaves the picked backend as it was"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_failed_model_download_keeps_the_real_message() {
+        let (mut state, path) = edit_state(vec![0.1; 800], 8_000, "model-failed");
+        let message = String::from("the model server could not be reached: no network");
+        state.cleanup_backend = BackendSelection::DeepFilterExe;
+        state.model_download = Some(finished_download(
+            BackendSelection::DeepFilterExe,
+            ModelDownloadOutcome::Failed(message.clone()),
+        ));
+
+        assert!(state.finish_model_download());
+        assert_eq!(state.model_status, ModelDownloadStatus::Failed(message));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_download_that_finishes_after_a_switch_does_not_change_the_choice() {
+        let (mut state, path) = edit_state(vec![0.1; 800], 8_000, "model-switched");
+        // The person picked the embedded model while the external one downloaded.
+        state.cleanup_backend = BackendSelection::Embedded;
+        state.model_download = Some(finished_download(
+            BackendSelection::DeepFilterExe,
+            ModelDownloadOutcome::Installed,
+        ));
+
+        assert!(state.finish_model_download());
+        assert_eq!(
+            state.cleanup_backend,
+            BackendSelection::Embedded,
+            "the switch wins over the download that finished later"
+        );
+        assert_eq!(
+            state.model_status,
+            ModelDownloadStatus::Idle,
+            "the installed model is not reported as the active one"
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

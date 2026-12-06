@@ -64,6 +64,11 @@ pub fn run() {
 }
 
 fn run_app() {
+    // Restore the denoise backend the person chose in an earlier run (D-19, D-20). An
+    // environment override still wins, so a development run is not changed by the saved file.
+    if aura_ai::config::backend_from_env().is_none() {
+        aura_ai::select_for_session(aura_ai::config::load_saved_selection());
+    }
     let spec = rune::AppSpec::<app::State> {
         scenes: APP_SCENES,
         fonts: FONTS,
