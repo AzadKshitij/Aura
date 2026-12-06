@@ -1,11 +1,10 @@
-//! The external denoiser models Aura can download on request (D-20).
+//! The external denoiser model Aura can download on request (D-20).
 //!
 //! The embedded RNNoise model is always present, so this catalog only covers the
-//! optional external backends: `deep-filter.exe` and the LADSPA plugin. Each
-//! entry pins the release URL, the exact size and the SHA-256, so
-//! [`download`] can verify what it fetched before it is used. Nothing here runs
-//! on its own: a download happens only when the person using the app asks for
-//! one (D-17, D-20).
+//! optional external backend: `deep-filter.exe`. The entry pins the release URL,
+//! the exact size and the SHA-256, so [`download`] can verify what it fetched
+//! before it is used. Nothing here runs on its own: a download happens only when
+//! the person using the app asks for one (D-17, D-20).
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -59,17 +58,8 @@ pub const DEEP_FILTER_EXE: ModelDownload = ModelDownload {
     size_bytes: 26_912_256,
 };
 
-/// `deep_filter_ladspa.dll`, the DeepFilterNet LADSPA plugin.
-pub const DEEP_FILTER_LADSPA: ModelDownload = ModelDownload {
-    selection: BackendSelection::DeepFilterLadspa,
-    file_name: config::DEEP_FILTER_LADSPA_DLL_NAME,
-    url: "https://github.com/Rikorose/DeepFilterNet/releases/download/v0.5.6/deep_filter_ladspa-0.5.6-x86_64-pc-windows-msvc.dll",
-    sha256: hex32("f97e34275eb884b6076a96d261683d2a43c6b2d97ddf9e346bc06f7c8057eb04"),
-    size_bytes: 50_671_104,
-};
-
 /// Every optional model, in the order the Cleanup sheet lists them.
-pub const ALL: &[ModelDownload] = &[DEEP_FILTER_EXE, DEEP_FILTER_LADSPA];
+pub const ALL: &[ModelDownload] = &[DEEP_FILTER_EXE];
 
 /// The model that enables `selection`, or `None` for the embedded model.
 pub fn for_selection(selection: BackendSelection) -> Option<&'static ModelDownload> {
@@ -130,15 +120,11 @@ mod tests {
             to_hex(&DEEP_FILTER_EXE.sha256),
             "75e11fa16445f560cb6b021521ddb89e89270d13b83089705d98776f58fd7915"
         );
-        assert_eq!(
-            to_hex(&DEEP_FILTER_LADSPA.sha256),
-            "f97e34275eb884b6076a96d261683d2a43c6b2d97ddf9e346bc06f7c8057eb04"
-        );
     }
 
     #[test]
     fn every_optional_model_is_in_the_catalog_and_named_for_the_tools_directory() {
-        assert_eq!(ALL.len(), 2);
+        assert_eq!(ALL.len(), 1);
         for model in ALL {
             assert_eq!(
                 for_selection(model.selection),

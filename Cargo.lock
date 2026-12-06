@@ -521,14 +521,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aura-ladspa-host"
-version = "0.0.1"
-dependencies = [
- "aura-io",
- "libloading",
-]
-
-[[package]]
 name = "aura-record"
 version = "0.0.1"
 dependencies = [

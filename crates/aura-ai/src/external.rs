@@ -1,11 +1,11 @@
 //! Running a denoise model that lives outside this process (D-19).
 //!
-//! An external model — a bundled executable, a LADSPA plugin loaded by a helper
-//! host — is adapted to the in-process [`DenoiseBackend`] seam by
-//! [`ExternalBackend`]. The adapter owns everything the seam requires and a tool
-//! must not: rate conversion, the wet/dry amount, length preservation and
-//! sanitising. A tool therefore only sees 48 kHz mono audio and returns 48 kHz
-//! mono audio; it never needs to know the caller's rate or the cleanup amount.
+//! An external model — a bundled executable — is adapted to the in-process
+//! [`DenoiseBackend`] seam by [`ExternalBackend`]. The adapter owns everything
+//! the seam requires and a tool must not: rate conversion, the wet/dry amount,
+//! length preservation and sanitising. A tool therefore only sees 48 kHz mono
+//! audio and returns 48 kHz mono audio; it never needs to know the caller's rate
+//! or the cleanup amount.
 //!
 //! Failures are reported as [`DenoiseError`] values, so the registry can fall
 //! back to the embedded model instead of losing a take. Nothing here touches the
@@ -224,4 +224,27 @@ pub fn run_with_timeout(
 /// How to name the command's executable in a message to the user.
 fn executable_label(command: &Command) -> String {
     command.get_program().to_string_lossy().into_owned()
+}
+
+/// The last `max_chars` of `text`, for a failure message.
+///
+/// A long log is cut from the front, which is where a banner sits and where the
+/// actual error is not. Counting characters (not bytes) keeps a multi-byte
+/// message whole.
+pub fn tail(text: &str, max_chars: usize) -> String {
+    let excess = text.chars().count().saturating_sub(max_chars);
+    text.chars().skip(excess).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tail;
+
+    #[test]
+    fn the_tail_keeps_the_end_of_a_long_message() {
+        assert_eq!(tail("short", 10), "short");
+        assert_eq!(tail("0123456789", 4), "6789");
+        assert_eq!(tail("", 4), "");
+        assert_eq!(tail("éééé", 2), "éé", "characters, not bytes");
+    }
 }

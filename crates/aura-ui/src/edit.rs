@@ -1919,11 +1919,11 @@ impl State {
                     self.model_status = ModelDownloadStatus::Installed;
                     self.refresh_after_backend_change();
                 } else {
-                    // The file arrived, but the backend still needs another piece (the LADSPA
-                    // helper); say so instead of claiming the model is in use.
+                    // The download succeeded but the file is not where the
+                    // backend looks for it; say so instead of claiming it is in use.
                     self.model_status = ModelDownloadStatus::Failed(format!(
-                        "The {} file is installed, but the backend is still missing a file. \
-                         Check the tools folder beside the app.",
+                        "The {} file was installed, but it is not where the backend looks for \
+                         it. Check the tools folder beside the app.",
                         installed.display_name()
                     ));
                 }
@@ -8476,9 +8476,9 @@ mod tests {
     fn a_failed_model_download_keeps_the_real_message() {
         let (mut state, path) = edit_state(vec![0.1; 800], 8_000, "model-failed");
         let message = String::from("the model server could not be reached: no network");
-        state.cleanup_backend = BackendSelection::DeepFilterLadspa;
+        state.cleanup_backend = BackendSelection::DeepFilterExe;
         state.model_download = Some(finished_download(
-            BackendSelection::DeepFilterLadspa,
+            BackendSelection::DeepFilterExe,
             ModelDownloadOutcome::Failed(message.clone()),
         ));
 

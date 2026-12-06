@@ -15,7 +15,7 @@
 //! and the UI) never name a backend type: they ask [`registry`] for the default
 //! model. [`registry`] installs the backend [`selection`] names: the embedded
 //! RNNoise backend, [`RnNoiseBackend`], by default, else an external
-//! DeepFilterNet backend (EXE or LADSPA) when its files are present (D-20),
+//! DeepFilterNet backend (EXE) when its files are present (D-20),
 //! with the embedded model always the fallback. A further backend is
 //! added here as a new [`DenoiseBackend`], not in the UI (D-19, open question
 //! 9). The free [`model_info`], [`is_available`] and [`denoise`] functions
@@ -98,7 +98,6 @@ pub mod config;
 pub mod download;
 pub mod external;
 pub mod external_exe;
-pub mod external_ladspa;
 pub mod models;
 
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -455,22 +454,17 @@ static SELECTED: AtomicU8 = AtomicU8::new(SELECTION_UNREAD);
 static EXE_BACKEND: OnceLock<external::ExternalBackend<external_exe::DeepFilterExeTool>> =
     OnceLock::new();
 
-/// The LADSPA adapter, built once so [`registry_from`] can borrow it.
-static LADSPA_BACKEND: OnceLock<external::ExternalBackend<external_ladspa::DeepFilterLadspaTool>> =
-    OnceLock::new();
-
 /// The registries built so far, one slot per [`BackendSelection`] byte, so a
 /// switch back to an earlier choice reuses the same `&'static` registry instead
 /// of leaking a new one. A slot is cleared when its selection is picked again,
 /// which re-checks whether the external tool is now installed.
-static REGISTRIES: Mutex<[Option<&'static ModelRegistry>; 3]> = Mutex::new([None; 3]);
+static REGISTRIES: Mutex<[Option<&'static ModelRegistry>; 2]> = Mutex::new([None; 2]);
 
 /// One byte per [`BackendSelection`], for [`SELECTED`].
 fn encode_selection(selection: BackendSelection) -> u8 {
     match selection {
         BackendSelection::Embedded => 0,
         BackendSelection::DeepFilterExe => 1,
-        BackendSelection::DeepFilterLadspa => 2,
     }
 }
 
@@ -478,7 +472,6 @@ fn encode_selection(selection: BackendSelection) -> u8 {
 fn decode_selection(value: u8) -> BackendSelection {
     match value {
         1 => BackendSelection::DeepFilterExe,
-        2 => BackendSelection::DeepFilterLadspa,
         _ => BackendSelection::Embedded,
     }
 }
@@ -539,16 +532,14 @@ pub fn select(selection: BackendSelection) -> std::io::Result<()> {
 /// The registry [`registry`] installs for a chosen backend (D-19, D-20).
 ///
 /// [`BackendSelection::Embedded`] is the embedded model alone.
-/// [`BackendSelection::DeepFilterExe`] and
-/// [`BackendSelection::DeepFilterLadspa`] add the matching external backend as
-/// the default, with the embedded model kept as the fallback. When the
-/// external tool's files are missing, the registry is embedded-only, so the
-/// "On device" chip stays honest and a take always runs.
+/// [`BackendSelection::DeepFilterExe`] adds the `deep-filter.exe` backend as the
+/// default, with the embedded model kept as the fallback. When the external
+/// tool's files are missing, the registry is embedded-only, so the "On device"
+/// chip stays honest and a take always runs.
 pub fn registry_from(selection: BackendSelection) -> ModelRegistry {
     match selection {
         BackendSelection::Embedded => ModelRegistry::new(vec![&EMBEDDED]),
         BackendSelection::DeepFilterExe => registry_with(exe_backend()),
-        BackendSelection::DeepFilterLadspa => registry_with(ladspa_backend()),
     }
 }
 
@@ -564,11 +555,6 @@ fn registry_with(backend: &'static dyn DenoiseBackend) -> ModelRegistry {
 /// The shared `deep-filter.exe` adapter, built on first use.
 fn exe_backend() -> &'static external::ExternalBackend<external_exe::DeepFilterExeTool> {
     EXE_BACKEND.get_or_init(external_exe::backend)
-}
-
-/// The shared LADSPA adapter, built on first use.
-fn ladspa_backend() -> &'static external::ExternalBackend<external_ladspa::DeepFilterLadspaTool> {
-    LADSPA_BACKEND.get_or_init(external_ladspa::backend)
 }
 
 /// A registry whose default is `backend` and whose fallback is the embedded
@@ -595,12 +581,12 @@ pub fn registry_with_backend<B: DenoiseBackend + 'static>(backend: B) -> ModelRe
 /// embedded RNNoise model (D-19, D-20).
 ///
 /// With no configuration this is exactly the embedded backend, which is what
-/// the document layer and the UI get. `AURA_DENOISE_BACKEND=deepfilter-exe` or
-/// `deepfilter-ladspa`, or a choice saved by [`select`], makes the matching
-/// external tool the default when its files are present; the embedded model
-/// stays registered as the fallback. The registry is built once per selection
-/// and reused; [`select_for_session`] and [`select`] clear the slot so a
-/// just-installed tool is picked up without a restart.
+/// the document layer and the UI get. `AURA_DENOISE_BACKEND=deepfilter-exe`, or
+/// a choice saved by [`select`], makes the external tool the default when its
+/// files are present; the embedded model stays registered as the fallback. The
+/// registry is built once per selection and reused; [`select_for_session`] and
+/// [`select`] clear the slot so a just-installed tool is picked up without a
+/// restart.
 pub fn registry() -> &'static ModelRegistry {
     let selection = selection();
     let slot = usize::from(encode_selection(selection));
@@ -637,10 +623,6 @@ pub fn backend_ready(selection: BackendSelection) -> bool {
     match selection {
         BackendSelection::Embedded => true,
         BackendSelection::DeepFilterExe => config::deep_filter_exe_path().is_file(),
-        BackendSelection::DeepFilterLadspa => {
-            config::deep_filter_ladspa_dll_path().is_file()
-                && config::ladspa_host_exe_path().is_file()
-        }
     }
 }
 

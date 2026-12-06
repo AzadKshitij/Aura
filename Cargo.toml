@@ -10,7 +10,6 @@ members = [
     "crates/aura-ai",
     "crates/aura-io",
     "crates/aura-wave",
-    "crates/aura-ladspa-host",
 ]
 
 [workspace.package]

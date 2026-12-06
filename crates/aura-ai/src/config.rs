@@ -24,22 +24,12 @@ pub const TOOLS_DIR_NAME: &str = "tools";
 /// File name of the `deep-filter` CLI under the tools directory.
 pub const DEEP_FILTER_EXE_NAME: &str = "deep-filter.exe";
 
-/// File name of the DeepFilterNet LADSPA plugin under the tools directory.
-pub const DEEP_FILTER_LADSPA_DLL_NAME: &str = "deep_filter_ladspa.dll";
-
-/// File name of the helper that loads the LADSPA plugin.
-pub const LADSPA_HOST_EXE_NAME: &str = "aura-ladspa-host.exe";
-
 /// Environment variable that selects the backend.
 pub const BACKEND_ENV: &str = "AURA_DENOISE_BACKEND";
 /// Environment variable that overrides the tools directory.
 pub const TOOLS_DIR_ENV: &str = "AURA_TOOLS_DIR";
 /// Environment variable that overrides the `deep-filter.exe` location.
 pub const DEEP_FILTER_EXE_ENV: &str = "AURA_DEEP_FILTER_EXE";
-/// Environment variable that overrides the LADSPA plugin location.
-pub const DEEP_FILTER_LADSPA_DLL_ENV: &str = "AURA_DEEP_FILTER_LADSPA_DLL";
-/// Environment variable that overrides the LADSPA helper's location.
-pub const LADSPA_HOST_EXE_ENV: &str = "AURA_LADSPA_HOST_EXE";
 
 /// Environment variable that overrides the folder the app keeps its settings in.
 pub const SETTINGS_DIR_ENV: &str = "AURA_SETTINGS_DIR";
@@ -54,8 +44,6 @@ pub enum BackendSelection {
     Embedded,
     /// DeepFilterNet run as a separate executable.
     DeepFilterExe,
-    /// DeepFilterNet loaded as a LADSPA plugin by a helper host.
-    DeepFilterLadspa,
 }
 
 /// The backend selected by [`BACKEND_ENV`].
@@ -79,12 +67,11 @@ pub fn backend_from_env() -> Option<BackendSelection> {
         .map(|value| parse_backend(&value))
 }
 
-/// Parse a [`BACKEND_ENV`] value: `embedded`, `deepfilter-exe` or
-/// `deepfilter-ladspa`, case-insensitive; anything else is `embedded`.
+/// Parse a [`BACKEND_ENV`] value: `embedded` or `deepfilter-exe`,
+/// case-insensitive; anything else is `embedded`.
 pub fn parse_backend(value: &str) -> BackendSelection {
     match value.trim().to_ascii_lowercase().as_str() {
         "deepfilter-exe" => BackendSelection::DeepFilterExe,
-        "deepfilter-ladspa" => BackendSelection::DeepFilterLadspa,
         _ => BackendSelection::Embedded,
     }
 }
@@ -96,7 +83,6 @@ impl BackendSelection {
         match self {
             Self::Embedded => "embedded",
             Self::DeepFilterExe => "deepfilter-exe",
-            Self::DeepFilterLadspa => "deepfilter-ladspa",
         }
     }
 
@@ -105,14 +91,13 @@ impl BackendSelection {
         match self {
             Self::Embedded => "RNNoise",
             Self::DeepFilterExe => "DeepFilterNet 3 (CLI)",
-            Self::DeepFilterLadspa => "DeepFilterNet 3 (LADSPA)",
         }
     }
 
     /// Every selection, in the order the Cleanup sheet lists them: the embedded
     /// model first, because it is always available.
-    pub fn all() -> [Self; 3] {
-        [Self::Embedded, Self::DeepFilterExe, Self::DeepFilterLadspa]
+    pub fn all() -> [Self; 2] {
+        [Self::Embedded, Self::DeepFilterExe]
     }
 }
 
@@ -215,38 +200,6 @@ pub fn deep_filter_exe_path() -> PathBuf {
     tool_path(DEEP_FILTER_EXE_ENV, DEEP_FILTER_EXE_NAME)
 }
 
-/// Path of the LADSPA plugin to load: [`DEEP_FILTER_LADSPA_DLL_ENV`], else
-/// [`DEEP_FILTER_LADSPA_DLL_NAME`] in [`tools_dir`].
-pub fn deep_filter_ladspa_dll_path() -> PathBuf {
-    tool_path(DEEP_FILTER_LADSPA_DLL_ENV, DEEP_FILTER_LADSPA_DLL_NAME)
-}
-
-/// Path of the helper that hosts the LADSPA plugin: [`LADSPA_HOST_EXE_ENV`],
-/// else [`LADSPA_HOST_EXE_NAME`] beside the running executable when it is there
-/// (a workspace build puts it in `target/debug` next to `aura-app.exe`), else
-/// [`LADSPA_HOST_EXE_NAME`] in [`tools_dir`].
-pub fn ladspa_host_exe_path() -> PathBuf {
-    if let Some(path) = env_path(LADSPA_HOST_EXE_ENV) {
-        return path;
-    }
-    if let Some(sibling) = sibling_host_exe(std::env::current_exe().ok().as_deref())
-        && sibling.is_file()
-    {
-        return sibling;
-    }
-    tools_dir().join(LADSPA_HOST_EXE_NAME)
-}
-
-/// The host executable that would sit beside `exe`, or `None` when `exe` has no
-/// parent folder.
-fn sibling_host_exe(exe: Option<&Path>) -> Option<PathBuf> {
-    let parent = exe.and_then(Path::parent)?;
-    if parent.as_os_str().is_empty() {
-        return None;
-    }
-    Some(parent.join(LADSPA_HOST_EXE_NAME))
-}
-
 /// `env` when it points at a path, else `name` under [`tools_dir`].
 fn tool_path(env: &str, name: &str) -> PathBuf {
     env_path(env).unwrap_or_else(|| tools_dir().join(name))
@@ -271,10 +224,6 @@ mod tests {
             BackendSelection::DeepFilterExe
         );
         assert_eq!(
-            parse_backend("DEEPFILTER-LADSPA"),
-            BackendSelection::DeepFilterLadspa
-        );
-        assert_eq!(
             parse_backend("  deepfilter-exe "),
             BackendSelection::DeepFilterExe,
             "surrounding whitespace is ignored"
@@ -283,7 +232,14 @@ mod tests {
 
     #[test]
     fn an_unknown_or_empty_backend_name_falls_back_to_embedded() {
-        for value in ["", "  ", "deepfilternet", "onnx", "deepfilter"] {
+        for value in [
+            "",
+            "  ",
+            "deepfilternet",
+            "onnx",
+            "deepfilter",
+            "deepfilter-ladspa",
+        ] {
             assert_eq!(
                 parse_backend(value),
                 BackendSelection::Embedded,
@@ -323,25 +279,15 @@ mod tests {
             .join("Aura")
             .join("aura-app.exe");
         let tools = tools_dir_from(Some(&exe));
-        for (path, name) in [
-            (tools.join(DEEP_FILTER_EXE_NAME), DEEP_FILTER_EXE_NAME),
-            (
-                tools.join(DEEP_FILTER_LADSPA_DLL_NAME),
-                DEEP_FILTER_LADSPA_DLL_NAME,
-            ),
-            (tools.join(LADSPA_HOST_EXE_NAME), LADSPA_HOST_EXE_NAME),
-        ] {
-            let expected = Path::new(TOOLS_DIR_NAME).join(name);
-            assert!(
-                path.ends_with(&expected),
-                "{} does not end with {}",
-                path.display(),
-                expected.display()
-            );
-        }
+        let path = tools.join(DEEP_FILTER_EXE_NAME);
+        let expected = Path::new(TOOLS_DIR_NAME).join(DEEP_FILTER_EXE_NAME);
+        assert!(
+            path.ends_with(&expected),
+            "{} does not end with {}",
+            path.display(),
+            expected.display()
+        );
         assert_eq!(DEEP_FILTER_EXE_NAME, "deep-filter.exe");
-        assert_eq!(DEEP_FILTER_LADSPA_DLL_NAME, "deep_filter_ladspa.dll");
-        assert_eq!(LADSPA_HOST_EXE_NAME, "aura-ladspa-host.exe");
     }
 
     #[test]
@@ -352,26 +298,6 @@ mod tests {
             PathBuf::from(TOOLS_DIR_NAME),
             "an executable with no parent still implies a relative `tools`"
         );
-    }
-
-    #[test]
-    fn the_ladspa_host_is_looked_for_beside_the_app() {
-        let exe = PathBuf::from("C:")
-            .join("Apps")
-            .join("Aura")
-            .join("aura-app.exe");
-        assert_eq!(
-            sibling_host_exe(Some(&exe)),
-            Some(
-                PathBuf::from("C:")
-                    .join("Apps")
-                    .join("Aura")
-                    .join(LADSPA_HOST_EXE_NAME)
-            ),
-            "a workspace build puts the helper next to the app"
-        );
-        assert_eq!(sibling_host_exe(Some(Path::new("aura-app.exe"))), None);
-        assert_eq!(sibling_host_exe(None), None);
     }
 
     #[test]
@@ -402,10 +328,10 @@ mod tests {
         );
         save_selection_to(&file, BackendSelection::DeepFilterExe).expect("save");
         assert_eq!(load_selection_from(&file), BackendSelection::DeepFilterExe);
-        fs::write(&file, "deepfilter-ladspa\n").expect("write");
+        fs::write(&file, "  deepfilter-exe\n").expect("write");
         assert_eq!(
             load_selection_from(&file),
-            BackendSelection::DeepFilterLadspa,
+            BackendSelection::DeepFilterExe,
             "surrounding whitespace is fine"
         );
         fs::write(&file, "not-a-backend").expect("write");

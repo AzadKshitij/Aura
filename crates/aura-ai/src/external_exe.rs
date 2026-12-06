@@ -7,11 +7,12 @@
 //! length — is the adapter's work; this tool only ever sees 48 kHz mono audio.
 //!
 //! The CLI is given `-a 100` (full attenuation) because the adapter applies the
-//! user's amount as a wet/dry mix afterwards, and it is **not** given `-D`
-//! (`--compensate-delay`): that flag shifts the output by the model's delay and
-//! would shorten the returned audio. The tool leaves the input length and rate
-//! untouched, so the read-back audio lines up with the dry signal sample for
-//! sample.
+//! user's amount as a wet/dry mix afterwards. It is also given `-D`
+//! (`--compensate-delay`), and the input is padded with [`MODEL_DELAY`] zeros:
+//! the model delays its output by that many samples, so without compensation the
+//! wet signal would lag the dry one and the mix would comb-filter. The padding
+//! keeps the returned audio at the input length while the CLI removes the delay,
+//! so the wet signal lines up with the dry signal sample for sample.
 //!
 //! A missing executable, a nonzero exit and a run that overruns its timeout are
 //! reported as [`DenoiseError`] values, so the registry can fall back to the
@@ -24,7 +25,7 @@ use std::time::Duration;
 use aura_io::{Wav, WavFormat, read_wav, write_wav};
 
 use crate::config::{DEEP_FILTER_EXE_ENV, deep_filter_exe_path};
-use crate::external::{DenoiseTool, ExternalBackend, run_with_timeout};
+use crate::external::{DenoiseTool, ExternalBackend, run_with_timeout, tail};
 use crate::{DenoiseError, ModelInfo};
 
 /// Rate a [`DenoiseTool`] sees and returns, in Hz.
@@ -32,6 +33,12 @@ const TOOL_SAMPLE_RATE: u32 = 48_000;
 
 /// Denoise amount handed to the CLI (`-a <dB>`); the adapter mixes the amount.
 const ATTENUATION_DB: &str = "100";
+
+/// Samples the DeepFilterNet 3 model delays its output by: the STFT window less
+/// one hop (`960 - 480`) plus two lookahead hops (`2 * 480`). The CLI's
+/// `--compensate-delay` removes exactly this much, so the input is padded by it
+/// to keep the take's length after the slice.
+const MODEL_DELAY: usize = 1_440;
 
 /// Limit on one run when the caller does not set one.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -114,12 +121,16 @@ impl DenoiseTool for DeepFilterExeTool {
         let in_path = dir.path().join("input.wav");
         let out_dir = dir.path().join("out");
 
+        // Pad the tail by the model's delay, then ask the CLI to remove it, so
+        // the processed audio lines up with the dry signal and keeps its length.
+        let mut padded = input.to_vec();
+        padded.resize(input.len() + MODEL_DELAY, 0.0);
         write_wav(
             &in_path,
             &Wav {
                 sample_rate: TOOL_SAMPLE_RATE,
                 channels: 1,
-                samples: input.to_vec(),
+                samples: padded,
             },
             WavFormat::F32,
         )
@@ -140,6 +151,7 @@ impl DenoiseTool for DeepFilterExeTool {
         command
             .arg("-a")
             .arg(ATTENUATION_DB)
+            .arg("-D")
             .arg("-o")
             .arg(&out_dir)
             .arg(&in_path);
@@ -182,26 +194,9 @@ pub fn backend() -> ExternalBackend<DeepFilterExeTool> {
     ExternalBackend::new(DeepFilterExeTool::from_config())
 }
 
-/// The last `max_chars` of `text`, for a failure message.
-///
-/// A long log is cut from the front, which is where a banner sits and where the
-/// actual error is not. Counting characters (not bytes) keeps a multi-byte
-/// message whole.
-fn tail(text: &str, max_chars: usize) -> String {
-    let excess = text.chars().count().saturating_sub(max_chars);
-    text.chars().skip(excess).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_tail_keeps_the_end_of_a_long_message() {
-        assert_eq!(tail("short", 10), "short");
-        assert_eq!(tail("0123456789", 4), "6789");
-        assert_eq!(tail("", 4), "");
-    }
 
     #[test]
     fn a_missing_executable_is_unavailable() {
