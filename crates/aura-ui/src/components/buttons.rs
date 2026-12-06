@@ -1,10 +1,13 @@
-//! Buttons: primary, secondary, icon, compact toolbar action and icon-with-label.
+//! Buttons: primary, secondary, icon, toolbar secondary and menu rows.
 
-use rune::color::Color;
-use rune::{El, el, row, text};
+use rune::{El, Tx, el, row, text};
 
-use crate::icons::Icon;
+use crate::icons::{Glyph, icon};
 use crate::theme::{MOTION, Theme, radius, space};
+
+/// A 16 pt icon beside 14 pt text sits optically centred when it rises by this much: the cap
+/// height's centre is half a point above the line box's centre at 14/20.
+const CAP_ALIGN: f32 = -0.5;
 
 fn interact(e: El, t: &Theme, disabled: bool) -> El {
     if disabled {
@@ -17,72 +20,44 @@ fn interact(e: El, t: &Theme, disabled: bool) -> El {
     }
 }
 
-/// The frame a 40 pt action button uses, with or without a leading icon.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ButtonFrame {
-    pub height: f32,
-    pub pad_x: f32,
-    pub gap: f32,
+/// A leading 16 pt icon centred on the label's cap height.
+fn leading(t: &Theme, glyph: Glyph) -> El {
+    icon(glyph, t.text).offset(0.0, CAP_ALIGN)
 }
 
-/// Both variants build from this one frame, so an icon can never change a button's height or
-/// padding. The unit test pins it.
-pub fn action_frame(_icon: Option<Icon>) -> ButtonFrame {
-    ButtonFrame {
-        height: 40.0,
-        pad_x: space::MD,
-        gap: space::SM,
-    }
-}
-
-/// The decorative leading icon; the label is what a screen reader reads.
-fn with_icon(body: El, icon: Option<Icon>, color: Color) -> El {
-    match icon {
-        Some(icon) => body.child(icon.el(color, 16.0)),
-        None => body,
-    }
-}
-
-/// The one vermilion action on a screen: 40 pt tall, ink label, `signal` fill. The icon follows
-/// the label colour (`on_signal`) and dims with the button when disabled.
-pub fn button_primary(t: &Theme, label: &str, icon: Option<Icon>, disabled: bool) -> El {
-    let frame = action_frame(icon);
+/// The one vermilion action on a screen: 40 pt tall, ink label, `signal` fill.
+pub fn button_primary(t: &Theme, label: &str, disabled: bool) -> El {
     let mut body = row()
-        .h(frame.height)
-        .px(frame.pad_x)
-        .gap(frame.gap)
+        .h(40.0)
+        .px(space::MD)
         .radius(radius::MD)
         .center()
         .fill(t.signal)
         .role("button")
-        .label(label);
-    body = with_icon(body, icon, t.on_signal).child(
-        text(label)
-            .nowrap()
-            .font(t.ui(14.0, 500.0))
-            .color(t.on_signal),
-    );
+        .label(label)
+        .child(
+            text(label)
+                .nowrap()
+                .font(t.ui(14.0, 500.0))
+                .color(t.on_signal),
+        );
     if !disabled {
         body = body.hover_fill(t.signal_hover).press_fill(t.signal_hover);
     }
     interact(body, t, disabled)
 }
 
-/// A quiet surface action: surface fill, 1 px hairline, ink label. The icon follows the label
-/// (`text`).
-pub fn button_secondary(t: &Theme, label: &str, icon: Option<Icon>, disabled: bool) -> El {
-    let frame = action_frame(icon);
+/// A quiet surface action: surface fill, 1 px hairline, ink label.
+pub fn button_secondary(t: &Theme, label: &str, disabled: bool) -> El {
     let mut body = row()
-        .h(frame.height)
-        .px(frame.pad_x)
-        .gap(frame.gap)
+        .h(40.0)
+        .px(space::MD)
         .radius(radius::MD)
         .center()
         .fill(t.surface)
         .border(1.0, t.hairline)
         .role("button")
-        .label(label);
-    body = with_icon(body, icon, t.text)
+        .label(label)
         .child(text(label).nowrap().font(t.ui(14.0, 500.0)).color(t.text));
     if !disabled {
         body = body.hover_fill(t.surface_subtle).press_fill(t.neutral_90);
@@ -93,7 +68,7 @@ pub fn button_secondary(t: &Theme, label: &str, icon: Option<Icon>, disabled: bo
 /// A 28 × 28 icon control with its own tooltip and accessible label.
 pub fn button_icon(
     t: &Theme,
-    icon: Icon,
+    glyph: Glyph,
     label: &str,
     shortcut: Option<&str>,
     disabled: bool,
@@ -107,7 +82,7 @@ pub fn button_icon(
         .role("button")
         .label(label)
         .help(label)
-        .child(icon.el(t.text, 16.0));
+        .child(icon(glyph, t.text));
     if !disabled {
         body = body.hover_fill(t.surface_subtle).press_fill(t.neutral_90);
     }
@@ -117,58 +92,81 @@ pub fn button_icon(
     interact(body, t, disabled)
 }
 
-/// A secondary button with a real 16 pt leading icon in place of a glyph string.
-pub fn button_with_icon(t: &Theme, icon: Icon, label: &str, disabled: bool) -> El {
-    button_secondary(t, label, Some(icon), disabled)
-}
-
-/// A 28 pt toolbar action: a real icon plus the full word while the toolbar has room. Without a
-/// label it is the 28 × 28 icon button, tooltip and all. Both variants are 28 pt tall, so the
-/// row stays inside the 44 pt toolbar.
-pub fn button_compact(
-    t: &Theme,
-    icon: Icon,
-    label: Option<&str>,
-    accessible: &str,
-    shortcut: Option<&str>,
-    disabled: bool,
-) -> El {
-    let Some(label) = label else {
-        return button_icon(t, icon, accessible, shortcut, disabled);
-    };
+/// A secondary button with a 16 pt leading glyph and a 14 pt label.
+pub fn button_with_icon(t: &Theme, glyph: Glyph, label: &str, disabled: bool) -> El {
     let mut body = row()
-        .h(28.0)
-        .px(space::SM)
-        .gap(space::XS)
-        .radius(radius::SM)
+        .h(40.0)
+        .pl(space::SM + 4.0)
+        .pr(space::MD)
+        .gap(space::SM)
         .center_y()
+        .radius(radius::MD)
         .fill(t.surface)
         .border(1.0, t.hairline)
         .role("button")
-        .label(accessible)
-        .help(accessible)
-        .child(icon.el(t.text, 16.0))
+        .label(label)
+        .child(leading(t, glyph))
         .child(text(label).nowrap().font(t.ui(14.0, 500.0)).color(t.text));
-    if let Some(shortcut) = shortcut {
-        body = body.help_keys([shortcut]);
-    }
     if !disabled {
         body = body.hover_fill(t.surface_subtle).press_fill(t.neutral_90);
     }
     interact(body, t, disabled)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_icon_never_changes_an_action_buttons_frame() {
-        let plain = action_frame(None);
-        let with = action_frame(Some(Icon::Check));
-        assert_eq!(plain, with, "height, padding and gap are shared");
-        assert_eq!(plain.height, 40.0);
-        assert_eq!(plain.pad_x, space::MD);
-        assert_eq!(plain.gap, space::SM);
+/// The 44 pt toolbar's compact secondary action: 32 pt tall, surface, hairline, icon and label.
+pub fn button_toolbar(t: &Theme, glyph: Glyph, label: &str, disabled: bool) -> El {
+    let mut body = row()
+        .h(32.0)
+        .pl(space::SM + 2.0)
+        .pr(space::SM + 4.0)
+        .gap(space::SM - 1.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(t.surface)
+        .border(1.0, t.hairline)
+        .role("button")
+        .label(label)
+        .child(leading(t, glyph))
+        .child(text(label).nowrap().font(t.ui(14.0, 500.0)).color(t.text));
+    if !disabled {
+        body = body.hover_fill(t.surface_subtle).press_fill(t.neutral_90);
     }
+    interact(body, t, disabled)
+}
+
+/// One 32 pt menu row with a 16 pt leading icon. Disabled rows dim icon and label together.
+pub fn menu_row<S: 'static>(
+    t: &Theme,
+    glyph: Glyph,
+    label: &str,
+    key: &str,
+    enabled: bool,
+    action: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let mut body = row()
+        .key(key)
+        .h(32.0)
+        .w_full()
+        .px(space::SM)
+        .gap(space::SM)
+        .center_y()
+        .radius(radius::SM)
+        .fill(t.surface.alpha(0.0))
+        .role("button")
+        .label(label)
+        .child(leading(t, glyph))
+        .child(text(label).nowrap().font(t.ui(14.0, 500.0)).color(t.text));
+    if enabled {
+        body = body
+            .hover_fill(t.surface_subtle)
+            .press_fill(t.neutral_90)
+            .hover_motion(MOTION, MOTION)
+            .press_motion(MOTION, MOTION)
+            .focusable(true)
+            .focus_ring(2.0, 2.0, t.text)
+            .on_press_tx(action);
+    } else {
+        body = body.disabled(true).opacity(0.4);
+    }
+    body
 }

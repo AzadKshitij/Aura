@@ -3,7 +3,7 @@
 use rune::{El, Shadow, col, el, row, text};
 
 use crate::components::buttons::button_icon;
-use crate::icons::Icon;
+use crate::icons::{Glyph, icon};
 use crate::theme::{MOTION, Theme, radius, space};
 
 fn ambient(t: &Theme) -> Shadow {
@@ -23,7 +23,7 @@ pub fn sheet(t: &Theme, title: &str, width: f32, content: El, show_close: bool) 
         .child(text(title).nowrap().font(t.ui(22.0, 600.0)).color(t.text))
         .child(el().grow(1.0));
     if show_close {
-        header = header.child(button_icon(t, Icon::Close, "Close", None, false));
+        header = header.child(button_icon(t, Glyph::Close, "Close", None, false));
     }
     col()
         .w(width)
@@ -75,7 +75,7 @@ pub fn toast_action<S: 'static>(
     t: &Theme,
     message: &str,
     action: &str,
-    icon: Icon,
+    glyph: Glyph,
     shortcut: Option<&str>,
     on_action: impl Fn(&mut S) + 'static,
 ) -> El {
@@ -88,7 +88,7 @@ pub fn toast_action<S: 'static>(
         .role("button")
         .label(action)
         .help(action)
-        .child(icon.el(t.signal, 16.0))
+        .child(icon(glyph, t.signal))
         .child(
             text(action)
                 .nowrap()

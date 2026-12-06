@@ -2,7 +2,7 @@
 
 use rune::{El, Tx, el, row, text};
 
-use crate::icons::Icon;
+use crate::icons::{Glyph, icon_at};
 use crate::theme::{MOTION, Theme, radius, space};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,10 +59,9 @@ fn caption<S: 'static>(t: &Theme, kind: Caption, maximized: bool, interactive: b
             // without a text "✕".
             let cross = el()
                 .size(10.0, 10.0)
-                .child(Icon::Close.el(t.text, 10.0).group_opacity(1.0, 0.0))
+                .child(icon_at(Glyph::Close, t.text, 0.625).group_opacity(1.0, 0.0))
                 .child(
-                    Icon::Close
-                        .el(t.on_caption_close, 10.0)
+                    icon_at(Glyph::Close, t.on_caption_close, 0.625)
                         .absolute(0.0, 0.0)
                         .group_opacity(0.0, 1.0),
                 );
@@ -85,13 +84,40 @@ fn caption<S: 'static>(t: &Theme, kind: Caption, maximized: bool, interactive: b
 }
 
 /// The 56 pt band the app draws itself. It is the window drag region; the caption buttons keep
-/// their presses. `toggle` is placed before the caption group (the gallery's theme switch).
-pub fn title_bar<S: 'static>(t: &Theme, maximized: bool, toggle: El, interactive: bool) -> El {
+/// their presses. `trailing` is placed before the caption group (the gallery's theme switch).
+pub fn title_bar<S: 'static>(t: &Theme, maximized: bool, trailing: El, interactive: bool) -> El {
+    title_bar_with::<S>(t, maximized, Vec::new(), vec![trailing], interactive)
+}
+
+/// The title bar with content in both clusters: `leading` follows the wordmark, `trailing` sits
+/// before the caption buttons. Edit uses it for the take title, format chips and overflow control.
+pub fn title_bar_with<S: 'static>(
+    t: &Theme,
+    maximized: bool,
+    leading: Vec<El>,
+    trailing: Vec<El>,
+    interactive: bool,
+) -> El {
     let captions = row()
         .h(56.0)
         .child(caption::<S>(t, Caption::Minimize, maximized, interactive))
         .child(caption::<S>(t, Caption::Maximize, maximized, interactive))
         .child(caption::<S>(t, Caption::Close, maximized, interactive));
+
+    let mut left = row()
+        .items_center()
+        .gap(space::SM)
+        .child(el().size(8.0, 8.0).radius(radius::FULL).fill(t.signal))
+        .child(text("Aura").nowrap().font(t.ui(16.0, 600.0)).color(t.text));
+    for item in leading {
+        left = left.child(item);
+    }
+
+    let mut right = row().h(56.0).items_center().gap(space::XS);
+    for item in trailing {
+        right = right.child(item);
+    }
+    right = right.child(captions);
 
     row()
         .w_full()
@@ -102,14 +128,7 @@ pub fn title_bar<S: 'static>(t: &Theme, maximized: bool, toggle: El, interactive
         .fill(t.canvas)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
         .window_drag()
-        .child(
-            row()
-                .items_center()
-                .gap(space::SM)
-                .child(el().size(8.0, 8.0).radius(radius::FULL).fill(t.signal))
-                .child(text("Aura").nowrap().font(t.ui(16.0, 600.0)).color(t.text)),
-        )
+        .child(left)
         .child(el().grow(1.0))
-        .child(toggle)
-        .child(captions)
+        .child(right)
 }
