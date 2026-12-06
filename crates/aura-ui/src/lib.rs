@@ -3,8 +3,7 @@
 //! The crate holds the reusable component layer, the real Record and Edit screens, and the
 //! gallery that proves the components. Record is the default window; `--gallery` opens the
 //! gallery, `--open <take.wav>` starts on Edit with that take, and `--open-project <file.aura>`
-//! starts on Edit with a saved project. A launch with no flags reopens the newest `.aura` in the
-//! recordings folder (MOD-04).
+//! starts on Edit with a saved project. A launch with no flags starts on Record (D-26).
 
 #![forbid(unsafe_code)]
 

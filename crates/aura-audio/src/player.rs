@@ -36,6 +36,14 @@ impl Player {
         Self { transport, preview }
     }
 
+    /// Build a paused player over a standalone buffer, for a short audition that
+    /// has no project or edit list behind it. Nothing is rendered or copied.
+    pub fn from_buffer(wav: Arc<Wav>) -> Self {
+        let preview = Preview::from_wav(wav);
+        let transport = Transport::new(preview.frames(), preview.channels());
+        Self { transport, preview }
+    }
+
     /// The transport, for playhead reads.
     pub fn transport(&self) -> &Transport {
         &self.transport
@@ -105,6 +113,26 @@ mod tests {
             channels: 1,
             samples: samples.to_vec(),
         })
+    }
+
+    #[test]
+    fn a_buffer_player_plays_its_standalone_buffer() {
+        let wav = Arc::new(Wav {
+            sample_rate: 8_000,
+            channels: 1,
+            samples: vec![0.1, 0.2, 0.3],
+        });
+        let mut player = Player::from_buffer(wav);
+        assert!(
+            !player.transport().is_playing(),
+            "a buffer player starts paused"
+        );
+        player.transport_mut().play();
+
+        let mut out = [0.0; 2];
+        assert_eq!(player.pull(&mut out), 2);
+        assert_eq!(out, [0.1, 0.2]);
+        assert_eq!(player.transport().position_frames(), 2);
     }
 
     #[test]

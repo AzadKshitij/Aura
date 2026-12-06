@@ -19,6 +19,9 @@ pub struct Transport {
     playing: bool,
     /// Position at the last `play()`, restored by the first `stop()` (EDT-22).
     resume_frame: Option<usize>,
+    /// Optional end for this play run, used by the Cleanup audition to stop at the
+    /// end of the Original or Cleaned half without ending the whole buffer.
+    stop_at: Option<usize>,
 }
 
 impl Transport {
@@ -30,6 +33,7 @@ impl Transport {
             position_frames: 0,
             playing: false,
             resume_frame: None,
+            stop_at: None,
         }
     }
 
@@ -124,6 +128,15 @@ impl Transport {
         self.position_frames = frame.min(self.frames);
     }
 
+    /// Limit this play run to stop at `frame`, or clear the limit with `None`.
+    ///
+    /// The take keeps its full length; only [`Self::pull_from`] honours the stop,
+    /// pausing when the position reaches it. The Cleanup audition uses it to play
+    /// the Original or Cleaned half of one buffer without bleeding into the next.
+    pub fn set_stop_at(&mut self, frame: Option<usize>) {
+        self.stop_at = frame.map(|frame| frame.min(self.frames));
+    }
+
     /// Seek to `secs`, clamped to the take. Keeps the play state.
     ///
     /// Seconds are rounded to the nearest frame, so a stereo seek always lands
@@ -162,8 +175,9 @@ impl Transport {
         }
 
         let available_frames = samples.len() / channels;
+        let limit = self.stop_at.unwrap_or(self.frames).min(self.frames);
         let frames = whole_frames
-            .min(self.remaining_frames())
+            .min(limit.saturating_sub(self.position_frames))
             .min(available_frames.saturating_sub(self.position_frames));
         if frames == 0 {
             self.playing = false;
@@ -177,8 +191,8 @@ impl Transport {
         out[written..].fill(0.0);
 
         self.position_frames += frames;
-        if self.position_frames >= self.frames {
-            self.position_frames = self.frames;
+        if self.position_frames >= limit {
+            self.position_frames = self.position_frames.min(self.frames);
             self.playing = false;
         }
         written
@@ -313,6 +327,29 @@ mod tests {
                 start as f32 + 4.0,
                 start as f32 + 5.0,
             ]
+        );
+    }
+
+    #[test]
+    fn a_stop_point_pauses_at_the_boundary_and_keeps_the_take_length() {
+        let mut t = Transport::new(10, 1);
+        t.set_stop_at(Some(3));
+        t.play();
+
+        let mut out = [9.0; 5];
+        assert_eq!(t.pull_from(&[1.0; 10], &mut out), 3);
+        assert_eq!(out, [1.0, 1.0, 1.0, 0.0, 0.0]);
+        assert!(!t.is_playing(), "the run stops at its boundary");
+        assert_eq!(t.position_frames(), 3);
+        assert!(!t.is_finished(), "the take is still ten frames long");
+
+        t.set_stop_at(None);
+        t.seek_frames(0);
+        t.play();
+        assert_eq!(t.pull_from(&[1.0; 10], &mut out), 5);
+        assert!(
+            t.is_playing(),
+            "without a stop point the take keeps playing"
         );
     }
 

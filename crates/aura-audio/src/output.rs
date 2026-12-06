@@ -85,6 +85,8 @@ enum Command {
     Toggle,
     Stop,
     SeekSecs(f64),
+    SeekFrames(usize),
+    StopAt(Option<usize>),
 }
 
 /// Apply one UI command to the player's transport.
@@ -99,6 +101,8 @@ fn apply_command(player: &mut Player, command: Command, sample_rate: u32) {
         Command::Toggle => transport.toggle(),
         Command::Stop => transport.stop(),
         Command::SeekSecs(secs) => transport.seek_secs(secs, sample_rate),
+        Command::SeekFrames(frame) => transport.seek_frames(frame),
+        Command::StopAt(frame) => transport.set_stop_at(frame),
     }
 }
 
@@ -655,6 +659,16 @@ impl Output {
     /// Seek to `secs`, clamped to the take. Keeps the play state.
     pub fn seek_secs(&self, secs: f64) {
         self.run(Command::SeekSecs(secs));
+    }
+
+    /// Seek to `frame`, clamped to the take. Keeps the play state.
+    pub fn seek_frames(&self, frame: usize) {
+        self.run(Command::SeekFrames(frame));
+    }
+
+    /// Stop this play run at `frame`, or clear the limit with `None`.
+    pub fn set_stop_at(&self, frame: Option<usize>) {
+        self.run(Command::StopAt(frame));
     }
 
     /// Whether playback is currently running.

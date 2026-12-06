@@ -34,7 +34,7 @@ In:
 - Trim, ripple delete, silence, fade, normalize, clip gain, undo/redo.
 - Cleanup: noise removal (on-device model), de-hum, de-ess, loudness.
 - Export WAV, MP3, FLAC at 44.1/48/96 kHz where the format allows.
-- Autosave, crash recovery, first-run model install.
+- Autosave and crash-safe takes (launch starts on Record, D-26).
 - Keyboard-first editing with a complete shortcut map.
 
 Out:

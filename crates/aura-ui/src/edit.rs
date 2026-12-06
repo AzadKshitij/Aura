@@ -91,6 +91,10 @@ pub const CLEANUP_SHEET_WIDTH: f32 = 360.0;
 const CLEANUP_INNER_WIDTH: f32 = CLEANUP_SHEET_WIDTH - 2.0 * space::LG;
 /// How tall the before/after waveform preview is.
 const CLEANUP_PREVIEW_HEIGHT: f32 = 132.0;
+/// The sampled preview's length, in seconds (CLN-08). A selection shorter than this is used whole.
+pub const CLEANUP_SAMPLE_SECS: f64 = 7.0;
+/// How long the sheet waits after the last control change before rendering the sample (CLN-08).
+const CLEANUP_PREVIEW_DEBOUNCE: f64 = 0.15;
 /// The divider's hit area, and the round handle drawn inside it (CLN-09).
 const CLEANUP_DIVIDER_HIT: f32 = 24.0;
 /// Dragging the divider this close to an end snaps it to 0 or 100% (CLN-09).
@@ -300,6 +304,17 @@ pub struct State {
     /// The preview key whose worker failed, so `maybe_start_preview` stops respawning it every
     /// poll (CLN-12). Cleared when the settings/take change or the sheet reopens.
     preview_failed: Option<CleanupPreviewKey>,
+    /// The 7 s sample the sheet previews, in frames of the rendered take. Fixed while the sheet is
+    /// open so slider changes only redo the sample (CLN-08).
+    cleanup_window: Option<(usize, usize)>,
+    /// Which side the Preview button plays (Original or Cleaned).
+    cleanup_preview_side: CleanupSide,
+    /// A pending debounce: the key that will need a render and when it may start.
+    cleanup_preview_due: Option<(CleanupPreviewKey, f64)>,
+    /// The dedicated audition output; the main transport is untouched.
+    cleanup_audition: Option<CleanupAudition>,
+    /// An output-device failure while starting the audition, shown inline.
+    cleanup_preview_error: Option<String>,
     /// Whether the Edit overflow menu is open (EXP-01).
     menu_open: bool,
     /// Whether the Export sheet is open (EXP-02).
@@ -439,11 +454,11 @@ impl CleanupDraft {
     }
 }
 
-/// Whether Apply may run: something is on and the result differs from what is already applied
-/// (CLN-10). An all-off sheet never enables Apply; `Remove cleanup` removes instead (CLN-11).
-pub fn cleanup_apply_enabled(draft: CleanupDraft, applied: CleanupSettings) -> bool {
-    let proposed = draft.to_settings();
-    !proposed.is_empty() && proposed != applied
+/// Whether Apply may run: at least one pass is on (CLN-10, D-24). Each Apply appends a new pass,
+/// so settings equal to the last pass are still a valid second pass; `Remove last cleanup`
+/// removes a pass instead.
+pub fn cleanup_apply_enabled(draft: CleanupDraft) -> bool {
+    !draft.to_settings().is_empty()
 }
 
 /// Snap a raw divider fraction: the outer 2% becomes exactly 0 or 1 so the labels read 0/100
@@ -478,9 +493,9 @@ pub fn divider_labels(fraction: f32) -> (u8, u8) {
     (original, 100 - original)
 }
 
-/// A memo key over the pending settings plus the take version. [`CleanupSettings`] holds floats
-/// and no `Hash`, so the key compares each value's bits. The chosen backend is part of the key so
-/// switching the denoiser rebuilds the preview (D-19, D-20).
+/// A memo key over the pending settings, the sampled window and the take version.
+/// [`CleanupSettings`] holds floats and no `Hash`, so the key compares each value's bits. The
+/// chosen backend is part of the key so switching the denoiser rebuilds the preview (D-19, D-20).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CleanupPreviewKey {
     noise: Option<u32>,
@@ -490,11 +505,13 @@ struct CleanupPreviewKey {
     backend: &'static str,
     /// Whether that backend is installed, so a just-downloaded model re-renders.
     ready: bool,
+    /// The sampled window in rendered frames (CLN-08).
+    window: (usize, usize),
     take_version: u64,
 }
 
 impl CleanupPreviewKey {
-    fn new(settings: CleanupSettings, take_version: u64) -> Self {
+    fn new(settings: CleanupSettings, take_version: u64, window: (usize, usize)) -> Self {
         let backend = aura_ai::selection();
         Self {
             noise: settings.noise_removal.map(f32::to_bits),
@@ -510,6 +527,7 @@ impl CleanupPreviewKey {
                 .map(|deess| (deess.center_hz.to_bits(), deess.amount.to_bits())),
             backend: backend.key(),
             ready: aura_ai::backend_ready(backend),
+            window,
             take_version,
         }
     }
@@ -523,10 +541,93 @@ fn hum_target_code(target: HumTarget) -> u8 {
     }
 }
 
-/// The cleaned peaks for a draft, reused until the settings or the take change (CLN-08/CLN-09).
+/// Which side of the sampled preview the Preview button plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanupSide {
+    Original,
+    Cleaned,
+}
+
+/// The sampled before/after preview, reused until the settings, window or take change
+/// (CLN-08/CLN-09).
 struct CleanupPreview {
     key: CleanupPreviewKey,
-    peaks: Rc<Peaks>,
+    original_peaks: Rc<Peaks>,
+    cleaned_peaks: Rc<Peaks>,
+    /// Original then Cleaned, back to back, for the A/B audition.
+    audition: Arc<Wav>,
+    half_frames: usize,
+}
+
+/// A preview worker's result: the sample's peaks and its audition buffer.
+struct CleanupPreviewData {
+    original_peaks: Peaks,
+    cleaned_peaks: Peaks,
+    audition: Wav,
+    half_frames: usize,
+}
+
+/// The dedicated output that plays the audition buffer, so the main transport and
+/// playhead stay untouched (CLN-08).
+struct CleanupAudition {
+    output: Output,
+    half_frames: usize,
+    playing: Option<CleanupSide>,
+}
+
+impl CleanupAudition {
+    fn new(audition: Arc<Wav>, half_frames: usize) -> Result<Self, String> {
+        let output =
+            Output::new(Player::from_buffer(audition)).map_err(|error| error.to_string())?;
+        Ok(Self {
+            output,
+            half_frames,
+            playing: None,
+        })
+    }
+
+    /// Play one half from its start, stopping at its end.
+    fn play(&mut self, side: CleanupSide) {
+        let (start, end) = match side {
+            CleanupSide::Original => (0, self.half_frames),
+            CleanupSide::Cleaned => (self.half_frames, self.half_frames * 2),
+        };
+        self.output.set_stop_at(Some(end));
+        self.output.seek_frames(start);
+        self.output.play();
+        self.playing = Some(side);
+    }
+
+    fn pause(&mut self) {
+        self.output.pause();
+        self.playing = None;
+    }
+
+    fn is_playing(&self) -> bool {
+        self.playing.is_some()
+    }
+
+    /// Stop at the end of the half if the transport somehow ran past it; returns whether
+    /// anything changed.
+    fn poll(&mut self) -> bool {
+        let Some(side) = self.playing else {
+            return false;
+        };
+        let end = match side {
+            CleanupSide::Original => self.half_frames,
+            CleanupSide::Cleaned => self.half_frames * 2,
+        };
+        if self.output.position_frames() < end && self.output.is_playing() {
+            return false;
+        }
+        self.output.pause();
+        self.output.seek_frames(match side {
+            CleanupSide::Original => 0,
+            CleanupSide::Cleaned => self.half_frames,
+        });
+        self.playing = None;
+        true
+    }
 }
 
 /// The bottom-left notice after an edit (GLB-02, EDT-12).
@@ -707,6 +808,14 @@ impl ModelDownloadShared {
     }
 }
 
+/// What a finished render worker produced.
+enum RenderOutcome {
+    /// A whole-take render: an edit refresh or a stacked Cleanup apply.
+    Take(RenderedTake),
+    /// A sampled Cleanup preview: peaks and the A/B audition buffer.
+    Preview(CleanupPreviewData),
+}
+
 /// Shared with one D-18 render worker: the cancel flag and the finished outcome.
 ///
 /// The UI thread never joins the worker. [`poll`] reads `finished` with acquire ordering and
@@ -718,7 +827,7 @@ struct RenderShared {
     /// Set once, after the outcome is stored.
     finished: AtomicBool,
     /// The worker's result; present exactly when `finished` is set.
-    outcome: Mutex<Option<Result<RenderedTake, String>>>,
+    outcome: Mutex<Option<Result<RenderOutcome, String>>>,
 }
 
 impl RenderShared {
@@ -739,7 +848,7 @@ impl RenderShared {
     }
 
     /// Take the worker's result, if it has one. Only called after `is_finished`.
-    fn take_outcome(&self) -> Option<Result<RenderedTake, String>> {
+    fn take_outcome(&self) -> Option<Result<RenderOutcome, String>> {
         self.outcome
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -764,13 +873,13 @@ struct RenderedTake {
 enum RenderKind {
     /// A re-render after an edit; `take_version` bumps and [`State::pending_after`] settles the view.
     Refresh,
-    /// A Cleanup apply over a cloned project (CLN-10). `edit_version` is captured so a project that
-    /// moved underneath the render is discarded rather than installed.
+    /// A Cleanup apply: one new pass over the current rendered take (CLN-10, D-24). `edit_version`
+    /// is captured so a project that moved underneath the render is discarded rather than installed.
     Apply {
         settings: CleanupSettings,
         edit_version: u64,
     },
-    /// A Cleanup before/after preview, cached under `key` (CLN-08).
+    /// A Cleanup sampled before/after preview, cached under `key` (CLN-08).
     Preview { key: CleanupPreviewKey },
 }
 
@@ -870,15 +979,13 @@ enum Opened {
     Unopened(UnopenedTake),
 }
 
-/// How a failed load is described when the shell falls back to Record (MOD-04).
+/// How a failed load is described when the shell falls back to Record.
 #[derive(Clone, Copy)]
 enum FailKind {
     /// A `--open` take; a read failure is an inline Edit error, never a shell error.
     Take,
     /// An explicit `--open-project` file.
     Open,
-    /// The newest autosaved project reopened at launch.
-    Reopen,
 }
 
 impl FailKind {
@@ -886,7 +993,6 @@ impl FailKind {
     fn message(self, path: &Path, error: &str) -> String {
         let verb = match self {
             FailKind::Take | FailKind::Open => "Could not open",
-            FailKind::Reopen => "Could not reopen",
         };
         format!("{verb} {}: {error}", path.display())
     }
@@ -915,15 +1021,9 @@ impl Opening {
         Self::start(path.to_path_buf(), FailKind::Take, silent)
     }
 
-    /// Open an explicit `.aura` project (MOD-04). A load failure is the `Err` the shell shows on
-    /// Record.
+    /// Open an explicit `.aura` project. A load failure is the `Err` the shell shows on Record.
     pub fn begin_project(project_file: &Path, silent: bool) -> Self {
         Self::start(project_file.to_path_buf(), FailKind::Open, silent)
-    }
-
-    /// Reopen the newest autosaved project at launch; a failure names itself `Could not reopen`.
-    pub fn begin_reopen(project_file: &Path, silent: bool) -> Self {
-        Self::start(project_file.to_path_buf(), FailKind::Reopen, silent)
     }
 
     fn start(path: PathBuf, fail: FailKind, silent: bool) -> Self {
@@ -931,7 +1031,7 @@ impl Opening {
             || path.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
-        let project = matches!(fail, FailKind::Open | FailKind::Reopen).then(|| path.clone());
+        let project = matches!(fail, FailKind::Open).then(|| path.clone());
         let shared = spawn_opening(path.clone(), project, silent);
         Self {
             path,
@@ -1094,6 +1194,11 @@ impl State {
             cleanup_divider: 0.5,
             cleanup_preview: RefCell::new(None),
             preview_failed: None,
+            cleanup_window: None,
+            cleanup_preview_side: CleanupSide::Cleaned,
+            cleanup_preview_due: None,
+            cleanup_audition: None,
+            cleanup_preview_error: None,
             menu_open: false,
             export_open: false,
             shortcuts_open: false,
@@ -1589,17 +1694,17 @@ impl State {
         };
         self.edit_version = self.edit_version.wrapping_add(1);
         self.pending_after = Some(after);
-        self.start_render(RenderKind::Refresh, project, 0.0);
+        let shared = spawn_render(project);
+        self.start_render(RenderKind::Refresh, shared, 0.0);
     }
 
     /// Replace the single render job, cancelling whatever was running before it (D-18). A new
     /// generation makes a late result from the old job stale.
-    fn start_render(&mut self, kind: RenderKind, project: Project, now: f64) {
+    fn start_render(&mut self, kind: RenderKind, shared: Arc<RenderShared>, now: f64) {
         if let Some(job) = self.render_job.take() {
             job.shared.request_cancel();
         }
         self.render_generation = self.render_generation.wrapping_add(1);
-        let shared = spawn_render(project);
         self.render_job = Some(RenderJob {
             generation: self.render_generation,
             shared,
@@ -1694,7 +1799,7 @@ impl State {
         }
         match kind {
             RenderKind::Refresh => match outcome {
-                Some(Ok(take)) => {
+                Some(Ok(RenderOutcome::Take(take))) => {
                     self.install_rendered(take);
                     if let Some(after) = self.pending_after.take() {
                         self.apply_after(after);
@@ -1706,25 +1811,26 @@ impl State {
                 settings,
                 edit_version,
             } => match outcome {
-                Some(Ok(take)) => {
+                Some(Ok(RenderOutcome::Take(take))) => {
                     if self.edit_version != edit_version {
                         // The project moved underneath the render; discard the stale take.
                         self.cleanup_applying = false;
                     } else {
-                        // CLN-11: replacing the existing Cleanup edit keeps exactly one operation.
-                        // Set the edit list first, then install: `install_rendered` adopts the
-                        // worker's take and records the cache key from this project, so
-                        // `Preview::is_stale` is false afterwards (D-18).
+                        // D-24: the pass is appended, so pass 2 processes pass 1's output. Append
+                        // first, then install: `install_rendered` adopts the worker's take and
+                        // records the cache key from this project (D-18).
                         if let Ok(loaded) = &mut self.loaded {
-                            loaded.project.set_cleanup(settings);
+                            loaded.project.push(Edit::Cleanup { settings });
                         }
                         self.install_rendered(take);
                         self.edit_version = self.edit_version.wrapping_add(1);
                         self.cleanup_preview.borrow_mut().take();
                         self.preview_failed = None;
+                        self.cleanup_preview_due = None;
                         self.cleanup_open = false;
                         self.cleanup_applying = false;
                         self.cleanup_error = None;
+                        self.stop_cleanup_audition();
                         self.show_toast("Cleanup applied".to_owned(), started + TOAST_SECS);
                     }
                 }
@@ -1737,28 +1843,39 @@ impl State {
                     self.cleanup_error = Some("The cleanup ended without a result".to_owned());
                     self.cleanup_applying = false;
                 }
+                Some(Ok(RenderOutcome::Preview(_))) => {
+                    self.cleanup_error = Some("The cleanup returned a preview".to_owned());
+                    self.cleanup_applying = false;
+                }
             },
             RenderKind::Preview { key } => match outcome {
-                Some(Ok(take)) => {
-                    let fallbacks = take.fallbacks;
+                Some(Ok(RenderOutcome::Preview(data))) => {
+                    let CleanupPreviewData {
+                        original_peaks,
+                        cleaned_peaks,
+                        audition,
+                        half_frames,
+                    } = data;
                     *self.cleanup_preview.borrow_mut() = Some(CleanupPreview {
                         key,
-                        peaks: Rc::new(take.peaks),
+                        original_peaks: Rc::new(original_peaks),
+                        cleaned_peaks: Rc::new(cleaned_peaks),
+                        audition: Arc::new(audition),
+                        half_frames,
                     });
-                    self.cleanup_fallback = fallbacks.into_iter().next();
                     self.preview_failed = None;
                 }
                 // A failed (or empty) preview is latched so `maybe_start_preview` stops
                 // respawning it every poll; the lane shows a caption instead (CLN-12).
                 Some(Err(_)) | None => self.preview_failed = Some(key),
+                Some(Ok(RenderOutcome::Take(_))) => self.preview_failed = Some(key),
             },
         }
         true
     }
 
-    /// Start a preview render when the sheet is open, a pass is on and the cached key is stale
-    /// (CLN-08, D-18). Never starts one while an apply is running and never while another job owns
-    /// the single worker slot.
+    /// Start a sampled preview render when the sheet is open, a pass is on and the cached key is
+    /// stale (CLN-08, D-18). The job processes only the fixed 7 s window, never the whole take.
     fn maybe_start_preview(&mut self, now: f64) {
         if !self.cleanup_open || self.cleanup_applying || self.render_job.is_some() {
             return;
@@ -1767,23 +1884,45 @@ impl State {
             return;
         }
         let settings = self.cleanup_draft.to_settings();
+        let Some(window) = self.cleanup_window else {
+            return;
+        };
         if settings.is_empty() {
+            self.stop_cleanup_audition();
             return;
         }
-        let key = CleanupPreviewKey::new(settings, self.take_version);
+        let key = CleanupPreviewKey::new(settings, self.take_version, window);
         if self.cached_preview_matches(key) {
             return;
         }
+        // The settings or window moved: the cached A/B audio is stale.
+        self.stop_cleanup_audition();
         if self.preview_failed == Some(key) {
             // Already failed for this exact key; do not respawn on every poll (CLN-12).
             return;
         }
-        let mut project = match &self.loaded {
-            Ok(loaded) => loaded.project.clone(),
+        if now > 0.0 {
+            match self.cleanup_preview_due {
+                Some((due_key, due)) if due_key == key => {
+                    if now < due {
+                        return;
+                    }
+                }
+                _ => {
+                    // Debounce slider drags: only render after the controls settle.
+                    self.cleanup_preview_due = Some((key, now + CLEANUP_PREVIEW_DEBOUNCE));
+                    return;
+                }
+            }
+        }
+        self.cleanup_preview_due = None;
+        self.stop_cleanup_audition();
+        let rendered = match &self.loaded {
+            Ok(loaded) => Arc::clone(&loaded.rendered),
             Err(_) => return,
         };
-        project.set_cleanup(settings);
-        self.start_render(RenderKind::Preview { key }, project, now);
+        let shared = spawn_cleanup_preview(rendered, settings, window);
+        self.start_render(RenderKind::Preview { key }, shared, now);
     }
 
     /// Whether the preview cache already holds `key`.
@@ -1792,6 +1931,123 @@ impl State {
             .borrow()
             .as_ref()
             .is_some_and(|cached| cached.key == key)
+    }
+
+    /// The current sampled window, or `None` before a take or sheet is ready.
+    fn cleanup_window_secs(&self) -> Option<(f64, f64)> {
+        let (start, end) = self.cleanup_window?;
+        if self.sample_rate == 0 {
+            return None;
+        }
+        let rate = f64::from(self.sample_rate);
+        Some((start as f64 / rate, end as f64 / rate))
+    }
+
+    /// The sample the sheet will preview (CLN-08): the selection's start with up to 7 s of it,
+    /// otherwise 7 s from the playhead, clamped to the take and shifted back near the end.
+    fn cleanup_sample_window(&self) -> Option<(usize, usize)> {
+        let total = self.take_frames();
+        if total == 0 || self.sample_rate == 0 {
+            return None;
+        }
+        let max_frames = (CLEANUP_SAMPLE_SECS * f64::from(self.sample_rate))
+            .round()
+            .max(1.0) as usize;
+        if let Some(selection) = self.selection.filter(|selection| !selection.is_empty()) {
+            let start = selection.start.min(total);
+            let end = selection
+                .end
+                .min(total)
+                .min(start.saturating_add(max_frames));
+            return (end > start).then_some((start, end));
+        }
+        let position = self.position_frames().min(total);
+        let start = if total.saturating_sub(position) >= max_frames {
+            position
+        } else {
+            total.saturating_sub(max_frames)
+        };
+        let end = start.saturating_add(max_frames).min(total);
+        (end > start).then_some((start, end))
+    }
+
+    /// The audition buffer and its half length, when the cache matches the current draft and
+    /// window. Cloning the `Arc` keeps the buffer alive while the output plays it.
+    fn cleanup_audition_buffer(&self) -> Option<(Arc<Wav>, usize)> {
+        let settings = self.cleanup_draft.to_settings();
+        let window = self.cleanup_window?;
+        let key = CleanupPreviewKey::new(settings, self.take_version, window);
+        let cached = self.cleanup_preview.borrow();
+        let cached = cached.as_ref()?;
+        (cached.key == key).then(|| (Arc::clone(&cached.audition), cached.half_frames))
+    }
+
+    /// Whether the Preview button can start: a pass is on and the sampled audio is cached.
+    fn cleanup_preview_ready(&self) -> bool {
+        !self.cleanup_draft.to_settings().is_empty() && self.cleanup_audition_buffer().is_some()
+    }
+
+    fn cleanup_audition_is_playing(&self) -> bool {
+        self.cleanup_audition
+            .as_ref()
+            .is_some_and(CleanupAudition::is_playing)
+    }
+
+    /// Play or stop the sampled audition (CLN-08). The main transport stays untouched.
+    fn toggle_cleanup_preview(&mut self, tx: &mut Tx) {
+        if self.silent {
+            self.cleanup_preview_error = Some("Preview needs the app window".to_owned());
+            return;
+        }
+        if self.cleanup_audition_is_playing() {
+            self.stop_cleanup_audition();
+            return;
+        }
+        let Some((buffer, half_frames)) = self.cleanup_audition_buffer() else {
+            return;
+        };
+        self.stop_playback();
+        if self.cleanup_audition.is_none() {
+            match CleanupAudition::new(buffer, half_frames) {
+                Ok(audition) => {
+                    audition.output.set_monitor_muted(self.monitor_muted);
+                    self.cleanup_audition = Some(audition);
+                    self.cleanup_preview_error = None;
+                }
+                Err(message) => {
+                    self.cleanup_preview_error = Some(format!("Preview unavailable: {message}"));
+                    return;
+                }
+            }
+        }
+        if let Some(audition) = &mut self.cleanup_audition {
+            audition.play(self.cleanup_preview_side);
+        }
+        tx.wake_after(RENDER_POLL_INTERVAL);
+    }
+
+    /// Switch the A/B side. While the audition is playing, keep playing the other half.
+    fn set_cleanup_preview_side(&mut self, side: CleanupSide) {
+        self.cleanup_preview_side = side;
+        if let Some(audition) = &mut self.cleanup_audition
+            && audition.is_playing()
+        {
+            audition.play(side);
+        }
+    }
+
+    /// Stop and release the audition output, leaving the main transport alone.
+    fn stop_cleanup_audition(&mut self) {
+        if let Some(mut audition) = self.cleanup_audition.take() {
+            audition.pause();
+        }
+    }
+
+    /// Poll the audition's boundary; returns whether the UI changed.
+    fn poll_cleanup_audition(&mut self) -> bool {
+        self.cleanup_audition
+            .as_mut()
+            .is_some_and(CleanupAudition::poll)
     }
 
     /// Cancel the running Preview or Apply job (CLN-10 `Cancel`, closing the sheet). An edit
@@ -1806,6 +2062,8 @@ impl State {
         if is_cleanup && let Some(job) = self.render_job.take() {
             job.shared.request_cancel();
         }
+        self.cleanup_preview_due = None;
+        self.stop_cleanup_audition();
     }
 
     /// `Cancel` during a Cleanup apply: drop the job's result and leave the project and the sheet
@@ -1818,6 +2076,8 @@ impl State {
         }
         self.cleanup_applying = false;
         self.cleanup_error = None;
+        self.cleanup_preview_due = None;
+        self.stop_cleanup_audition();
     }
 
     /// The Edit screen's processing label while a D-18 job runs (CLN-08, CLN-10): `Processing…`
@@ -2058,41 +2318,53 @@ impl State {
         self.gain_db = self.current_gain_db();
     }
 
-    /// The Cleanup edit's settings, or all-off when the project has none (CLN-11).
+    /// The last Cleanup pass's settings, or all-off when the project has none (CLN-11). Reopening
+    /// loads these into the draft for the next pass.
     fn applied_cleanup(&self) -> CleanupSettings {
         self.loaded
             .as_ref()
             .ok()
             .and_then(|loaded| {
-                loaded.project.edits().iter().find_map(|edit| match edit {
-                    Edit::Cleanup { settings } => Some(*settings),
-                    _ => None,
-                })
+                loaded
+                    .project
+                    .edits()
+                    .iter()
+                    .rev()
+                    .find_map(|edit| match edit {
+                        Edit::Cleanup { settings } => Some(*settings),
+                        _ => None,
+                    })
             })
             .unwrap_or_default()
     }
 
-    /// Whether the take already carries a cleanup operation (CLN-11: `Applied`).
-    fn has_applied_cleanup(&self) -> bool {
-        self.loaded.as_ref().is_ok_and(|loaded| {
+    /// How many Cleanup passes the edit list holds (D-24).
+    fn cleanup_pass_count(&self) -> usize {
+        self.loaded.as_ref().ok().map_or(0, |loaded| {
             loaded
                 .project
                 .edits()
                 .iter()
-                .any(|edit| matches!(edit, Edit::Cleanup { .. }))
+                .filter(|edit| matches!(edit, Edit::Cleanup { .. }))
+                .count()
         })
     }
 
-    /// Whether Apply may run now (CLN-10). Disabled if nothing is on or changed, or while an edit
-    /// render (a `Refresh`) or another Apply owns the worker; a preview render never blocks Apply
-    /// (starting Apply supersedes it). Blocking a running `Refresh` keeps `loaded.rendered` from
-    /// going stale while Export looks startable.
+    /// Whether the take already carries a cleanup pass (CLN-11: `Applied`).
+    fn has_applied_cleanup(&self) -> bool {
+        self.cleanup_pass_count() > 0
+    }
+
+    /// Whether Apply may run now (CLN-10). Disabled if no pass is on, or while an edit render (a
+    /// `Refresh`) or another Apply owns the worker; a preview render never blocks Apply (starting
+    /// Apply supersedes it). Blocking a running `Refresh` keeps `loaded.rendered` from going stale
+    /// while Export looks startable.
     fn cleanup_can_apply(&self) -> bool {
         let blocked = self
             .render_job
             .as_ref()
             .is_some_and(|job| matches!(job.kind, RenderKind::Refresh | RenderKind::Apply { .. }));
-        !blocked && cleanup_apply_enabled(self.cleanup_draft, self.applied_cleanup())
+        !blocked && cleanup_apply_enabled(self.cleanup_draft)
     }
 
     /// Open the sheet with the applied settings loaded (CLN-01, CLN-11). The first row opens so
@@ -2101,6 +2373,7 @@ impl State {
         if !self.has_take() {
             return;
         }
+        self.stop_playback();
         self.cancel_cleanup_job();
         self.cleanup_open = true;
         self.cleanup_applying = false;
@@ -2111,6 +2384,11 @@ impl State {
         self.cleanup_draft = CleanupDraft::from_settings(self.applied_cleanup());
         self.cleanup_expanded = Some(CleanupPass::Noise);
         self.cleanup_preview.borrow_mut().take();
+        self.cleanup_window = self.cleanup_sample_window();
+        self.cleanup_preview_side = CleanupSide::Cleaned;
+        self.cleanup_preview_due = None;
+        self.cleanup_preview_error = None;
+        self.stop_cleanup_audition();
     }
 
     /// Close the sheet and discard pending changes (CLN-01). A running apply or preview is
@@ -2120,6 +2398,9 @@ impl State {
         self.cleanup_open = false;
         self.cleanup_applying = false;
         self.cleanup_error = None;
+        self.cleanup_preview_due = None;
+        self.cleanup_preview_error = None;
+        self.stop_cleanup_audition();
     }
 
     /// Toggle one pass, keeping its parameters for the next toggle-on (CLN-03).
@@ -2132,17 +2413,24 @@ impl State {
         self.cleanup_expanded = (self.cleanup_expanded != Some(pass)).then_some(pass);
     }
 
-    /// The cleaned peaks for the pending settings, from the cache only (CLN-08, D-18). The render
-    /// itself runs on a worker and is cached by [`poll`]; this never renders or mutates the cache.
-    fn cleanup_preview_peaks(&self) -> Option<Rc<Peaks>> {
+    /// The sampled before/after peaks for the pending settings, from the cache only (CLN-08,
+    /// D-18). The render itself runs on a worker and is cached by [`poll`]; this never renders or
+    /// mutates the cache.
+    fn cleanup_preview_peaks(&self) -> Option<(Rc<Peaks>, Rc<Peaks>)> {
         let settings = self.cleanup_draft.to_settings();
+        let window = self.cleanup_window?;
         if settings.is_empty() {
             return None;
         }
-        let key = CleanupPreviewKey::new(settings, self.take_version);
+        let key = CleanupPreviewKey::new(settings, self.take_version, window);
         let cached = self.cleanup_preview.borrow();
         let cached = cached.as_ref()?;
-        (cached.key == key).then(|| Rc::clone(&cached.peaks))
+        (cached.key == key).then(|| {
+            (
+                Rc::clone(&cached.original_peaks),
+                Rc::clone(&cached.cleaned_peaks),
+            )
+        })
     }
 
     /// Whether a preview render is running for the open sheet, so the lane can show `Processing…`.
@@ -2156,36 +2444,40 @@ impl State {
     /// instead of silently retrying every poll (CLN-12, D-18).
     fn preview_failed_for_current(&self) -> bool {
         let settings = self.cleanup_draft.to_settings();
+        let Some(window) = self.cleanup_window else {
+            return false;
+        };
         !settings.is_empty()
-            && self.preview_failed == Some(CleanupPreviewKey::new(settings, self.take_version))
+            && self.preview_failed
+                == Some(CleanupPreviewKey::new(settings, self.take_version, window))
     }
 
-    /// Start the Cleanup apply on a worker over a clone of the project (CLN-10, D-18). The real
-    /// project is only changed when the render lands in [`State::finalize_render_job`].
+    /// Start a Cleanup apply on a worker: one new pass over the current rendered take (CLN-10,
+    /// D-24). The edit is appended only when the render lands in [`State::finalize_render_job`].
     fn start_cleanup_apply(&mut self, now: f64) {
         if !self.cleanup_can_apply() {
             self.cleanup_applying = false;
             return;
         }
         let settings = self.cleanup_draft.to_settings();
-        let mut preview = match &self.loaded {
-            Ok(loaded) => loaded.project.clone(),
+        let rendered = match &self.loaded {
+            Ok(loaded) => Arc::clone(&loaded.rendered),
             Err(_) => {
                 self.cleanup_applying = false;
                 return;
             }
         };
-        // Reuse the project's own per-channel cleanup path, exactly as Apply will.
-        preview.set_cleanup(settings);
         let edit_version = self.edit_version;
+        self.stop_cleanup_audition();
         self.cleanup_error = None;
         self.cleanup_applying = true;
+        let shared = spawn_cleanup_apply(rendered, settings);
         self.start_render(
             RenderKind::Apply {
                 settings,
                 edit_version,
             },
-            preview,
+            shared,
             now,
         );
     }
@@ -2199,23 +2491,35 @@ impl State {
         tx.wake_after(RENDER_POLL_INTERVAL);
     }
 
-    /// Remove the applied cleanup, keeping one undo step (CLN-11). The re-render runs on a worker.
+    /// Remove the most recent cleanup pass, keeping one undo step (CLN-11, D-24). Earlier passes
+    /// stay. The re-render runs on a worker.
     fn remove_cleanup(&mut self, now: f64) {
         if !self.has_applied_cleanup() {
             return;
         }
         self.cancel_cleanup_job();
-        match &mut self.loaded {
-            Ok(loaded) => loaded.project.set_cleanup(CleanupSettings::default()),
-            Err(_) => return,
+        let removed = match &mut self.loaded {
+            Ok(loaded) => loaded.project.remove_last_cleanup(),
+            Err(_) => false,
+        };
+        if !removed {
+            return;
         }
+        let remaining = self.cleanup_pass_count();
         self.cleanup_preview.borrow_mut().take();
         self.cleanup_draft = CleanupDraft::default();
         self.cleanup_open = false;
         self.cleanup_applying = false;
         self.cleanup_error = None;
         self.preview_failed = None;
-        self.show_toast("Cleanup removed".to_owned(), now + TOAST_SECS);
+        self.cleanup_preview_due = None;
+        self.stop_cleanup_audition();
+        let message = if remaining == 0 {
+            "Cleanup removed"
+        } else {
+            "Last cleanup removed"
+        };
+        self.show_toast(message.to_owned(), now + TOAST_SECS);
         self.schedule_refresh(AfterEdit::Keep);
     }
 
@@ -2844,6 +3148,16 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     state.maybe_start_preview(now);
+    if state.cleanup_preview_due.is_some() {
+        // A debounced sample is waiting for the controls to settle.
+        tx.wake_after(RENDER_POLL_INTERVAL);
+    }
+    if state.cleanup_audition_is_playing() {
+        if state.poll_cleanup_audition() {
+            changed = true;
+        }
+        tx.wake_after(RENDER_POLL_INTERVAL);
+    }
     if state.render_job.is_some() {
         tx.wake_after(RENDER_POLL_INTERVAL);
         return true;
@@ -4633,7 +4947,8 @@ fn export_action_button<S: Host>(state: &State, t: &Theme, label: &str) -> El {
 /// design contract § Components). Its custom header carries the close control the design
 /// delta asks for; everything else uses the shared controls.
 fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
-    let applied = state.has_applied_cleanup();
+    let passes = state.cleanup_pass_count();
+    let applied = passes > 0;
     let chip_label = State::model_chip_label();
     let chips =
         row()
@@ -4655,7 +4970,12 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
     if applied {
         // The Applied chip lives beside the title: the model chip can be as
         // wide as the sheet on its own row, and the two never overflow.
-        title_row = title_row.child(chip(t, ChipTone::Ready, "Applied", true));
+        let label = if passes == 1 {
+            "Applied".to_owned()
+        } else {
+            format!("Applied ×{passes}")
+        };
+        title_row = title_row.child(chip(t, ChipTone::Ready, &label, true));
     }
     title_row = title_row.child(
         button_icon(t, Glyph::Close, "Close cleanup", None, false).on_press(|s: &mut S| {
@@ -4700,34 +5020,41 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
 
     let mut footer = col().w_full().gap(space::SM);
     if applied {
-        footer = footer.child(
-            row()
-                .h(28.0)
-                .px(space::SM)
-                .gap(space::XS)
-                .center_y()
-                .radius(radius::SM)
-                .role("button")
-                .label("Remove cleanup")
-                .child(icon(Glyph::Delete, t.text_muted))
-                .child(
-                    text("Remove cleanup")
-                        .nowrap()
-                        .font(t.ui(14.0, 500.0))
-                        .color(t.text_muted),
-                )
-                .hover_fill(t.surface_subtle)
-                .hover_motion(MOTION, MOTION)
-                .focusable(true)
-                .focus_ring(2.0, 2.0, t.text)
-                .on_press_tx(|s: &mut S, tx| {
-                    if let Some(state) = s.edit_state_mut() {
-                        state.remove_cleanup(tx.clock());
-                        tx.wake_after(Duration::from_secs(6));
-                        tx.wake_after(RENDER_POLL_INTERVAL);
-                    }
-                }),
-        );
+        let remove_label = if passes > 1 {
+            "Remove last cleanup"
+        } else {
+            "Remove cleanup"
+        };
+        let mut remove = row()
+            .h(28.0)
+            .px(space::SM)
+            .gap(space::XS)
+            .center_y()
+            .radius(radius::SM)
+            .role("button")
+            .label(remove_label)
+            .child(icon(Glyph::Delete, t.text_muted))
+            .child(
+                text(remove_label)
+                    .nowrap()
+                    .font(t.ui(14.0, 500.0))
+                    .color(t.text_muted),
+            )
+            .hover_fill(t.surface_subtle)
+            .hover_motion(MOTION, MOTION)
+            .focusable(true)
+            .focus_ring(2.0, 2.0, t.text)
+            .on_press_tx(|s: &mut S, tx| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.remove_cleanup(tx.clock());
+                    tx.wake_after(Duration::from_secs(6));
+                    tx.wake_after(RENDER_POLL_INTERVAL);
+                }
+            });
+        if passes > 1 {
+            remove = remove.help("Removes the most recent pass; earlier passes stay");
+        }
+        footer = footer.child(remove);
     }
     let cancel = if state.cleanup_applying {
         // CLN-10: Cancel discards the pending change without touching the project.
@@ -4750,6 +5077,8 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
         // CLN-12: a failed worker keeps the sheet open with `Try again`.
         let label = if state.cleanup_error.is_some() {
             "Try again"
+        } else if passes > 0 {
+            "Add cleanup pass"
         } else {
             "Apply cleanup"
         };
@@ -4816,8 +5145,9 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
                 .min_h(0.0)
                 .gap(space::MD)
                 .scroll(ScrollSpec::default())
-                .child(rows)
-                .child(cleanup_preview::<S>(state, t)),
+                .child(cleanup_preview_controls::<S>(state, t))
+                .child(cleanup_preview::<S>(state, t))
+                .child(rows),
         );
     if state.cleanup_applying {
         // CLN-10: an indeterminate progress line while the apply renders on a worker.
@@ -5254,12 +5584,105 @@ fn control_label(t: &Theme, label: &str) -> El {
         .color(t.text_muted)
 }
 
-/// The before/after preview: Original at 30% under a ghost, Cleaned in ink, split by a 24 pt
-/// draggable divider (CLN-09). The cleaned peaks are memoized by settings + take version.
+/// The sampled preview's controls (CLN-08): the Original/Cleaned toggle, the Preview button, the
+/// sample's time range and an inline device error. The button is disabled until the sample is
+/// cached; while it plays it becomes `Stop`.
+fn cleanup_preview_controls<S: Host>(state: &State, t: &Theme) -> El {
+    let side = state.cleanup_preview_side;
+    let ready = state.cleanup_preview_ready();
+    let playing = state.cleanup_audition_is_playing();
+    let toggle = segmented::<S>(
+        t,
+        &["Original", "Cleaned"],
+        if side == CleanupSide::Cleaned { 1 } else { 0 },
+        "Preview version",
+        false,
+        |s, index| {
+            if let Some(state) = s.edit_state_mut() {
+                state.set_cleanup_preview_side(if index == 0 {
+                    CleanupSide::Original
+                } else {
+                    CleanupSide::Cleaned
+                });
+            }
+        },
+    )
+    .grow(1.0);
+
+    let label = if playing { "Stop" } else { "Preview" };
+    let glyph = if playing { Glyph::Stop } else { Glyph::Play };
+    let mut button = button_with_icon(t, glyph, label, !ready)
+        .key("cleanup-preview-play")
+        .help(if !ready {
+            "Turn on a pass and wait for the sample"
+        } else if playing {
+            "Stop the sampled preview"
+        } else {
+            "Play the sampled preview"
+        });
+    if ready {
+        button = button.on_press_tx(|s: &mut S, tx: &mut Tx| {
+            if let Some(state) = s.edit_state_mut() {
+                state.toggle_cleanup_preview(tx);
+            }
+        });
+    }
+
+    let failed = state.preview_failed_for_current();
+    let caption = if state.cleanup_draft.to_settings().is_empty() {
+        "Turn on a pass to preview it".to_owned()
+    } else if failed {
+        "Preview failed".to_owned()
+    } else if !ready && state.preview_is_processing() {
+        "Preparing preview…".to_owned()
+    } else if let Some((start, end)) = state.cleanup_window_secs() {
+        format!(
+            "Sample {} – {} · {} s",
+            format_timecode(start),
+            format_timecode(end),
+            format_duration(end - start, 1)
+        )
+    } else {
+        "No sample".to_owned()
+    };
+
+    let mut body = col()
+        .w_full()
+        .gap(space::XS)
+        .child(
+            row()
+                .w_full()
+                .gap(space::SM)
+                .items_center()
+                .child(toggle)
+                .child(button),
+        )
+        .child(
+            text(caption)
+                .nowrap()
+                .font(t.mono(12.0, 500.0))
+                .color(if failed { t.error } else { t.text_muted }),
+        );
+    if let Some(message) = &state.cleanup_preview_error {
+        body = body.child(text(message).wrap().font(t.ui(12.0, 400.0)).color(t.error));
+    }
+    body
+}
+
+/// The before/after preview of the 7 s sample: Original at 30% under a ghost, Cleaned in ink,
+/// split by a 24 pt draggable divider (CLN-08/CLN-09). Both sides are the sampled window only.
 fn cleanup_preview<S: Host>(state: &State, t: &Theme) -> El {
     let width = CLEANUP_INNER_WIDTH;
     let height = CLEANUP_PREVIEW_HEIGHT;
-    let view = state.current_view();
+    let (start_secs, end_secs) = state.cleanup_window_secs().unwrap_or((0.0, 0.0));
+    let sample_view = View {
+        start_secs: 0.0,
+        end_secs: (end_secs - start_secs).max(0.0),
+    };
+    let window_view = View {
+        start_secs,
+        end_secs,
+    };
     let divider = snap_divider(state.cleanup_divider);
     let labels = divider_labels(divider);
     let original_x = divider * width;
@@ -5271,17 +5694,22 @@ fn cleanup_preview<S: Host>(state: &State, t: &Theme) -> El {
         .fill(t.surface_subtle)
         .clip_rounded(radius::SM)
         .role("img")
-        .label("Before and after cleanup preview");
+        .label("Sampled before and after cleanup preview");
 
     if let Some(peaks) = state.peaks() {
+        let preview = state.cleanup_preview_peaks();
         if original_x > 0.0 {
+            let (original_peaks, view) = match &preview {
+                Some((original, _)) => (original.as_ref(), sample_view),
+                None => (peaks, window_view),
+            };
             lane = lane.child(
                 el().absolute(0.0, 0.0)
                     .size(original_x, height)
                     .clip_soft(0.0)
                     .child(
                         canvas(waveform_shape(
-                            peaks,
+                            original_peaks,
                             view,
                             width,
                             height,
@@ -5293,8 +5721,8 @@ fn cleanup_preview<S: Host>(state: &State, t: &Theme) -> El {
                     ),
             );
         }
-        match state.cleanup_preview_peaks() {
-            Some(cleaned) => {
+        match &preview {
+            Some((_, cleaned)) => {
                 let right = width - original_x;
                 if right > 0.0 {
                     lane = lane.child(
@@ -5303,7 +5731,12 @@ fn cleanup_preview<S: Host>(state: &State, t: &Theme) -> El {
                             .clip_soft(0.0)
                             .child(
                                 canvas(waveform_shape(
-                                    &cleaned, view, width, height, t.waveform, t.hairline,
+                                    cleaned,
+                                    sample_view,
+                                    width,
+                                    height,
+                                    t.waveform,
+                                    t.hairline,
                                 ))
                                 .size(width, height)
                                 .absolute(-original_x, 0.0),
@@ -5314,7 +5747,12 @@ fn cleanup_preview<S: Host>(state: &State, t: &Theme) -> El {
             None => {
                 lane = lane.child(
                     canvas(waveform_shape(
-                        peaks, view, width, height, t.waveform, t.hairline,
+                        peaks,
+                        window_view,
+                        width,
+                        height,
+                        t.waveform,
+                        t.hairline,
                     ))
                     .size(width, height),
                 );
@@ -6024,18 +6462,113 @@ fn render_project(project: Project) -> Result<(RenderedTake, Project), String> {
     result.map_err(|payload| format!("Render worker panicked: {}", panic_payload_text(payload)))
 }
 
+/// Build a [`RenderedTake`] from a finished whole-take buffer.
+fn rendered_take(rendered: Wav, fallbacks: Vec<(&'static str, String)>) -> RenderedTake {
+    let mono = mono_samples(&rendered);
+    RenderedTake {
+        peaks: Peaks::build(mono.as_ref(), rendered.sample_rate),
+        sample_rate: rendered.sample_rate,
+        channels: rendered.channels,
+        duration_secs: rendered.duration_secs(),
+        rendered: Arc::new(rendered),
+        fallbacks,
+    }
+}
+
+/// Slice `window` (start..end frames) out of an interleaved take.
+fn slice_wav(wav: &Wav, window: (usize, usize)) -> Wav {
+    let channels = usize::from(wav.channels);
+    let frames = wav.frames();
+    let start = window.0.min(frames) * channels;
+    let end = window.1.min(frames) * channels;
+    Wav {
+        sample_rate: wav.sample_rate,
+        channels: wav.channels,
+        samples: wav.samples[start..end].to_vec(),
+    }
+}
+
 /// Start a D-18 render worker over `project`. The UI thread polls `finished` and takes the result;
 /// it never joins, so a superseded job can finish quietly. A cancelled job may still run its render
 /// (the DSP cannot be interrupted), but its outcome is ignored.
 fn spawn_render(project: Project) -> Arc<RenderShared> {
+    spawn_worker(move || render_project(project).map(|(take, _)| RenderOutcome::Take(take)))
+}
+
+/// Start a stacked Cleanup apply: one new pass over the current rendered take (CLN-10, D-24).
+fn spawn_cleanup_apply(rendered: Arc<Wav>, settings: CleanupSettings) -> Arc<RenderShared> {
+    spawn_worker(move || {
+        let report = aura_doc::cleanup_wav(&rendered, settings);
+        Ok(RenderOutcome::Take(rendered_take(
+            report.wav,
+            report.failures,
+        )))
+    })
+}
+
+/// Start a sampled Cleanup preview: only `window` is cleaned, and its Original and Cleaned halves
+/// are packed into one audition buffer (CLN-08, D-18).
+fn spawn_cleanup_preview(
+    rendered: Arc<Wav>,
+    settings: CleanupSettings,
+    window: (usize, usize),
+) -> Arc<RenderShared> {
+    spawn_worker(move || {
+        // Resolve `Auto` hum on the take's first 2 s, not on the sample, so the preview uses the
+        // same mains frequency as the whole-take Apply (CLN-05, D-25).
+        let mut settings = settings;
+        if let Some(hum) = settings.de_hum.as_mut() {
+            let probe = hum_probe(&rendered);
+            hum.target = aura_dsp::resolve_hum_target(&probe, rendered.sample_rate, hum.target);
+        }
+        let original = slice_wav(&rendered, window);
+        let report = aura_doc::cleanup_wav(&original, settings);
+        let cleaned = report.wav;
+        let half_frames = original.frames();
+        let original_mono = mono_samples(&original);
+        let cleaned_mono = mono_samples(&cleaned);
+        let mut samples = Vec::with_capacity(original.samples.len() + cleaned.samples.len());
+        samples.extend_from_slice(&original.samples);
+        samples.extend_from_slice(&cleaned.samples);
+        Ok(RenderOutcome::Preview(CleanupPreviewData {
+            original_peaks: Peaks::build(original_mono.as_ref(), original.sample_rate),
+            cleaned_peaks: Peaks::build(cleaned_mono.as_ref(), cleaned.sample_rate),
+            audition: Wav {
+                sample_rate: original.sample_rate,
+                channels: original.channels,
+                samples,
+            },
+            half_frames,
+        }))
+    })
+}
+
+/// The first channel's first 2 s, for `Auto` de-hum resolution (CLN-05).
+fn hum_probe(wav: &Wav) -> Vec<f32> {
+    let channels = usize::from(wav.channels).max(1);
+    let frames = wav
+        .frames()
+        .min((f64::from(wav.sample_rate) * 2.0).round() as usize);
+    (0..frames)
+        .map(|frame| wav.samples[frame * channels])
+        .collect()
+}
+
+/// Run one render job on its own thread, catching a panic so it becomes an error outcome.
+fn spawn_worker(
+    job: impl FnOnce() -> Result<RenderOutcome, String> + Send + 'static,
+) -> Arc<RenderShared> {
     let shared = Arc::new(RenderShared::new());
     let worker = Arc::clone(&shared);
     std::thread::spawn(move || {
         let result = if worker.cancel.load(Ordering::Relaxed) {
             Err(String::from("render cancelled"))
         } else {
-            // The edit refresh already owns its project; only the rendered take crosses back.
-            render_project(project).map(|(take, _)| take)
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                .map_err(|payload| {
+                    format!("Render worker panicked: {}", panic_payload_text(payload))
+                })
+                .and_then(|result| result)
         };
         *worker
             .outcome
@@ -8405,30 +8938,19 @@ mod tests {
     }
 
     #[test]
-    fn apply_needs_a_pass_on_and_a_change_since_the_last_apply() {
-        let applied = CleanupSettings::default();
+    fn apply_needs_a_pass_on_and_a_second_pass_is_allowed() {
         assert!(
-            !cleanup_apply_enabled(CleanupDraft::default(), applied),
+            !cleanup_apply_enabled(CleanupDraft::default()),
             "nothing on never enables Apply"
         );
 
         let mut draft = CleanupDraft::default();
         draft.set_pass(CleanupPass::Hum, true);
-        assert!(cleanup_apply_enabled(draft, applied));
+        assert!(cleanup_apply_enabled(draft));
         assert!(
-            !cleanup_apply_enabled(draft, draft.to_settings()),
-            "unchanged since the last apply is disabled"
+            cleanup_apply_enabled(draft),
+            "unchanged settings are still a valid second pass (D-24)"
         );
-
-        draft.hum_harmonics = 4;
-        assert!(cleanup_apply_enabled(
-            draft,
-            CleanupDraft {
-                hum_on: true,
-                ..CleanupDraft::default()
-            }
-            .to_settings()
-        ));
     }
 
     #[test]
@@ -8504,7 +9026,7 @@ mod tests {
     }
 
     #[test]
-    fn applying_cleanup_is_one_undo_step_and_reopening_shows_it() {
+    fn applying_cleanup_is_one_undo_step_and_reopening_loads_it() {
         let (mut state, path) = edit_state(vec![0.2; 4_000], 8_000, "cleanup-apply");
         state.open_cleanup();
         assert!(state.cleanup_open);
@@ -8528,7 +9050,10 @@ mod tests {
         state.open_cleanup();
         assert!(state.has_applied_cleanup());
         assert_eq!(state.cleanup_draft, CleanupDraft::from_settings(proposed));
-        assert!(!state.cleanup_can_apply(), "reopening is unchanged");
+        assert!(
+            state.cleanup_can_apply(),
+            "reopening may append another pass (D-24)"
+        );
 
         assert!(state.undo_step());
         state.settle_render();
@@ -8566,6 +9091,95 @@ mod tests {
     }
 
     #[test]
+    fn the_sample_is_seven_seconds_from_the_selection_or_playhead() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000 * 12], 8_000, "sample-window");
+        state.selection = None;
+        state.seek_frames(0);
+        assert_eq!(
+            state.cleanup_sample_window(),
+            Some((0, 56_000)),
+            "7 s from the playhead"
+        );
+
+        state.seek_frames(80_000);
+        assert_eq!(
+            state.cleanup_sample_window(),
+            Some((40_000, 96_000)),
+            "near the end the sample shifts back to keep 7 s"
+        );
+
+        state.selection = Some(Selection {
+            start: 8_000,
+            end: 16_000,
+        });
+        assert_eq!(
+            state.cleanup_sample_window(),
+            Some((8_000, 16_000)),
+            "a short selection is used whole"
+        );
+
+        state.selection = Some(Selection {
+            start: 8_000,
+            end: 72_000,
+        });
+        assert_eq!(
+            state.cleanup_sample_window(),
+            Some((8_000, 64_000)),
+            "a long selection uses its first 7 s"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_preview_caches_the_sample_and_both_audition_halves() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000 * 2], 8_000, "audition-buffer");
+        state.open_cleanup();
+        state.cleanup_draft.noise_on = true;
+        state.settle_render();
+
+        let (buffer, half_frames) = state.cleanup_audition_buffer().expect("audition buffer");
+        let window = state.cleanup_window.expect("sample window");
+        assert_eq!(half_frames, window.1 - window.0, "one half is the sample");
+        assert_eq!(buffer.frames(), half_frames * 2, "Original then Cleaned");
+        assert_eq!(buffer.sample_rate, state.sample_rate);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn removing_the_last_pass_keeps_the_earlier_one() {
+        let (mut state, path) = edit_state(vec![0.2; 4_000], 8_000, "cleanup-remove-last");
+        state.open_cleanup();
+        state.cleanup_draft.noise_on = true;
+        state.start_cleanup_apply(0.0);
+        state.settle_render();
+        let first = state.applied_cleanup();
+
+        state.open_cleanup();
+        state.cleanup_draft.noise_db = -24.0;
+        state.start_cleanup_apply(1.0);
+        state.settle_render();
+        let second = state.applied_cleanup();
+        assert_eq!(state.cleanup_pass_count(), 2);
+
+        state.remove_cleanup(2.0);
+        assert_eq!(state.cleanup_pass_count(), 1, "only the last pass goes");
+        assert_eq!(state.applied_cleanup(), first, "the first pass stays");
+        assert_eq!(
+            state.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("Last cleanup removed")
+        );
+
+        assert!(state.undo_step());
+        state.settle_render();
+        assert_eq!(state.cleanup_pass_count(), 2, "Undo restores the pass");
+        assert_eq!(state.applied_cleanup(), second);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn the_preview_cache_is_rebuilt_after_a_take_change_and_after_undo() {
         let (mut state, path) = edit_state(vec![0.1; 8_000], 8_000, "preview-cache");
         state.open_cleanup();
@@ -8592,7 +9206,10 @@ mod tests {
         );
         state.settle_render();
         let second = state.cleanup_preview_peaks().expect("rebuilt peaks");
-        assert!(!Rc::ptr_eq(&first, &second), "a new take invalidates it");
+        assert!(
+            !Rc::ptr_eq(&first.1, &second.1),
+            "a new take invalidates it"
+        );
         assert_eq!(
             state
                 .cleanup_preview
@@ -8607,43 +9224,41 @@ mod tests {
         assert!(state.undo_step());
         state.settle_render();
         let third = state.cleanup_preview_peaks().expect("peaks after undo");
-        assert!(!Rc::ptr_eq(&second, &third), "undo invalidates it too");
+        assert!(!Rc::ptr_eq(&second.1, &third.1), "undo invalidates it too");
 
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn applying_unchanged_settings_does_nothing() {
-        let (mut state, path) = edit_state(vec![0.2; 4_000], 8_000, "cleanup-noop");
+    fn applying_the_same_settings_again_stacks_a_second_pass() {
+        let (mut state, path) = edit_state(vec![0.2; 4_000], 8_000, "cleanup-stack");
         state.open_cleanup();
         state.cleanup_draft.hum_on = true;
+        let proposed = state.cleanup_draft.to_settings();
         state.start_cleanup_apply(0.0);
         state.settle_render();
+        assert_eq!(state.cleanup_pass_count(), 1);
 
         state.open_cleanup();
         assert!(
-            !state.cleanup_can_apply(),
-            "reopening shows the applied settings as unchanged"
+            state.cleanup_can_apply(),
+            "a second pass may repeat the settings (D-24)"
+        );
+        assert_eq!(
+            state.cleanup_draft,
+            CleanupDraft::from_settings(proposed),
+            "reopening loads the last pass"
         );
         state.toast = None;
         state.start_cleanup_apply(1.0);
-        assert!(
-            state.cleanup_open,
-            "an unchanged Apply keeps the sheet open"
-        );
-        assert!(state.toast.is_none(), "and raises no toast");
+        state.settle_render();
+
+        assert!(!state.cleanup_open, "the second apply closes the sheet");
+        assert_eq!(state.cleanup_pass_count(), 2, "the second pass stacks");
+        assert_eq!(state.applied_cleanup(), proposed);
         assert_eq!(
-            state
-                .loaded
-                .as_ref()
-                .expect("take")
-                .project
-                .edits()
-                .iter()
-                .filter(|edit| matches!(edit, Edit::Cleanup { .. }))
-                .count(),
-            1,
-            "still exactly one cleanup operation"
+            state.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("Cleanup applied")
         );
 
         let _ = std::fs::remove_file(&path);
@@ -8826,19 +9441,23 @@ mod tests {
 
         state.settle_render();
         let cached = state.cleanup_preview_peaks().expect("cached cleaned peaks");
-        let mut preview = state.loaded.as_ref().expect("take").project.clone();
-        preview.set_cleanup(settings);
-        let rendered = preview.render();
-        let expected = Peaks::build(mono_samples(&rendered).as_ref(), rendered.sample_rate);
-        assert_eq!(
-            cached.frames(),
-            expected.frames(),
-            "the worker's peaks cover the same take"
+        let window = state.cleanup_window.expect("sample window");
+        let rendered = Arc::clone(&state.loaded.as_ref().expect("take").rendered);
+        let original = slice_wav(&rendered, window);
+        let expected_wav = aura_doc::cleanup_wav(&original, settings).wav;
+        let expected = Peaks::build(
+            mono_samples(&expected_wav).as_ref(),
+            expected_wav.sample_rate,
         );
         assert_eq!(
-            cached.columns(0, expected.frames(), 8),
+            cached.1.frames(),
+            expected.frames(),
+            "the worker's peaks cover the sample, not the whole take"
+        );
+        assert_eq!(
+            cached.1.columns(0, expected.frames(), 8),
             expected.columns(0, expected.frames(), 8),
-            "the worker's peaks match a synchronous render"
+            "the worker's sample peaks match a synchronous sample cleanup"
         );
 
         let _ = std::fs::remove_file(&path);
@@ -8947,7 +9566,12 @@ mod tests {
         let (mut state, path) = edit_state(vec![0.1; 4_000], 8_000, "preview-fail");
         state.open_cleanup();
         state.cleanup_draft.noise_on = true;
-        let key = CleanupPreviewKey::new(state.cleanup_draft.to_settings(), state.take_version);
+        let window = state.cleanup_window.expect("sample window");
+        let key = CleanupPreviewKey::new(
+            state.cleanup_draft.to_settings(),
+            state.take_version,
+            window,
+        );
 
         // Inject a finished preview job that failed, exactly as the worker would leave it.
         let shared = Arc::new(RenderShared::new());
@@ -9006,11 +9630,14 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let outcome = job.shared.outcome.lock().unwrap();
-            let take = outcome
+            let outcome = outcome
                 .as_ref()
                 .expect("the worker stored an outcome")
                 .as_ref()
                 .expect("the render succeeded");
+            let RenderOutcome::Take(take) = outcome else {
+                panic!("a refresh worker must return a take");
+            };
             Arc::clone(&take.rendered)
         };
 

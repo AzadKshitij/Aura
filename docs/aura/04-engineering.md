@@ -31,8 +31,7 @@ Rune appears only in `aura-ui`. `aura-app` passes plain data and commands across
 ```rust
 struct Project {
     take: Take,
-    edits: Vec<EditOp>,
-    cleanup: Option<CleanupSettings>, // one adjustable operation
+    edits: Vec<EditOp>, // ordered; a Cleanup pass may appear more than once
 }
 
 struct Take {
@@ -55,7 +54,7 @@ enum EditOp {
 ```
 
 - The source is read-only. Every edit is a range operation on the edit list.
-- `Cleanup` is one entry. Reapplying replaces its settings; it never stacks.
+- `Cleanup` passes stack in list order: a second Apply appends another pass and processes the first pass's output (D-24). `Remove last cleanup` removes the most recent pass; each pass is one undo step.
 - Undo stores edit-list snapshots. They are small because the audio is not copied.
 - Selection, zoom and playhead live in the UI and are not serialized.
 - Autosave writes `<take>.aura` atomically (temp file, then rename). Keep a schema version.
@@ -119,5 +118,5 @@ enum EditOp {
 3. **Rune revision.** Pin the `dev` commit and record it in the workspace. Check whether waveform drawing needs a custom paint path.
 4. **Playback backend.** WASAPI directly or `cpal`; loopback capture likely needs the `wasapi` crate regardless.
 5. **MP3 encoder.** Bundle LAME or use a Rust encoder; confirm licensing and size.
-6. **Crash recovery.** Autosave covers the edit list; decide whether a partial recording gets a recovery entry on next launch.
+6. **Crash safety.** Autosave keeps the edit list on disk and the source WAV intact; a launch starts on Record (D-26). A recovery entry on next launch is not part of v1.
 7. **Project format.** JSON is easy; a binary format is faster for long edit lists. Start with JSON plus a version field.

@@ -884,11 +884,11 @@ function Test-ExportFailure {
 }
 
 # ---------------------------------------------------------------------------------------------
-# 10. Crash recovery (MOD-04, 03 § Acceptance 10)
+# 10. Crash safety (MOD-04, D-26, 03 § Acceptance 10)
 # ---------------------------------------------------------------------------------------------
 
-function Test-CrashRecovery {
-    $dirs = Initialize-Take '10-crash-recovery'
+function Test-CrashSafety {
+    $dirs = Initialize-Take '10-crash-safety'
     $take = Join-Path $dirs.Recordings 'take-0001.wav'
     $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export -AppArgs @('--open', "`"$take`"")
 
@@ -908,21 +908,19 @@ function Test-CrashRecovery {
     Assert-True (@($project.edits | Where-Object { $_.op -eq 'normalize' }).Count -ge 1) 'the killed project lost the normalize edit'
 
     $ctx = Start-Aura -Recordings $dirs.Recordings -Export $dirs.Export
-    # The title bar shows the project name (`Take 0001.aura`), not the WAV file, so assert the
-    # Edit screen's own landmarks: the waveform ruler and the cleanup primary.
-    $reopened = Wait-For {
-        [bool](Find-Button $ctx 'Clean up audio' -Prefix) -and
-        $null -ne (Find-ElementById $ctx 'edit-ruler')
-    } 12000
-    Assert-True $reopened 'relaunching with no flags did not reopen the take on Edit'
-    Assert-True ($null -ne (Find-ElementById $ctx 'edit-ruler')) 'the recovered Edit screen has no waveform ruler'
+    # D-26: a launch with no flags always starts on Record. The last autosave stays on disk, so
+    # the screen shows the Record button and no waveform ruler.
+    $startedOnRecord = Wait-For { [bool](Find-Button $ctx 'Record') } 12000
+    Assert-True $startedOnRecord 'relaunching with no flags did not show the Record screen'
+    Assert-True ($null -eq (Get-RulerSeconds $ctx)) 'the last project reopened instead of the Record screen'
+    Assert-True (-not [bool](Find-Button $ctx 'Clean up audio' -Prefix)) 'an Edit screen replaced the Record screen'
 
     $reloaded = Get-ProjectJson $ctx
-    Assert-True (@($reloaded.edits | Where-Object { $_.op -eq 'normalize' }).Count -ge 1) 'the reopened project lost the edit'
+    Assert-True (@($reloaded.edits | Where-Object { $_.op -eq 'normalize' }).Count -ge 1) 'the autosaved project lost the edit'
     $info = Read-WavInfo $take
     Assert-True ($info.Frames -eq 576000) "the source WAV changed: $($info.Frames) frames"
 
-    'after a forced kill, relaunching with no flags reopened the project on Edit with the normalize edit intact'
+    'after a forced kill, relaunching with no flags started on Record; the .aura kept the normalize edit and the WAV was intact'
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -1001,7 +999,7 @@ Invoke-Scenario '6. Input loss' { Test-InputLoss }
 Invoke-Scenario '7. Delete vs silence' { Test-DeleteVsSilence }
 Invoke-Scenario '8. Keyboard only' { Test-KeyboardOnly }
 Invoke-Scenario '9. Export failure' { Test-ExportFailure }
-Invoke-Scenario '10. Crash recovery' { Test-CrashRecovery }
+Invoke-Scenario '10. Crash safety' { Test-CrashSafety }
 Invoke-Scenario '11. Responsive processing' { Test-ResponsiveProcessing }
 
 Stop-AuraProcesses
