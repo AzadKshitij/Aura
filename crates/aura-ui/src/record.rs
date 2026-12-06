@@ -83,7 +83,7 @@ pub struct State {
     recorder: Option<Recorder>,
     take: Option<Take>,
     status: Status,
-    /// An inline, non-modal message from launch (a project that could not be reopened).
+    /// An inline, non-modal message from launch (an explicit project that could not be opened).
     notice: Option<String>,
     level: Level,
     /// Frame clock when `Recorder::is_running` first went false during the active take.

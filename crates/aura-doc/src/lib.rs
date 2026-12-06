@@ -21,11 +21,13 @@
 //!
 //! ## Cleanup
 //!
-//! Cleanup is **one** re-editable operation, never a stack (CLN-11, D-05).
-//! [`Project::set_cleanup`] replaces the existing [`Edit::Cleanup`] in place, at
-//! the same position in the ordered list, or appends one when none exists; an
-//! all-off [`CleanupSettings`] removes it. Each call that changes the list is one
-//! undo step, and the 100-state cap applies as for any other edit.
+//! Cleanup passes **stack** (CLN-11, D-24). [`Project::push`] with an
+//! [`Edit::Cleanup`] appends one pass; [`Project::render`] runs the passes in
+//! order, so a second pass processes the first pass's output. Each pass is one
+//! undo step, and [`Project::remove_last_cleanup`] removes the most recent one.
+//! [`Project::set_cleanup`] remains the single-operation helper used by older
+//! tests and by project migration: it replaces the first cleanup in place, or
+//! appends when none exists; an all-off [`CleanupSettings`] removes it.
 //!
 //! Cleanup has no range: it processes the whole take as it exists when it runs.
 //! [`Project::render`] deinterleaves each channel and cleans it at the project
@@ -34,7 +36,8 @@
 //! the remaining passes (de-hum, de-ess). Channels are independent: a stereo take
 //! is cleaned like two mono takes. An external backend that fails at run time is
 //! replaced by the embedded model, and [`Project::render_reporting`] reports it so
-//! the Cleanup row can say so (D-20).
+//! the Cleanup row can say so (D-20). [`cleanup_wav`] exposes the same pass over
+//! an already-rendered take for a stacked Apply or a sampled preview.
 //!
 //! ## Project file (MOD-04)
 //!
@@ -240,7 +243,9 @@ impl Project {
 
     /// Set the project's cleanup operation (CLN-10, CLN-11, D-05).
     ///
-    /// Cleanup is one operation, never a stack:
+    /// This is the single-operation helper kept for the existing tests and for
+    /// project migration. The app itself **appends** passes with [`Project::push`]
+    /// so they stack (D-24).
     ///
     /// - If the edit list already holds an [`Edit::Cleanup`], its settings are
     ///   **replaced in place**, keeping the same index in the ordered list, so a
@@ -282,6 +287,22 @@ impl Project {
             self.edits[index] = Edit::Cleanup { settings };
         }
         self.redo.clear();
+    }
+
+    /// Remove the most recently appended Cleanup pass, as one undo step (CLN-11,
+    /// D-24). Earlier passes stay in order. Returns whether a pass was removed.
+    pub fn remove_last_cleanup(&mut self) -> bool {
+        let Some(index) = self
+            .edits
+            .iter()
+            .rposition(|edit| matches!(edit, Edit::Cleanup { .. }))
+        else {
+            return false;
+        };
+        self.record_undo();
+        self.edits.remove(index);
+        self.redo.clear();
+        true
     }
 
     /// Whether there is a state to undo.
@@ -366,6 +387,31 @@ impl Project {
             self.undo.remove(0);
         }
         self.undo.push(self.edits.clone());
+    }
+}
+
+/// Run one cleanup pass over an already-rendered take, without re-applying the
+/// edit list. This is the same pass [`Project::render`] runs for an appended
+/// [`Edit::Cleanup`], exposed so the Cleanup sheet can preview a short sample and
+/// apply a stacked pass to the current render (CLN-08, CLN-10, D-24).
+pub fn cleanup_wav(wav: &Wav, settings: CleanupSettings) -> Rendered {
+    let mut samples = wav.samples.clone();
+    let mut failures = Vec::new();
+    cleanup(
+        &mut samples,
+        usize::from(wav.channels),
+        wav.sample_rate,
+        &settings,
+        aura_ai::registry(),
+        &mut failures,
+    );
+    Rendered {
+        wav: Wav {
+            sample_rate: wav.sample_rate,
+            channels: wav.channels,
+            samples,
+        },
+        failures,
     }
 }
 
@@ -1181,6 +1227,76 @@ mod tests {
         assert!(project.undo());
         assert!(!project.can_undo(), "a replace is one step, not two");
         assert!(project.edits().is_empty());
+    }
+
+    #[test]
+    fn cleanup_passes_stack_in_order() {
+        let source = noise_signal(8_000, 7);
+        let mut project = mono(&source);
+        project.push(Edit::Cleanup {
+            settings: cleanup_a(),
+        });
+        project.push(Edit::Cleanup {
+            settings: cleanup_b(),
+        });
+
+        assert_eq!(cleanup_count(&project), 2, "both passes are in the list");
+        let first = production_cleanup(&source, 48_000, &cleanup_a());
+        let expected = production_cleanup(&first, 48_000, &cleanup_b());
+        assert_eq!(
+            rendered(&project),
+            expected,
+            "pass 2 processes pass 1's output"
+        );
+    }
+
+    #[test]
+    fn remove_last_cleanup_keeps_earlier_passes_and_undo_restores_it() {
+        let mut project = mono(&[0.5; 4_000]);
+        project.push(Edit::Cleanup {
+            settings: cleanup_a(),
+        });
+        project.push(Edit::Cleanup {
+            settings: cleanup_b(),
+        });
+
+        assert!(project.remove_last_cleanup());
+        assert_eq!(cleanup_count(&project), 1, "only the last pass goes");
+        assert_eq!(
+            project.edits(),
+            [Edit::Cleanup {
+                settings: cleanup_a()
+            }],
+            "the first pass stays in order"
+        );
+
+        assert!(project.undo());
+        assert_eq!(cleanup_count(&project), 2, "undo restores the last pass");
+
+        assert!(project.remove_last_cleanup());
+        assert!(project.remove_last_cleanup());
+        assert_eq!(cleanup_count(&project), 0, "both passes can be removed");
+        assert!(
+            !project.remove_last_cleanup(),
+            "removing when no pass exists is a no-op"
+        );
+    }
+
+    #[test]
+    fn cleanup_wav_matches_the_edit_lists_last_pass() {
+        let source = noise_signal(8_000, 17);
+        let mut project = mono(&source);
+        project.push(Edit::Cleanup {
+            settings: cleanup_a(),
+        });
+        let before = project.render();
+        let expected = production_cleanup(&before.samples, 48_000, &cleanup_b());
+
+        let pass = cleanup_wav(&before, cleanup_b());
+
+        assert_eq!(pass.wav.samples, expected);
+        assert_eq!(pass.wav.sample_rate, before.sample_rate);
+        assert_eq!(pass.wav.channels, before.channels);
     }
 
     #[test]

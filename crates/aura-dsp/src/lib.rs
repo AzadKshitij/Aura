@@ -47,7 +47,7 @@ pub mod resample;
 mod util;
 
 pub use deess::{DeEssSettings, de_ess};
-pub use dehum::{DeHumSettings, HumTarget, de_hum};
+pub use dehum::{DeHumSettings, HumTarget, de_hum, resolve_hum_target};
 pub use noise::noise_removal;
 
 /// Default noise-removal amount from CLN-04.

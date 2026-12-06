@@ -119,6 +119,22 @@ fn detect_fundamental(input: &[f32], sample_rate: u32) -> f32 {
     if power_60 > power_50 { 60.0 } else { 50.0 }
 }
 
+/// Resolve a [`HumTarget`] against a take's first 2 s, so a sampled preview uses the
+/// same mains frequency as the whole-take Apply. `Auto` probes `input` (the take's
+/// first channel); fixed targets pass through.
+pub fn resolve_hum_target(input: &[f32], sample_rate: u32, target: HumTarget) -> HumTarget {
+    match target {
+        HumTarget::Auto => {
+            if detect_fundamental(input, sample_rate) > 55.0 {
+                HumTarget::Hz60
+            } else {
+                HumTarget::Hz50
+            }
+        }
+        fixed => fixed,
+    }
+}
+
 fn goertzel_power(samples: &[f32], sample_rate: f32, freq: f32) -> f64 {
     if samples.is_empty() || sample_rate <= 0.0 {
         return 0.0;
@@ -137,7 +153,32 @@ fn goertzel_power(samples: &[f32], sample_rate: f32, freq: f32) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeHumSettings, HumTarget, de_hum, goertzel_power};
+    use super::{DeHumSettings, HumTarget, de_hum, goertzel_power, resolve_hum_target};
+
+    #[test]
+    fn resolve_auto_picks_the_probed_mains_frequency() {
+        let sr = 48_000;
+        let hum60: Vec<f32> = (0..48_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 60.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let hum50: Vec<f32> = (0..48_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 50.0 * i as f32 / sr as f32).sin())
+            .collect();
+
+        assert_eq!(
+            resolve_hum_target(&hum60, sr, HumTarget::Auto),
+            HumTarget::Hz60
+        );
+        assert_eq!(
+            resolve_hum_target(&hum50, sr, HumTarget::Auto),
+            HumTarget::Hz50
+        );
+        assert_eq!(
+            resolve_hum_target(&hum60, sr, HumTarget::Hz50),
+            HumTarget::Hz50,
+            "a fixed target passes through"
+        );
+    }
 
     #[test]
     fn goertzel_finds_a_tone() {

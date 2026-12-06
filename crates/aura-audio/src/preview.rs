@@ -53,6 +53,17 @@ impl Preview {
         }
     }
 
+    /// A cache over an arbitrary buffer, for an audition that has no project
+    /// behind it. [`Preview::is_stale`] is not meaningful for such a player, and
+    /// the caller must not call [`Player::sync`](crate::Player::sync) on it.
+    pub(crate) fn from_wav(wav: Arc<Wav>) -> Self {
+        Self {
+            wav,
+            source_frames: 0,
+            edits: Vec::new(),
+        }
+    }
+
     /// The rendered take, for pointer-identity comparisons (adopting the same `Arc` is a no-op).
     pub(crate) fn wav(&self) -> &Arc<Wav> {
         &self.wav

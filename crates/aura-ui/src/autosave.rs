@@ -16,25 +16,15 @@
 //! # Quit guarantee
 //!
 //! A pending save is flushed synchronously when the Edit screen is dropped: the window closes,
-//! `R` starts a new recording, or a freshly loaded project replaces the screen. Flushing joins
-//! any running worker first, then writes the current project with the same atomic
+//! `R` starts a new recording, or another project replaces the screen. Flushing joins any running
+//! worker first, then writes the current project with the same atomic
 //! [`aura_doc::Project::save`]. The flush is best effort (a disk error is reported in the UI,
 //! never a panic), but a clean quit therefore never loses the last edit.
-//!
-//! # Reopen rule
-//!
-//! On a window launch with no arguments the most recent `.aura` in the recordings folder is
-//! reopened on Edit. "Most recent" is the file with the newest modification time; ties break by
-//! the lexicographically greatest path, so the choice is deterministic. The project is opened
-//! through [`aura_doc::Project::load`] first: a corrupt file, an unsupported version or a
-//! missing/mismatched source WAV leaves the app on Record with an inline notice instead of an
-//! empty editor or a panic.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use aura_doc::Project;
 
@@ -197,7 +187,7 @@ pub struct Autosave {
 }
 
 impl Autosave {
-    /// An autosave for a project that is already on disk (reopened `.aura`).
+    /// An autosave for a project that is already on disk (an explicitly opened `.aura`).
     pub fn new(target: PathBuf, source: PathBuf, version: u64) -> Self {
         Self {
             target,
@@ -363,41 +353,10 @@ pub fn project_path_for_take(take: &Path) -> PathBuf {
     take.with_extension("aura")
 }
 
-/// The newest `.aura` in `dir`, or `None` when the folder has none or cannot be read.
-pub fn most_recent_project(dir: &Path) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    newest_project(entries.filter_map(Result::ok).filter_map(|entry| {
-        let path = entry.path();
-        let is_project = path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("aura"));
-        if !is_project || !path.is_file() {
-            return None;
-        }
-        let modified = entry.metadata().and_then(|meta| meta.modified()).ok()?;
-        Some((path, modified))
-    }))
-}
-
-/// The newest candidate by modification time; ties break on the greater path.
-///
-/// Split from [`most_recent_project`] so the rule is unit tested with a synthetic clock.
-pub fn newest_project(entries: impl IntoIterator<Item = (PathBuf, SystemTime)>) -> Option<PathBuf> {
-    entries
-        .into_iter()
-        .max_by(|(path_a, time_a), (path_b, time_b)| {
-            time_a.cmp(time_b).then_with(|| path_a.cmp(path_b))
-        })
-        .map(|(path, _)| path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn at(secs: u64) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
-    }
+    use std::fs;
 
     #[test]
     fn a_burst_of_edits_produces_one_save_of_the_latest_version() {
@@ -440,35 +399,6 @@ mod tests {
         assert_eq!(debounce.take_due(9.0), None, "no automatic retry loop");
         debounce.retry();
         assert_eq!(debounce.take_due(9.0), Some(1), "Retry writes immediately");
-    }
-
-    #[test]
-    fn the_newest_project_wins_and_ties_break_by_name() {
-        let older = PathBuf::from(r"C:\t\a.aura");
-        let newer_a = PathBuf::from(r"C:\t\b.aura");
-        let newer_b = PathBuf::from(r"C:\t\c.aura");
-        let entries = vec![
-            (older.clone(), at(10)),
-            (newer_b.clone(), at(20)),
-            (newer_a, at(20)),
-        ];
-        assert_eq!(newest_project(entries), Some(newer_b));
-        assert_eq!(newest_project(Vec::new()), None);
-    }
-
-    #[test]
-    fn only_aura_files_are_reopen_candidates() {
-        let dir = std::env::temp_dir().join(format!(
-            "aura-ui-autosave-candidates-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create the candidate folder");
-        fs::write(dir.join("take-0001.txt"), b"not a project").expect("write the decoy");
-        fs::write(dir.join("take-0001.aura"), b"not loaded here").expect("write the project");
-
-        assert_eq!(most_recent_project(&dir), Some(dir.join("take-0001.aura")));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
