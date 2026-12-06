@@ -84,9 +84,9 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 ## Clean
 
 - **CLN-01 Open and close.** The sheet is 360 px, slides in over 220 ms, dims the canvas 8%, and traps focus. Close with X (add it), `Esc`, or click-outside. Pending changes revert because `Apply` is explicit.
-- **CLN-02 Header.** "Cleanup" and the `On device` chip. The chip reads the model name, version and size from the model registry (embedded, so there is no install step; D-16, D-17, D-19), e.g. `On device · RNNoise 0.5.2 · 85 KB`.
+- **CLN-02 Header.** "Cleanup" and the `On device` chip. The chip reads the selected model's name, version and size from the model registry, e.g. `On device · RNNoise 0.5.2 · 85 KB`; a picked external backend that is not installed falls back to the embedded model, so the chip stays honest (D-16, D-17, D-19, D-20).
 - **CLN-03 Rows.** Noise removal, De-hum, De-ess, Loudness. The toggle turns a pass on or off; off dims the row to 60% and shows “Off”. Click the row body to expand; one at a time.
-- **CLN-04 Noise removal.** Amount -6 to -30 dB (default -18), mapped monotonically to model strength (D-16). The noise row runs the embedded model end to end. `Reset` restores -18. `Learn noise` is superseded (D-17): the model estimates the noise itself, so there is no profile step.
+- **CLN-04 Noise removal.** Amount -6 to -30 dB (default -18), mapped monotonically to model strength (D-16). `Reset` restores -18. The row also lists the model: RNNoise (built in), DeepFilterNet 3 (CLI) and DeepFilterNet 3 (LADSPA), each marked `Installed` or `Not installed` (D-20). Picking one switches the backend immediately and remembers it for the next launch. An external model that is not installed offers `Download`, which shows real progress and `Cancel`, downloads only on that press, and never retries in the background. While a picked external model is missing, or after one fails and falls back, the row says `Using RNNoise fallback`. `Learn noise` is superseded (D-17): the model estimates the noise itself, so there is no profile step.
 - **CLN-05 De-hum.** Auto / 50 / 60 Hz, harmonics 2/3/4 (default 3), amount. Auto reads the first 2 s.
 - **CLN-06 De-ess.** 4–9 kHz (default 4.5), amount 0–100 (default 40).
 - **CLN-07 Loudness.** −14 / −16 / −23 LUFS / Off, true peak −1.0 dBTP. Marked “Matches Export”; one value in two places.
@@ -94,7 +94,7 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 - **CLN-09 Before/after.** With any pass on, Original is a 30% ghost and Cleaned is ink, split by a 24 px divider. Drag it; labels snap to 0/100; double-click resets 50%. Position is per session and not saved.
 - **CLN-10 Apply.** Disabled if nothing is on or changed, or while an edit render or another Apply is pending (a preview render never blocks Apply; starting Apply supersedes it). Apply starts the render on a worker (D-18): the sheet shows `Applying…` with an indeterminate progress line and `Cancel` when it takes longer than 300 ms, keeps painting, then closes and toasts “Cleanup applied · Undo” when the new waveform is ready. `Cancel` discards the pending change.
 - **CLN-11 Reapply.** Reopening shows `Applied` and edits the same cleanup operation; it never stacks a second one. `Remove cleanup` is available when applied.
-- **CLN-12 Errors.** The model is embedded (D-17), so there is no missing-model state and no `Install model`; the AI row is always available. A processing failure shows inline with `Try again`.
+- **CLN-12 Errors.** The embedded model is always available (D-17), so a take always runs. An optional external model that is not installed shows `Not installed` in the model list with a `Download` action (D-20). A processing failure shows inline with `Try again`; an external backend that fails or crashes is replaced by the embedded model and the row says it fell back.
 
 ## Export
 
@@ -117,8 +117,9 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 ## First run
 
 Superseded by D-17: the model is embedded in the binary, so there is no setup sheet, no
-`Install`, no `Later` and no `Models missing` state. The `On device` chip is always active
-and shows the model name, version and size.
+required `Install`, no `Later` and no `Models missing` state. The `On device` chip is always
+active and shows the model name, version and size. Optional external models are not part of
+first run: they download only from a press in the Cleanup model list (D-20).
 
 - ~~**FR-01 Model setup.**~~ Removed (D-17).
 - ~~**FR-02 Later.**~~ Removed (D-17).

@@ -1,0 +1,14 @@
+[package]
+name = "aura-ladspa-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "aura-ladspa-host"
+path = "src/main.rs"
+
+[dependencies]
+libloading = "0.8"
+aura-io = { path = "../aura-io" }
