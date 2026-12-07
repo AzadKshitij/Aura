@@ -52,7 +52,7 @@ Out:
 - UI: Rune by Anomaly, pinned to a `dev` revision. Rune types stay inside `aura-ui`.
 - Audio: Aura owns capture, playback, WAV writing and export. Rune's recorder is macOS-only and its output is Linux-only.
 - AI: local models only. No network at runtime after the model install.
-- Visual: the Stitch export at `C:\Projects\Aura\aura_desktop_audio_recorder`; the design system is `aura_design_system.md`.
+- Visual: the Stitch export at `C:\Projects\Aura\aura`; the design system is `aura_design_system.md`.
 
 ## Success criteria
 

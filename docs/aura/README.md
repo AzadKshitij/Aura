@@ -8,7 +8,7 @@ updated: 2026-12-06
 
 Aura is a Windows-first desktop recorder and cleanup editor for voice. One take, one track, local AI, no cloud.
 
-This folder is the behavioral contract for v1. The Stitch export in `C:\Projects\Aura\aura_desktop_audio_recorder` is the visual reference; these documents decide what every control does.
+This folder is the behavioral contract for v1. The Stitch export in `C:\Projects\Aura\aura` is the visual reference; these documents decide what every control does.
 
 ## Read by task
 

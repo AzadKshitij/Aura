@@ -1,7 +1,7 @@
 ---
 title: Aura — design contract
 status: v1, derived from the Stitch export
-visual_source: C:\Projects\Aura\aura_desktop_audio_recorder
+visual_source: C:\Projects\Aura\aura
 ---
 
 # Design contract
