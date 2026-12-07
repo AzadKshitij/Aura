@@ -32,8 +32,8 @@
 //! changes noise floor halfway through gets one compromise profile. Edges are
 //! windowed; the first and last few milliseconds are tapered.
 
-use crate::fft::Fft;
 use crate::util::sanitize_sample;
+use realfft::RealFftPlanner;
 use std::f32::consts::PI;
 
 /// Target frame length in seconds. Ends up rounded to a power of two.
@@ -73,7 +73,9 @@ pub fn noise_removal(input: &[f32], sample_rate: u32, reduction_db: f32) -> Vec<
     let half = n / 2;
     let frames = input.len().div_ceil(hop);
 
-    let fft = Fft::new(n);
+    let mut planner = RealFftPlanner::<f32>::new();
+    let r2c = planner.plan_fft_forward(n);
+    let c2r = planner.plan_fft_inverse(n);
     let window: Vec<f32> = (0..n)
         .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / n as f32).cos())
         .collect();
@@ -98,13 +100,16 @@ pub fn noise_removal(input: &[f32], sample_rate: u32, reduction_db: f32) -> Vec<
 
     // Pass 2: average magnitude spectrum of those quiet frames.
     let mut noise_mag = vec![0f32; half + 1];
-    let mut re = vec![0f32; n];
-    let mut im = vec![0f32; n];
+    let mut time_buf = r2c.make_input_vec();
+    let mut spectrum = r2c.make_output_vec();
+    let mut fwd_scratch = r2c.make_scratch_vec();
+    let mut inv_scratch = c2r.make_scratch_vec();
     for &frame in &order[..quiet_count] {
-        load_frame(input, frame * hop, &window, &mut re, &mut im);
-        fft.forward(&mut re, &mut im);
+        load_frame(input, frame * hop, &window, &mut time_buf);
+        r2c.process_with_scratch(&mut time_buf, &mut spectrum, &mut fwd_scratch)
+            .expect("realfft forward buffer lengths match plan");
         for (bin, noise) in noise_mag.iter_mut().enumerate() {
-            *noise += (re[bin] * re[bin] + im[bin] * im[bin]).sqrt();
+            *noise += spectrum[bin].norm();
         }
     }
     let inv_quiet = 1.0 / quiet_count as f32;
@@ -129,32 +134,31 @@ pub fn noise_removal(input: &[f32], sample_rate: u32, reduction_db: f32) -> Vec<
     }
 
     // Pass 3: gate every frame and overlap-add.
+    let inv_n = 1.0 / n as f32;
     let mut out = vec![0f32; input.len()];
     let mut norm = vec![0f32; input.len()];
     for frame in 0..frames {
         let start = frame * hop;
-        load_frame(input, start, &window, &mut re, &mut im);
-        fft.forward(&mut re, &mut im);
+        load_frame(input, start, &window, &mut time_buf);
+        r2c.process_with_scratch(&mut time_buf, &mut spectrum, &mut fwd_scratch)
+            .expect("realfft forward buffer lengths match plan");
 
-        for bin in 0..=half {
-            let mag = (re[bin] * re[bin] + im[bin] * im[bin]).sqrt();
+        for (bin, value) in spectrum.iter_mut().enumerate() {
+            let mag = value.norm();
             let gain = spectral_gain(mag, noise_floor[bin], floor);
-            re[bin] *= gain;
-            im[bin] *= gain;
-            if bin > 0 && bin < half {
-                let mirror = n - bin;
-                re[mirror] *= gain;
-                im[mirror] *= gain;
-            }
+            *value *= gain;
         }
+        spectrum[0].im = 0.0;
+        spectrum[half].im = 0.0;
 
-        fft.inverse(&mut re, &mut im);
+        c2r.process_with_scratch(&mut spectrum, &mut time_buf, &mut inv_scratch)
+            .expect("realfft inverse buffer lengths match plan");
         for (i, &w) in window.iter().enumerate() {
             let index = start + i;
             if index >= input.len() {
                 break;
             }
-            out[index] += re[i] * w;
+            out[index] += time_buf[i] * inv_n * w;
             norm[index] += w * w;
         }
     }
@@ -175,16 +179,15 @@ fn frame_len(sample_rate: u32) -> usize {
     target.next_power_of_two().clamp(256, 4096)
 }
 
-fn load_frame(input: &[f32], start: usize, window: &[f32], re: &mut [f32], im: &mut [f32]) {
-    for (i, (r, m)) in re.iter_mut().zip(im.iter_mut()).enumerate() {
+fn load_frame(input: &[f32], start: usize, window: &[f32], out: &mut [f32]) {
+    for (i, dst) in out.iter_mut().enumerate() {
         let index = start + i;
         let sample = if index < input.len() {
             sanitize_sample(input[index])
         } else {
             0.0
         };
-        *r = sample * window[i];
-        *m = 0.0;
+        *dst = sample * window[i];
     }
 }
 

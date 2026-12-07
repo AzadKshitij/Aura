@@ -1,16 +1,13 @@
 //! Multi-format audio import: WAV, FLAC and MP3.
 //!
-//! WAV keeps the hand-written reader in [`crate::wav`]; FLAC and MP3 are decoded
-//! with symphonia into the same [`Wav`] value, at the container's real channel
-//! count and sample rate. [`probe_audio`] reads metadata without decoding, and
-//! [`read_audio_limited`] refuses files that exceed the import caps, stopping a
-//! compressed decode as soon as it passes the duration cap.
-//!
-//! Dispatch is by file extension, so a `.wav` is always read by the local
-//! reader and never by symphonia.
+//! All three formats are probed and decoded through `symphonia` into the same
+//! [`Wav`] value, at the container's real channel count and sample rate.
+//! [`probe_audio`] reads metadata without decoding, and [`read_audio_limited`]
+//! refuses files that exceed the import caps, stopping a decode as soon as it
+//! passes the duration cap.
 
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::io::ErrorKind;
 use std::path::Path;
 
 use symphonia::core::audio::SampleBuffer;
@@ -69,33 +66,31 @@ pub fn is_supported_audio(path: &Path) -> bool {
 
 /// Decode `path` into interleaved `f32` samples.
 ///
-/// `.wav` goes through [`read_wav`]; `.flac` and `.mp3` are decoded with
-/// symphonia. The container's channel count and sample rate are preserved: mono
-/// downmix is a later editing step, not part of reading.
+/// Supports `.wav`, `.flac` and `.mp3` via `symphonia`. The container's channel
+/// count and sample rate are preserved: mono downmix is a later editing step,
+/// not part of reading.
 pub fn read_audio(path: &Path) -> Result<Wav, IoError> {
     match dispatch(path)? {
         AudioFormat::Wav => read_wav(path),
-        AudioFormat::Symphonia => decode_with_symphonia(path, None),
+        AudioFormat::Compressed => decode_with_symphonia(path, None, None),
     }
 }
 
 /// Read rate, channels and frame count without decoding the samples.
 ///
-/// WAV is probed by walking the chunk headers with `Seek`; FLAC and MP3 report
-/// what their container metadata says, which may leave `frames` at `0`.
+/// Reads container metadata via `symphonia`, which may leave `frames` at `0`
+/// for compressed containers that do not announce a length.
 pub fn probe_audio(path: &Path) -> Result<AudioInfo, IoError> {
-    match dispatch(path)? {
-        AudioFormat::Wav => probe_wav(path),
-        AudioFormat::Symphonia => probe_with_symphonia(path),
-    }
+    let _ = dispatch(path)?;
+    probe_with_symphonia(path)
 }
 
 /// Decode `path` after refusing files that break the import caps.
 ///
-/// The file size is checked first, then the length the container reports. FLAC
-/// and MP3 are additionally capped while decoding, because their containers may
-/// not report a length; WAV keeps the header-based check. The decoded length is
-/// re-checked at the end. Nothing is written to disk.
+/// The file size is checked first, then the length the container reports.
+/// Streams are additionally capped while decoding, because compressed containers
+/// may not report a length. The decoded length is re-checked at the end.
+/// Nothing is written to disk.
 pub fn read_audio_limited(path: &Path, limits: &ImportLimits) -> Result<Wav, IoError> {
     let size = fs::metadata(path)?.len();
     if size > limits.max_bytes {
@@ -117,7 +112,7 @@ pub fn read_audio_limited(path: &Path, limits: &ImportLimits) -> Result<Wav, IoE
 
     let wav = match dispatch(path)? {
         AudioFormat::Wav => read_wav(path)?,
-        AudioFormat::Symphonia => decode_with_symphonia(path, Some(limits.max_seconds))?,
+        AudioFormat::Compressed => decode_with_symphonia(path, None, Some(limits.max_seconds))?,
     };
     let seconds = wav.duration_secs();
     if seconds > limits.max_seconds {
@@ -132,14 +127,14 @@ pub fn read_audio_limited(path: &Path, limits: &ImportLimits) -> Result<Wav, IoE
 /// Which reader a path's extension selects.
 enum AudioFormat {
     Wav,
-    Symphonia,
+    Compressed,
 }
 
 /// Map an extension to its reader, or reject it before any file is opened.
 fn dispatch(path: &Path) -> Result<AudioFormat, IoError> {
     match extension_of(path).as_deref() {
         Some("wav") => Ok(AudioFormat::Wav),
-        Some("flac" | "mp3") => Ok(AudioFormat::Symphonia),
+        Some("flac" | "mp3") => Ok(AudioFormat::Compressed),
         extension => Err(IoError::UnsupportedExtension {
             extension: extension.unwrap_or_default().to_string(),
         }),
@@ -153,12 +148,18 @@ fn extension_of(path: &Path) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-/// Open `path` and probe it with symphonia, hinting at its extension.
-fn open_format(path: &Path) -> Result<Box<dyn symphonia::core::formats::FormatReader>, IoError> {
+/// Open `path` and probe it with symphonia, hinting at `hint_ext` (or the
+/// path's extension when `None`).
+fn open_format(
+    path: &Path,
+    hint_ext: Option<&str>,
+) -> Result<Box<dyn symphonia::core::formats::FormatReader>, IoError> {
     let file = File::open(path)?;
     let stream = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
-    if let Some(extension) = extension_of(path) {
+    if let Some(ext) = hint_ext {
+        hint.with_extension(ext);
+    } else if let Some(extension) = extension_of(path) {
         hint.with_extension(&extension);
     }
     let probed = symphonia::default::get_probe()
@@ -185,7 +186,7 @@ fn audio_track(
 
 /// Read rate, channels and frame count from the container metadata.
 fn probe_with_symphonia(path: &Path) -> Result<AudioInfo, IoError> {
-    let format = open_format(path)?;
+    let format = open_format(path, None)?;
     let params = &audio_track(format.as_ref())?.codec_params;
     Ok(AudioInfo {
         sample_rate: params.sample_rate.unwrap_or(0),
@@ -197,14 +198,62 @@ fn probe_with_symphonia(path: &Path) -> Result<AudioInfo, IoError> {
     })
 }
 
+/// Decode a WAV file with symphonia, enforcing that the file yields all frames
+/// declared by its `data` chunk header and mapping truncated RIFF/data errors
+/// to [`IoError::Truncated`].
+pub(crate) fn decode_wav_with_symphonia(path: &Path) -> Result<Wav, IoError> {
+    let format = open_format(path, Some("wav")).map_err(|err| map_wav_truncation(path, err))?;
+    let expected_frames = audio_track(format.as_ref())
+        .ok()
+        .and_then(|track| track.codec_params.n_frames);
+    let wav = decode_format(format, None).map_err(|err| map_wav_truncation(path, err))?;
+    if let Some(expected) = expected_frames
+        && (wav.frames() as u64) < expected
+    {
+        return Err(truncated_at_eof(path));
+    }
+    Ok(wav)
+}
+
+fn truncated_at_eof(path: &Path) -> IoError {
+    let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    IoError::Truncated {
+        offset: usize::try_from(file_len).unwrap_or(usize::MAX),
+    }
+}
+
+fn map_wav_truncation(path: &Path, err: IoError) -> IoError {
+    match &err {
+        IoError::Decode(msg)
+            if msg.contains("end of stream")
+                || msg.contains("unexpected eof")
+                || msg.contains("chunk length exceeds") =>
+        {
+            truncated_at_eof(path)
+        }
+        _ => err,
+    }
+}
+
 /// Decode every audio packet into interleaved `f32`.
 ///
 /// When `max_seconds` is set, the loop stops as soon as the decoded audio
 /// passes that length and returns [`IoError::TooLong`], so a long compressed
 /// stream is never held in memory in full. The partial sample vector is dropped
 /// with the error.
-fn decode_with_symphonia(path: &Path, max_seconds: Option<f64>) -> Result<Wav, IoError> {
-    let mut format = open_format(path)?;
+fn decode_with_symphonia(
+    path: &Path,
+    hint_ext: Option<&str>,
+    max_seconds: Option<f64>,
+) -> Result<Wav, IoError> {
+    let format = open_format(path, hint_ext)?;
+    decode_format(format, max_seconds)
+}
+
+fn decode_format(
+    mut format: Box<dyn symphonia::core::formats::FormatReader>,
+    max_seconds: Option<f64>,
+) -> Result<Wav, IoError> {
     let (track_id, params) = {
         let track = audio_track(format.as_ref())?;
         (track.id, track.codec_params.clone())
@@ -243,7 +292,10 @@ fn decode_with_symphonia(path: &Path, max_seconds: Option<f64>) -> Result<Wav, I
                 let capacity = decoded.capacity() as u64;
                 let packet_channels = u16::try_from(spec.channels.count())
                     .map_err(|_| IoError::Decode("channel count overflows u16".to_string()))?;
-                if sample_buf.is_none() {
+                if sample_buf
+                    .as_ref()
+                    .is_none_or(|buf| buf.capacity() < decoded.capacity())
+                {
                     sample_buf = Some(SampleBuffer::<f32>::new(capacity, spec));
                 }
                 let buffer = sample_buf.as_mut().expect("sample buffer was just created");
@@ -295,92 +347,6 @@ fn decode_with_symphonia(path: &Path, max_seconds: Option<f64>) -> Result<Wav, I
     })
 }
 
-/// Read a WAV header without decoding its samples.
-///
-/// Walks `RIFF`/`WAVE` chunks with `Seek`, taking rate, channels and block
-/// alignment from `fmt ` and the body length from `data`. A `data` size that
-/// does not divide evenly into frames leaves `frames` at `0`.
-fn probe_wav(path: &Path) -> Result<AudioInfo, IoError> {
-    let mut file = File::open(path)?;
-
-    let mut riff = [0u8; 12];
-    file.read_exact(&mut riff).map_err(|err| match err.kind() {
-        ErrorKind::UnexpectedEof => IoError::Truncated { offset: 0 },
-        _ => IoError::Io(err),
-    })?;
-    if &riff[0..4] != b"RIFF" {
-        return Err(IoError::NotRiff);
-    }
-    if &riff[8..12] != b"WAVE" {
-        return Err(IoError::NotWave);
-    }
-
-    let mut sample_rate = 0u32;
-    let mut channels = 0u16;
-    let mut block_align = 0u16;
-    let mut fmt_seen = false;
-    let mut data_bytes: Option<u64> = None;
-    let mut pos = 12u64;
-
-    loop {
-        file.seek(SeekFrom::Start(pos))?;
-        let mut header = [0u8; 8];
-        // A short final chunk header means there is nothing more to read.
-        if file.read_exact(&mut header).is_err() {
-            break;
-        }
-        let id = [header[0], header[1], header[2], header[3]];
-        let size = u64::from(u32::from_le_bytes([
-            header[4], header[5], header[6], header[7],
-        ]));
-        let body_start = pos + 8;
-
-        if &id == b"fmt " {
-            let mut fmt = [0u8; 16];
-            file.seek(SeekFrom::Start(body_start))?;
-            file.read_exact(&mut fmt).map_err(|err| match err.kind() {
-                ErrorKind::UnexpectedEof => IoError::Truncated {
-                    offset: usize::try_from(pos).unwrap_or(usize::MAX),
-                },
-                _ => IoError::Io(err),
-            })?;
-            channels = u16::from_le_bytes([fmt[2], fmt[3]]);
-            sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
-            block_align = u16::from_le_bytes([fmt[12], fmt[13]]);
-            fmt_seen = true;
-        } else if &id == b"data" {
-            data_bytes = Some(size);
-        }
-
-        if fmt_seen && data_bytes.is_some() {
-            break;
-        }
-        // Chunks are word-aligned: an odd size is followed by a pad byte.
-        pos = match body_start
-            .checked_add(size)
-            .and_then(|end| end.checked_add(size & 1))
-        {
-            Some(next) => next,
-            None => break,
-        };
-    }
-
-    if !fmt_seen {
-        return Err(IoError::MissingChunk("fmt "));
-    }
-
-    let frames = match data_bytes {
-        Some(bytes) if block_align > 0 => bytes / u64::from(block_align),
-        _ => 0,
-    };
-
-    Ok(AudioInfo {
-        sample_rate,
-        channels,
-        frames,
-    })
-}
-
 /// Length in seconds of `samples` interleaved across `channels` at `sample_rate`.
 fn decoded_seconds(samples: usize, channels: u16, sample_rate: u32) -> f64 {
     if channels == 0 || sample_rate == 0 {
@@ -409,7 +375,7 @@ mod tests {
             .join("fixtures")
             .join("tone-440-3s-mono-44k-noxing.mp3");
 
-        match decode_with_symphonia(&path, Some(1.0)) {
+        match decode_with_symphonia(&path, None, Some(1.0)) {
             Err(IoError::TooLong {
                 seconds,
                 max_seconds,
@@ -424,7 +390,7 @@ mod tests {
         }
 
         // The same file decodes fully without a cap.
-        let wav = decode_with_symphonia(&path, None).expect("uncapped decode");
+        let wav = decode_with_symphonia(&path, None, None).expect("uncapped decode");
         assert!(
             (132_300..=140_000).contains(&wav.frames()),
             "the full three seconds decode, got {} frames",

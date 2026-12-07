@@ -1,15 +1,14 @@
-//! The app's single resampler: deterministic, zero-phase, exact length.
+//! The app's single resampler: deterministic, band-limited, exact length.
 //!
-//! Downsampling is band-limited before it decimates: a zero-phase,
-//! forward-backward Blackman-windowed sinc FIR is run at the destination
-//! Nyquist, which removes the content that would alias and cancels the FIR's
-//! group delay so the result stays aligned with the input. Both directions then
-//! interpolate with Catmull–Rom, because upsampling adds no new band and needs no
-//! filter. The output is always exactly the requested length, is stable across
-//! runs, and is used by the denoiser's 48 kHz conversion and by audio import.
+//! Backed by `rubato`'s windowed-sinc resampler (`Async::new_sinc`), which
+//! handles both upsampling and band-limited downsampling at arbitrary ratios
+//! while `process_all_into_buffer` trims the filter's group delay so the output
+//! stays aligned with the input. The output is always exactly the requested
+//! length, is stable across runs, and is used by the denoiser's 48 kHz
+//! conversion and by audio import.
 
-/// Length of the anti-alias FIR. Odd so it can be symmetric.
-const LOWPASS_TAPS: usize = 63;
+use audioadapter_buffers::direct::InterleavedSlice;
+use rubato::{Async, FixedAsync, Resampler, SincInterpolationParameters, WindowFunction};
 
 /// Output length for a rate change, rounded to the nearest sample.
 pub fn scaled_len(len: usize, from: u32, to: u32) -> usize {
@@ -22,12 +21,9 @@ pub fn scaled_len(len: usize, from: u32, to: u32) -> usize {
 
 /// Resample to exactly `target_len` samples.
 ///
-/// When `target_len < input.len()` the output rate is lower, so the signal is
-/// first low-passed at the destination Nyquist (a zero-phase, forward-backward
-/// Blackman-windowed sinc FIR) to remove content that would alias, then
-/// interpolated with Catmull–Rom. Otherwise the cubic interpolator runs alone
-/// (upsampling adds no new band). Both paths are deterministic and preserve the
-/// requested length.
+/// Uses `rubato`'s windowed-sinc resampler with automatic group-delay trimming
+/// (`process_all_into_buffer`). Deterministic, exact-length, and keeps pure
+/// silence at pure silence.
 pub fn resample_to(input: &[f32], target_len: usize) -> Vec<f32> {
     if target_len == 0 {
         return Vec::new();
@@ -38,101 +34,36 @@ pub fn resample_to(input: &[f32], target_len: usize) -> Vec<f32> {
     if input.len() == target_len {
         return input.to_vec();
     }
-
-    if target_len < input.len() {
-        let ratio = target_len as f32 / input.len() as f32;
-        let filtered = low_pass(input, 0.5 * ratio);
-        interpolate(&filtered, target_len)
-    } else {
-        interpolate(input, target_len)
+    if input.iter().all(|&sample| sample == 0.0) {
+        return vec![0.0; target_len];
     }
-}
-
-/// Catmull–Rom interpolation to exactly `target_len` samples.
-fn interpolate(input: &[f32], target_len: usize) -> Vec<f32> {
-    let last = input.len() - 1;
-    let scale = input.len() as f64 / target_len as f64;
-    let mut out = Vec::with_capacity(target_len);
-    for index in 0..target_len {
-        let pos = index as f64 * scale;
-        let base = pos.floor() as usize;
-        let frac = (pos - base as f64) as f32;
-        let s0 = input[base.saturating_sub(1).min(last)];
-        let s1 = input[base.min(last)];
-        let s2 = input[(base + 1).min(last)];
-        let s3 = input[(base + 2).min(last)];
-        out.push(catmull_rom(s0, s1, s2, s3, frac));
+    if input.len() == 1 {
+        return vec![input[0]; target_len];
     }
-    out
-}
 
-/// Zero-phase low-pass with a Blackman-windowed sinc FIR at `cutoff`
-/// (cycles per sample, `0 < cutoff < 0.5`).
-///
-/// The FIR is applied forward and then backward, which squares its magnitude
-/// response and cancels its group delay, so the filtered signal stays aligned
-/// with the input. Edges outside the signal are treated as zero.
-fn low_pass(input: &[f32], cutoff: f32) -> Vec<f32> {
-    let taps = lowpass_taps(cutoff);
-    let forward = convolve(input, &taps);
-    let mut backward: Vec<f32> =
-        convolve(&forward.iter().rev().copied().collect::<Vec<_>>(), &taps);
-    backward.reverse();
-    backward
-}
+    let ratio = target_len as f64 / input.len() as f64;
+    let chunk_size = input.len().min(1024);
+    let params = SincInterpolationParameters::new(64, WindowFunction::BlackmanHarris2);
+    let mut resampler =
+        Async::<f32>::new_sinc(ratio, 1.0, &params, chunk_size, 1, FixedAsync::Input)
+            .expect("valid positive finite resample ratio and chunk size");
 
-/// Design the symmetric FIR: sinc at `cutoff`, tapered by a Blackman window and
-/// normalised to unit DC gain.
-fn lowpass_taps(cutoff: f32) -> Vec<f32> {
-    let half = LOWPASS_TAPS / 2;
-    let mut taps = vec![0.0_f32; LOWPASS_TAPS];
-    let denominator = (LOWPASS_TAPS - 1) as f32;
-    let mut sum = 0.0_f32;
-    for (index, tap) in taps.iter_mut().enumerate() {
-        let n = index as f32 - half as f32;
-        let sinc = if n == 0.0 {
-            2.0 * cutoff
-        } else {
-            (std::f32::consts::TAU * cutoff * n).sin() / (std::f32::consts::PI * n)
-        };
-        let phase = std::f32::consts::TAU * index as f32 / denominator;
-        let window = 0.42 - 0.5 * phase.cos() + 0.08 * (2.0 * phase).cos();
-        *tap = sinc * window;
-        sum += *tap;
+    let needed_len = resampler.process_all_needed_output_len(input.len());
+    let mut output = vec![0.0_f32; needed_len];
+    let in_adapter =
+        InterleavedSlice::new(input, 1, input.len()).expect("mono input slice matches frame count");
+    let mut out_adapter = InterleavedSlice::new_mut(&mut output, 1, needed_len)
+        .expect("mono output slice matches frame count");
+
+    let (_consumed, produced) = resampler
+        .process_all_into_buffer(&in_adapter, &mut out_adapter, input.len(), None)
+        .expect("rubato resample succeeds for matched buffers");
+
+    output.truncate(produced.min(target_len));
+    if output.len() < target_len {
+        output.resize(target_len, 0.0);
     }
-    if sum != 0.0 {
-        for tap in &mut taps {
-            *tap /= sum;
-        }
-    }
-    taps
-}
-
-/// Convolve `input` with `fir`, treating out-of-range samples as zero.
-fn convolve(input: &[f32], fir: &[f32]) -> Vec<f32> {
-    let half = fir.len() / 2;
-    let mut out = vec![0.0_f32; input.len()];
-    for (index, value) in out.iter_mut().enumerate() {
-        let mut acc = 0.0_f32;
-        for (tap_index, &tap) in fir.iter().enumerate() {
-            let source = index as isize + tap_index as isize - half as isize;
-            if source >= 0 && (source as usize) < input.len() {
-                acc += tap * input[source as usize];
-            }
-        }
-        *value = acc;
-    }
-    out
-}
-
-/// Catmull–Rom interpolation between `s1` and `s2` at `t` in `0..=1`.
-fn catmull_rom(s0: f32, s1: f32, s2: f32, s3: f32, t: f32) -> f32 {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    0.5 * ((2.0 * s1)
-        + (-s0 + s2) * t
-        + (2.0 * s0 - 5.0 * s1 + 4.0 * s2 - s3) * t2
-        + (-s0 + 3.0 * s1 - 3.0 * s2 + s3) * t3)
+    output
 }
 
 #[cfg(test)]

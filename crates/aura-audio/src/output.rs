@@ -45,7 +45,6 @@
 //! rendered take, export and the saved project never see it. v1 switches the
 //! gain instantly with no click-safe ramp, so muting during playback may pop.
 
-use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
@@ -54,6 +53,7 @@ use aura_doc::Project;
 use aura_io::Wav;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize};
+use thiserror::Error;
 
 use crate::player::Player;
 
@@ -107,70 +107,41 @@ fn apply_command(player: &mut Player, command: Command, sample_rate: u32) {
 }
 
 /// Everything that can go wrong opening or running the output device.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum OutputError {
     /// The host reports no default output device.
+    #[error("no audio output device is available")]
     NoDevice,
     /// The device name could not be read.
-    DeviceDescription(cpal::Error),
+    #[error("could not read the output device description: {0}")]
+    DeviceDescription(#[source] cpal::Error),
     /// The device's supported configurations could not be queried.
-    SupportedConfigs(cpal::Error),
+    #[error("could not query the output device's formats: {0}")]
+    SupportedConfigs(#[source] cpal::Error),
     /// No device configuration offers the take's sample rate. Resampling is not
     /// implemented yet, so playback would otherwise run at the wrong speed.
+    #[error(
+        "the output device has no configuration at {requested} Hz \
+         (resampling is not implemented yet)"
+    )]
     NoMatchingSampleRate {
         /// The take's sample rate, in Hz.
         requested: u32,
     },
     /// Configurations exist at the take's rate but none uses a sample format
     /// this backend can write (32-bit float, 16-bit signed or 16-bit unsigned).
+    #[error("the output device has no writable sample format at {requested} Hz")]
     NoSupportedSampleFormat {
         /// The take's sample rate, in Hz.
         requested: u32,
     },
     /// The output stream could not be built.
-    BuildStream(cpal::Error),
+    #[error("could not build the output stream: {0}")]
+    BuildStream(#[source] cpal::Error),
     /// The output stream could not be started.
-    PlayStream(cpal::Error),
-}
-
-impl fmt::Display for OutputError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoDevice => f.write_str("no audio output device is available"),
-            Self::DeviceDescription(error) => {
-                write!(f, "could not read the output device description: {error}")
-            }
-            Self::SupportedConfigs(error) => {
-                write!(f, "could not query the output device's formats: {error}")
-            }
-            Self::NoMatchingSampleRate { requested } => write!(
-                f,
-                "the output device has no configuration at {requested} Hz \
-                 (resampling is not implemented yet)"
-            ),
-            Self::NoSupportedSampleFormat { requested } => write!(
-                f,
-                "the output device has no writable sample format at {requested} Hz"
-            ),
-            Self::BuildStream(error) => write!(f, "could not build the output stream: {error}"),
-            Self::PlayStream(error) => write!(f, "could not start the output stream: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for OutputError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::DeviceDescription(error)
-            | Self::SupportedConfigs(error)
-            | Self::BuildStream(error)
-            | Self::PlayStream(error) => Some(error),
-            Self::NoDevice
-            | Self::NoMatchingSampleRate { .. }
-            | Self::NoSupportedSampleFormat { .. } => None,
-        }
-    }
+    #[error("could not start the output stream: {0}")]
+    PlayStream(#[source] cpal::Error),
 }
 
 /// The configuration negotiated between the take and the device.

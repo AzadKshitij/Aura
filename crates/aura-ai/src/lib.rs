@@ -106,6 +106,7 @@ use std::sync::{Mutex, OnceLock};
 
 use config::BackendSelection;
 use nnnoiseless::DenoiseState;
+use thiserror::Error;
 
 pub use aura_dsp::resample::{resample_to, scaled_len};
 
@@ -157,13 +158,23 @@ pub struct ModelInfo {
 /// returning silence, so the registry can fall back to the next backend and the
 /// caller can show an actionable message. The messages are written for the
 /// person using the app, not for a log file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DenoiseError {
     /// A backend, its tool or its model file is not there.
+    #[error(
+        "no denoise backend is available: {0}. Keep the built-in noise removal \
+         selected (`AURA_DENOISE_BACKEND=embedded`), or install the external tool and \
+         point the matching `AURA_DEEP_FILTER_*` variable at it."
+    )]
     Unavailable(String),
     /// Talking to the tool failed (spawning it, its pipes, its files).
+    #[error(
+        "the denoise tool could not be started: {0}. Check that the executable path \
+         is correct and that you are allowed to run it."
+    )]
     Io(String),
     /// The tool ran and exited unsuccessfully.
+    #[error("{}", format_process_error(*code, stderr))]
     Process {
         /// Exit code, or `None` when the process was ended by a signal.
         code: Option<i32>,
@@ -171,66 +182,43 @@ pub enum DenoiseError {
         stderr: String,
     },
     /// The tool did not finish in the time allowed and was stopped.
+    #[error(
+        "the denoise tool did not finish within {secs} s and was stopped. Try a shorter \
+         take, or choose a faster backend."
+    )]
     Timeout {
         /// The limit that was exceeded, in whole seconds.
         secs: u64,
     },
     /// The tool finished but its audio is unusable (wrong length, NaN, ...).
+    #[error(
+        "the denoise tool returned unusable audio: {0}. Check that it writes 48 kHz \
+         mono `f32` samples, or switch back to the built-in noise removal."
+    )]
     InvalidOutput(String),
     /// The work was abandoned before it finished.
+    #[error("denoising was cancelled before it finished.")]
     Cancelled,
 }
 
-impl std::fmt::Display for DenoiseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unavailable(detail) => write!(
-                f,
-                "no denoise backend is available: {detail}. Keep the built-in noise removal \
-                 selected (`AURA_DENOISE_BACKEND=embedded`), or install the external tool and \
-                 point the matching `AURA_DEEP_FILTER_*` variable at it."
-            ),
-            Self::Io(detail) => write!(
-                f,
-                "the denoise tool could not be started: {detail}. Check that the executable path \
-                 is correct and that you are allowed to run it."
-            ),
-            Self::Process { code, stderr } => {
-                let status = match code {
-                    Some(code) => format!("exited with code {code}"),
-                    None => "was ended by a signal".to_string(),
-                };
-                let stderr = stderr.trim();
-                if stderr.is_empty() {
-                    write!(
-                        f,
-                        "the denoise tool {status}. Its command line is likely wrong; check the \
-                         model file it was given."
-                    )
-                } else {
-                    write!(
-                        f,
-                        "the denoise tool {status}; it reported: {stderr}. Fix the reported \
-                         problem or switch back to the built-in noise removal."
-                    )
-                }
-            }
-            Self::Timeout { secs } => write!(
-                f,
-                "the denoise tool did not finish within {secs} s and was stopped. Try a shorter \
-                 take, or choose a faster backend."
-            ),
-            Self::InvalidOutput(detail) => write!(
-                f,
-                "the denoise tool returned unusable audio: {detail}. Check that it writes 48 kHz \
-                 mono `f32` samples, or switch back to the built-in noise removal."
-            ),
-            Self::Cancelled => write!(f, "denoising was cancelled before it finished."),
-        }
+fn format_process_error(code: Option<i32>, stderr: &str) -> String {
+    let status = match code {
+        Some(code) => format!("exited with code {code}"),
+        None => "was ended by a signal".to_string(),
+    };
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        format!(
+            "the denoise tool {status}. Its command line is likely wrong; check the \
+             model file it was given."
+        )
+    } else {
+        format!(
+            "the denoise tool {status}; it reported: {stderr}. Fix the reported \
+             problem or switch back to the built-in noise removal."
+        )
     }
 }
-
-impl std::error::Error for DenoiseError {}
 
 /// One denoise model implementation (D-19).
 ///

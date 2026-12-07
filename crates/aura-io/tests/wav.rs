@@ -227,7 +227,7 @@ fn skips_unknown_chunks_before_data() {
     file.put(&riff(&[
         chunk(b"JUNK", &[0u8; 10]),
         chunk(b"fmt ", &fmt_body(0x0001, 1, 48_000, 16)),
-        chunk(b"LIST", b"INFOodd"), // odd size: followed by a pad byte
+        chunk(b"XTRA", b"oddsize"), // odd size: followed by a pad byte
         chunk(b"fact", &4u32.to_le_bytes()),
         chunk(b"data", &stored.to_le_bytes()),
     ]));
@@ -280,17 +280,29 @@ fn rejects_empty_data_chunk() {
     assert!(matches!(read_wav(file.path()), Err(IoError::EmptyAudio)));
 }
 
-/// The 44-byte placeholder or finalized header, read straight from disk.
+/// The RIFF and `data` chunk sizes read straight from disk (works for both
+/// 44-byte `PCMWAVEFORMAT` and 68-byte `WAVEFORMATEXTENSIBLE` headers).
 fn header_sizes(path: &Path) -> (u32, u32) {
     let bytes = std::fs::read(path).expect("read header");
     assert!(bytes.len() >= 44, "file has a full header");
     assert_eq!(&bytes[0..4], b"RIFF");
     assert_eq!(&bytes[8..12], b"WAVE");
-    assert_eq!(&bytes[36..40], b"data");
-    (
-        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-        u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
-    )
+    let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let mut pos = 12;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]);
+        if id == b"data" {
+            return (riff_size, size);
+        }
+        pos += 8 + size as usize + (size as usize & 1);
+    }
+    panic!("WAV header has no data chunk");
 }
 
 #[test]
@@ -413,9 +425,11 @@ fn drop_without_finish_leaves_a_readable_file() {
         // No finish: Drop must patch the sizes and not panic.
     }
 
+    let (riff_size, data_size) = header_sizes(file.path());
+    let file_len = std::fs::metadata(file.path()).expect("metadata").len() as u32;
     assert_eq!(
-        header_sizes(file.path()),
-        (36 + 16, 16),
+        (riff_size, data_size),
+        (file_len - 8, 16),
         "dropped writer patches the real sizes"
     );
     let wav = read_wav(file.path()).expect("dropped file is readable");

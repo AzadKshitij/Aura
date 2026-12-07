@@ -154,7 +154,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ("Shift+F", "Fade out"),
             ("Delete / Backspace", "Ripple delete / silence"),
             ("Ctrl+E", "Export audio"),
-            ("+ / − / 0 / Shift+Z", "Zoom in / out / fit / to selection"),
+            ("+ / - / 0 / Shift+Z", "Zoom in / out / fit / to selection"),
             ("?", "Keyboard shortcuts"),
         ],
     },

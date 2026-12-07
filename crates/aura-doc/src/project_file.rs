@@ -57,8 +57,6 @@
 //! and the edit list still applies to it; a content hash is deliberately out of
 //! scope for v1.
 
-use std::error::Error;
-use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -66,6 +64,7 @@ use std::path::{Path, PathBuf};
 use aura_dsp::{CleanupSettings, DeEssSettings, DeHumSettings, HumTarget};
 use aura_io::{IoError, read_wav};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::{Edit, Project, Range};
 
@@ -76,22 +75,26 @@ pub const FORMAT_ID: &str = "aura.project";
 pub const FORMAT_VERSION: u32 = 1;
 
 /// Everything that can go wrong saving or loading a project file.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum ProjectError {
     /// The file could not be read or written, or the source WAV could not be
     /// read. WAV and file-system failures reuse [`aura_io::IoError`].
-    Io(IoError),
+    #[error("project i/o error: {0}")]
+    Io(#[from] IoError),
     /// The file is not valid JSON (syntax error or truncated input).
+    #[error("project file is not valid JSON: {message}")]
     InvalidJson {
         /// Parser message.
         message: String,
     },
     /// The JSON is well formed but does not match the project schema.
+    #[error("project file does not match the schema: {message}")]
     Schema {
         /// Parser message, including the offending field.
         message: String,
     },
     /// The file's schema version is not the one this build understands.
+    #[error("{}", format_unsupported_version(*found, *supported))]
     UnsupportedVersion {
         /// Version recorded in the file.
         found: u32,
@@ -99,6 +102,7 @@ pub enum ProjectError {
         supported: u32,
     },
     /// The WAV on disk no longer matches what the project file records.
+    #[error("source {field} mismatch: project records {recorded}, WAV has {actual}")]
     SourceMismatch {
         /// Which recorded value differs (`sample_rate`, `channels`, `frames`).
         field: &'static str,
@@ -108,84 +112,41 @@ pub enum ProjectError {
         actual: u64,
     },
     /// An edit parameter is not a finite number and cannot be saved as JSON.
+    #[error("edit parameter {field} is not a finite number")]
     NonFinite {
         /// Human-readable name of the parameter.
         field: &'static str,
     },
     /// The destination file exists but cannot be replaced: it is read-only, or
     /// another program has it open.
+    #[error(
+        "cannot replace {}: it is read-only or in use; close it or fix its \
+         permissions and try again",
+        path.display()
+    )]
     CannotReplace {
         /// The project file that could not be replaced.
         path: PathBuf,
-        /// The OS error behind the failure, kept for [`Error::source`].
+        /// The OS error behind the failure, kept for [`std::error::Error::source`].
+        #[source]
         source: io::Error,
     },
     /// The source path is not valid UTF-8 and cannot be stored in the file.
+    #[error("the source path is not valid UTF-8 and cannot be stored")]
     NonUtf8Path,
 }
 
-impl fmt::Display for ProjectError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ProjectError::Io(err) => write!(f, "project i/o error: {err}"),
-            ProjectError::InvalidJson { message } => {
-                write!(f, "project file is not valid JSON: {message}")
-            }
-            ProjectError::Schema { message } => {
-                write!(f, "project file does not match the schema: {message}")
-            }
-            ProjectError::UnsupportedVersion { found, supported } => {
-                if *found > *supported {
-                    write!(
-                        f,
-                        "project file version {found} is newer than this build supports \
-                         (version {supported}); update Aura to open it"
-                    )
-                } else {
-                    write!(
-                        f,
-                        "project file version {found} is not supported \
-                         (this build writes version {supported})"
-                    )
-                }
-            }
-            ProjectError::SourceMismatch {
-                field,
-                recorded,
-                actual,
-            } => write!(
-                f,
-                "source {field} mismatch: project records {recorded}, WAV has {actual}"
-            ),
-            ProjectError::NonFinite { field } => {
-                write!(f, "edit parameter {field} is not a finite number")
-            }
-            ProjectError::CannotReplace { path, .. } => write!(
-                f,
-                "cannot replace {}: it is read-only or in use; close it or fix its \
-                 permissions and try again",
-                path.display()
-            ),
-            ProjectError::NonUtf8Path => {
-                write!(f, "the source path is not valid UTF-8 and cannot be stored")
-            }
-        }
-    }
-}
-
-impl Error for ProjectError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            ProjectError::Io(err) => Some(err),
-            ProjectError::CannotReplace { source, .. } => Some(source),
-            _ => None,
-        }
-    }
-}
-
-impl From<IoError> for ProjectError {
-    fn from(err: IoError) -> Self {
-        ProjectError::Io(err)
+fn format_unsupported_version(found: u32, supported: u32) -> String {
+    if found > supported {
+        format!(
+            "project file version {found} is newer than this build supports \
+             (version {supported}); update Aura to open it"
+        )
+    } else {
+        format!(
+            "project file version {found} is not supported \
+             (this build writes version {supported})"
+        )
     }
 }
 
@@ -695,6 +656,7 @@ mod tests {
     use crate::Project;
     use aura_dsp::{CleanupSettings, DeEssSettings, DeHumSettings, HumTarget};
     use aura_io::{Wav, WavFormat, write_wav};
+    use std::error::Error;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};

@@ -11,3 +11,4 @@ aura-dsp = { path = "../aura-dsp" }
 aura-io = { path = "../aura-io" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+thiserror = { workspace = true }

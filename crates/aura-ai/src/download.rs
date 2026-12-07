@@ -47,7 +47,6 @@
 //! bounded incrementally, chunk by chunk, and [`DownloadError::TooLarge`] stops
 //! the transfer as soon as the bound is crossed.
 
-use std::cmp;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -55,6 +54,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+use thiserror::Error;
 use ureq::tls::TlsConfig;
 
 /// How long a whole download may take before it fails.
@@ -94,29 +95,63 @@ pub struct Progress {
 ///
 /// Every variant leaves no destination and no `.part` file behind, so a caller
 /// can report the failure and offer a retry without cleaning anything up.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DownloadError {
     /// The URL does not parse as `scheme://host/path`.
+    #[error(
+        "the model download address is not valid: {0}. Use a full \
+         `https://host/path` address."
+    )]
     InvalidUrl(String),
     /// The URL names a scheme other than `http` or `https`.
+    #[error(
+        "this build cannot fetch `{0}://` addresses: only `https://` (and plain \
+         `http://` on this machine) is supported. Use an `https://` address for the model."
+    )]
     UnsupportedScheme(String),
     /// The URL would fetch a model in the clear from a host that is not this
     /// machine; `https` is required there.
+    #[error(
+        "`{0}` would download the model over plain `http://` from another machine, \
+         where it could be replaced in transit. Plain `http://` is allowed only for \
+         loopback addresses (127.0.0.1, localhost, [::1]); use an `https://` address."
+    )]
     InsecureUrl(String),
     /// The server could not be reached.
+    #[error(
+        "the model server could not be reached: {0}. Check the address and the \
+         network connection."
+    )]
     Connect(String),
     /// The encrypted connection was refused or its certificate did not verify.
+    #[error(
+        "the encrypted connection to the model server failed: {0}. The server's \
+         certificate could not be verified; check the address and this computer's clock."
+    )]
     Tls(String),
     /// The server answered with something other than 200.
+    #[error(
+        "the model server answered with HTTP {0}. The model may have moved; check its \
+         address."
+    )]
     HttpStatus(u16),
     /// Reading, writing or parsing the transfer failed.
+    #[error("the model download failed while reading or writing: {0}.")]
     Io(String),
     /// The body exceeds the size the caller allowed.
+    #[error(
+        "the model is larger than the {limit} bytes allowed. Raise the limit or choose a \
+         smaller model."
+    )]
     TooLarge {
         /// The limit that would be exceeded, in bytes.
         limit: u64,
     },
     /// The body ended before the announced `Content-Length`.
+    #[error(
+        "the model download ended early: the server announced {expected} bytes and sent \
+         {got}. Try again, or download the model from another mirror."
+    )]
     Truncated {
         /// Length the server announced.
         expected: u64,
@@ -124,70 +159,15 @@ pub enum DownloadError {
         got: u64,
     },
     /// The body does not hash to the expected SHA-256.
+    #[error(
+        "the downloaded model does not match its checksum, so it was discarded. The file \
+         on the server may be damaged or replaced; do not use it."
+    )]
     ChecksumMismatch,
     /// The caller's [`AtomicBool`] was set before the transfer finished.
+    #[error("the model download was cancelled before it finished.")]
     Cancelled,
 }
-
-impl std::fmt::Display for DownloadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidUrl(detail) => write!(
-                f,
-                "the model download address is not valid: {detail}. Use a full \
-                 `https://host/path` address."
-            ),
-            Self::UnsupportedScheme(scheme) => write!(
-                f,
-                "this build cannot fetch `{scheme}://` addresses: only `https://` (and plain \
-                 `http://` on this machine) is supported. Use an `https://` address for the model."
-            ),
-            Self::InsecureUrl(url) => write!(
-                f,
-                "`{url}` would download the model over plain `http://` from another machine, \
-                 where it could be replaced in transit. Plain `http://` is allowed only for \
-                 loopback addresses (127.0.0.1, localhost, [::1]); use an `https://` address."
-            ),
-            Self::Connect(detail) => write!(
-                f,
-                "the model server could not be reached: {detail}. Check the address and the \
-                 network connection."
-            ),
-            Self::Tls(detail) => write!(
-                f,
-                "the encrypted connection to the model server failed: {detail}. The server's \
-                 certificate could not be verified; check the address and this computer's clock."
-            ),
-            Self::HttpStatus(code) => write!(
-                f,
-                "the model server answered with HTTP {code}. The model may have moved; check its \
-                 address."
-            ),
-            Self::Io(detail) => write!(
-                f,
-                "the model download failed while reading or writing: {detail}."
-            ),
-            Self::TooLarge { limit } => write!(
-                f,
-                "the model is larger than the {limit} bytes allowed. Raise the limit or choose a \
-                 smaller model."
-            ),
-            Self::Truncated { expected, got } => write!(
-                f,
-                "the model download ended early: the server announced {expected} bytes and sent \
-                 {got}. Try again, or download the model from another mirror."
-            ),
-            Self::ChecksumMismatch => write!(
-                f,
-                "the downloaded model does not match its checksum, so it was discarded. The file \
-                 on the server may be damaged or replaced; do not use it."
-            ),
-            Self::Cancelled => write!(f, "the model download was cancelled before it finished."),
-        }
-    }
-}
-
-impl std::error::Error for DownloadError {}
 
 /// Performs one download at a time; cheap to build and to reuse.
 ///
@@ -307,7 +287,7 @@ impl Downloader {
 
         sink.file.flush().map_err(io_error)?;
         sink.file.sync_all().map_err(io_error)?;
-        let digest = sink.hasher.finish();
+        let digest: [u8; 32] = sink.hasher.finalize().into();
 
         if let Some(expected) = spec.sha256
             && digest != expected
@@ -562,240 +542,19 @@ fn io_error(error: std::io::Error) -> DownloadError {
 /// This is the digest [`DownloadSpec::sha256`] compares against, so a caller can
 /// check a file it already trusts and store the result.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut sha = Sha256::new();
-    sha.update(bytes);
-    to_hex(&sha.finish())
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    to_hex(&digest)
 }
 
 /// Render a digest as lowercase hex, the same shape [`sha256_hex`] returns.
 pub(crate) fn to_hex(digest: &[u8; 32]) -> String {
-    digest
-        .iter()
-        .fold(String::with_capacity(64), |mut text, byte| {
-            text.push_str(&format!("{byte:02x}"));
-            text
-        })
-}
-
-/// A minimal, dependency-free SHA-256 (FIPS 180-4).
-#[derive(Debug, Clone)]
-struct Sha256 {
-    state: [u32; 8],
-    buffer: [u8; 64],
-    buffered: usize,
-    length: u64,
-}
-
-impl Sha256 {
-    /// The initial hash state.
-    fn new() -> Self {
-        Self {
-            state: [
-                0x6a09_e667,
-                0xbb67_ae85,
-                0x3c6e_f372,
-                0xa54f_f53a,
-                0x510e_527f,
-                0x9b05_688c,
-                0x1f83_d9ab,
-                0x5be0_cd19,
-            ],
-            buffer: [0; 64],
-            buffered: 0,
-            length: 0,
-        }
-    }
-
-    /// Feed `data` into the hash.
-    fn update(&mut self, data: &[u8]) {
-        self.length = self.length.wrapping_add(data.len() as u64);
-        let mut data = data;
-
-        if self.buffered > 0 {
-            let want = cmp::min(64 - self.buffered, data.len());
-            self.buffer[self.buffered..self.buffered + want].copy_from_slice(&data[..want]);
-            self.buffered += want;
-            data = &data[want..];
-            if self.buffered == 64 {
-                let block = self.buffer;
-                compress(&mut self.state, &block);
-                self.buffered = 0;
-            }
-        }
-
-        let (blocks, rest) = data.as_chunks::<64>();
-        for block in blocks {
-            compress(&mut self.state, block);
-        }
-
-        if !rest.is_empty() {
-            self.buffer[..rest.len()].copy_from_slice(rest);
-            self.buffered = rest.len();
-        }
-    }
-
-    /// Pad and finish, returning the 32-byte digest.
-    fn finish(mut self) -> [u8; 32] {
-        let bit_length = self.length.wrapping_mul(8);
-        let mut padding = Vec::with_capacity(72);
-        padding.push(0x80_u8);
-        let remainder = (self.length.wrapping_add(1)) % 64;
-        let zeros = if remainder <= 56 {
-            56 - remainder
-        } else {
-            64 + 56 - remainder
-        };
-        padding.extend_from_slice(&vec![0_u8; zeros as usize]);
-        padding.extend_from_slice(&bit_length.to_be_bytes());
-        // `update` would count the padding as data; append it raw instead.
-        let mut data = padding;
-        let mut buffered = self.buffered;
-        while !data.is_empty() {
-            let want = cmp::min(64 - buffered, data.len());
-            self.buffer[buffered..buffered + want].copy_from_slice(&data[..want]);
-            buffered += want;
-            data.drain(..want);
-            if buffered == 64 {
-                let block = self.buffer;
-                compress(&mut self.state, &block);
-                buffered = 0;
-            }
-        }
-
-        let mut digest = [0_u8; 32];
-        for (slot, word) in digest
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(self.state.iter())
-        {
-            *slot = word.to_be_bytes();
-        }
-        digest
-    }
-}
-
-/// The SHA-256 round constants.
-const K: [u32; 64] = [
-    0x428a_2f98,
-    0x7137_4491,
-    0xb5c0_fbcf,
-    0xe9b5_dba5,
-    0x3956_c25b,
-    0x59f1_11f1,
-    0x923f_82a4,
-    0xab1c_5ed5,
-    0xd807_aa98,
-    0x1283_5b01,
-    0x2431_85be,
-    0x550c_7dc3,
-    0x72be_5d74,
-    0x80de_b1fe,
-    0x9bdc_06a7,
-    0xc19b_f174,
-    0xe49b_69c1,
-    0xefbe_4786,
-    0x0fc1_9dc6,
-    0x240c_a1cc,
-    0x2de9_2c6f,
-    0x4a74_84aa,
-    0x5cb0_a9dc,
-    0x76f9_88da,
-    0x983e_5152,
-    0xa831_c66d,
-    0xb003_27c8,
-    0xbf59_7fc7,
-    0xc6e0_0bf3,
-    0xd5a7_9147,
-    0x06ca_6351,
-    0x1429_2967,
-    0x27b7_0a85,
-    0x2e1b_2138,
-    0x4d2c_6dfc,
-    0x5338_0d13,
-    0x650a_7354,
-    0x766a_0abb,
-    0x81c2_c92e,
-    0x9272_2c85,
-    0xa2bf_e8a1,
-    0xa81a_664b,
-    0xc24b_8b70,
-    0xc76c_51a3,
-    0xd192_e819,
-    0xd699_0624,
-    0xf40e_3585,
-    0x106a_a070,
-    0x19a4_c116,
-    0x1e37_6c08,
-    0x2748_774c,
-    0x34b0_bcb5,
-    0x391c_0cb3,
-    0x4ed8_aa4a,
-    0x5b9c_ca4f,
-    0x682e_6ff3,
-    0x748f_82ee,
-    0x78a5_636f,
-    0x84c8_7814,
-    0x8cc7_0208,
-    0x90be_fffa,
-    0xa450_6ceb,
-    0xbef9_a3f7,
-    0xc671_78f2,
-];
-
-/// The SHA-256 compression function over one 64-byte block.
-fn compress(state: &mut [u32; 8], block: &[u8]) {
-    let mut w = [0_u32; 64];
-    for (index, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
-        w[index] = u32::from_be_bytes(*chunk);
-    }
-    for index in 16..64 {
-        let s0 =
-            w[index - 15].rotate_right(7) ^ w[index - 15].rotate_right(18) ^ (w[index - 15] >> 3);
-        let s1 =
-            w[index - 2].rotate_right(17) ^ w[index - 2].rotate_right(19) ^ (w[index - 2] >> 10);
-        w[index] = w[index - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[index - 7])
-            .wrapping_add(s1);
-    }
-
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for index in 0..64 {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
-        let temp1 = h
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(K[index])
-            .wrapping_add(w[index]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = s0.wrapping_add(maj);
-
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(temp1);
-        d = c;
-        c = b;
-        b = a;
-        a = temp1.wrapping_add(temp2);
-    }
-
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
-    state[5] = state[5].wrapping_add(f);
-    state[6] = state[6].wrapping_add(g);
-    state[7] = state[7].wrapping_add(h);
+    hex::encode(digest)
 }
 
 #[cfg(test)]
 mod tests {
     use super::sha256_hex;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn sha256_matches_the_known_answer_vectors() {
@@ -833,11 +592,12 @@ mod tests {
         // Feeding the same bytes in different slice sizes must give one digest.
         let data = b"the quick brown fox jumps over the lazy dog";
         let whole = sha256_hex(data);
-        let mut split = super::Sha256::new();
+        let mut split = Sha256::new();
         for part in data.chunks(7) {
             split.update(part);
         }
-        let chunked = super::to_hex(&split.finish());
+        let digest: [u8; 32] = split.finalize().into();
+        let chunked = super::to_hex(&digest);
         assert_eq!(
             whole, chunked,
             "chunked feeding matches the one-shot digest"

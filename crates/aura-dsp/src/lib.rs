@@ -41,7 +41,6 @@
 mod biquad;
 mod deess;
 mod dehum;
-mod fft;
 mod noise;
 pub mod resample;
 mod util;

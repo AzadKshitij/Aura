@@ -18,20 +18,17 @@
 //!
 //! # Threading, allocation and drops
 //!
-//! The callback downmixes straight into a shared ring behind a
-//! `Mutex`. It only ever calls `try_lock`, allocates nothing (the ring, the
-//! pending-sample buffer and the meter are allocated before the stream starts)
-//! and cannot panic. When the UI is draining the ring at that moment
-//! (`WouldBlock`), the callback drops that device buffer instead of blocking
-//! the audio thread; a poisoned lock is recovered rather than muting capture.
-//! Every frame that never reaches the ring is counted by
-//! [`Recorder::dropped_frames`], and frames still withheld because a callback
-//! ended mid-frame are kept and completed by the next callback.
+//! The callback downmixes straight into a wait-free SPSC ring buffer (`rtrb`).
+//! It takes no lock, allocates nothing (the ring, the pending-sample buffer and
+//! the meter are allocated before the stream starts) and cannot panic. Every
+//! frame that never reaches the ring is counted by [`Recorder::dropped_frames`],
+//! and frames still withheld because a callback ended mid-frame are kept and
+//! completed by the next callback.
 //!
-//! [`Recorder::poll`] copies the ring into a scratch buffer allocated once at
-//! construction, releases the lock, and only then calls the caller's sink. A
-//! slow sink therefore delays polling, not capture: it cannot make the
-//! callback's `try_lock` fail.
+//! [`Recorder::poll`] copies available samples out of the consumer half into a
+//! scratch buffer allocated once at construction and passes that contiguous
+//! slice to the caller's sink. A slow sink delays polling without blocking
+//! capture.
 //!
 //! The ring holds ten seconds of mono audio. If the UI stops polling for
 //! longer than that, new frames are refused and counted as dropped rather than
@@ -49,21 +46,20 @@
 #![forbid(unsafe_code)]
 
 mod meter;
-mod ring;
 
-use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     BufferSize, FromSample, Sample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig,
 };
+use rtrb::{Consumer, Producer, RingBuffer};
+use thiserror::Error;
 
 pub use crate::meter::Level;
 use crate::meter::Meter;
-use crate::ring::FrameRing;
 
 /// Seconds of mono audio the shared ring holds while the UI does not poll.
 const RING_SECONDS: usize = 10;
@@ -72,72 +68,41 @@ const RING_SECONDS: usize = 10;
 const STREAM_TIMEOUT: Duration = Duration::from_millis(1_000);
 
 /// Everything that can go wrong opening, running or stopping the input device.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RecordError {
     /// The host reports no default input device.
+    #[error("no audio input device is available")]
     NoInputDevice,
     /// The device name could not be read.
-    DeviceDescription(cpal::Error),
+    #[error("could not read the input device description: {0}")]
+    DeviceDescription(#[source] cpal::Error),
     /// The device's default input configuration could not be queried.
-    DefaultConfig(cpal::Error),
+    #[error("could not query the input device's default format: {0}")]
+    DefaultConfig(#[source] cpal::Error),
     /// The device's supported input configurations could not be queried.
-    SupportedConfigs(cpal::Error),
+    #[error("could not query the input device's formats: {0}")]
+    SupportedConfigs(#[source] cpal::Error),
     /// The device offers no configuration this backend can capture, either
     /// because the sample format is not wired up or because the channel count
     /// is unusable.
+    #[error(
+        "the input device has no configuration this backend can capture \
+         (device format: {sample_format})"
+    )]
     UnsupportedFormat {
         /// The input format the device reported as its default.
         sample_format: SampleFormat,
     },
     /// The input stream could not be built.
-    BuildStream(cpal::Error),
+    #[error("could not build the input stream: {0}")]
+    BuildStream(#[source] cpal::Error),
     /// The input stream could not be started.
-    StartStream(cpal::Error),
+    #[error("could not start the input stream: {0}")]
+    StartStream(#[source] cpal::Error),
     /// The input stream could not be stopped.
-    StopStream(cpal::Error),
-}
-
-impl fmt::Display for RecordError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoInputDevice => f.write_str("no audio input device is available"),
-            Self::DeviceDescription(error) => {
-                write!(f, "could not read the input device description: {error}")
-            }
-            Self::DefaultConfig(error) => {
-                write!(
-                    f,
-                    "could not query the input device's default format: {error}"
-                )
-            }
-            Self::SupportedConfigs(error) => {
-                write!(f, "could not query the input device's formats: {error}")
-            }
-            Self::UnsupportedFormat { sample_format } => write!(
-                f,
-                "the input device has no configuration this backend can capture \
-                 (device format: {sample_format})"
-            ),
-            Self::BuildStream(error) => write!(f, "could not build the input stream: {error}"),
-            Self::StartStream(error) => write!(f, "could not start the input stream: {error}"),
-            Self::StopStream(error) => write!(f, "could not stop the input stream: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for RecordError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::DeviceDescription(error)
-            | Self::DefaultConfig(error)
-            | Self::SupportedConfigs(error)
-            | Self::BuildStream(error)
-            | Self::StartStream(error)
-            | Self::StopStream(error) => Some(error),
-            Self::NoInputDevice | Self::UnsupportedFormat { .. } => None,
-        }
-    }
+    #[error("could not stop the input stream: {0}")]
+    StopStream(#[source] cpal::Error),
 }
 
 /// A supported range in the form configuration selection works on.
@@ -247,22 +212,19 @@ fn negotiate(
 
 /// State shared between the capture callback and the [`Recorder`] handle.
 struct Shared {
-    /// Mono frames the UI has not drained yet.
-    ring: Mutex<FrameRing>,
     /// Peak/RMS published by the callback.
     meter: Meter,
     /// Mono frames the device delivered, including frames later dropped.
     captured_frames: AtomicU64,
-    /// Frames that never reached the ring (busy lock or full ring).
+    /// Frames that never reached the ring (ring full).
     dropped_frames: AtomicU64,
     /// Whether the stream is playing.
     running: AtomicBool,
 }
 
 impl Shared {
-    fn new(capacity: usize) -> Self {
+    fn new() -> Self {
         Self {
-            ring: Mutex::new(FrameRing::new(capacity)),
             meter: Meter::new(),
             captured_frames: AtomicU64::new(0),
             dropped_frames: AtomicU64::new(0),
@@ -296,7 +258,7 @@ impl BlockStats {
     }
 
     /// Downmix one frame, record its level and append its mono average.
-    fn push_frame<T: Sample>(&mut self, frame: &[T], ring: &mut FrameRing)
+    fn push_frame<T: Sample>(&mut self, frame: &[T], producer: &mut Producer<f32>)
     where
         f32: FromSample<T>,
     {
@@ -310,7 +272,7 @@ impl BlockStats {
         let mono = sum / frame.len() as f32;
         self.peak = self.peak.max(mono.abs());
         self.sum_squares += f64::from(mono) * f64::from(mono);
-        if ring.push(mono) {
+        if producer.push(mono).is_ok() {
             self.frames += 1;
         } else {
             self.dropped += 1;
@@ -331,17 +293,17 @@ impl BlockStats {
     }
 }
 
-/// Downmix `data` (interleaved, `channels` samples per frame) into `ring`.
+/// Downmix `data` (interleaved, `channels` samples per frame) into `producer`.
 ///
 /// `pending` must have capacity for `channels` samples: it carries the tail of
 /// a frame that ended in a previous callback, so nothing is lost when the
-/// device divides a frame across two buffers. Both `pending` and `ring` are
+/// device divides a frame across two buffers. Both `pending` and the ring are
 /// allocated by the caller, so this never allocates.
 fn downmix_into<T>(
     data: &[T],
     channels: usize,
     pending: &mut Vec<f32>,
-    ring: &mut FrameRing,
+    producer: &mut Producer<f32>,
 ) -> BlockStats
 where
     T: Sample,
@@ -362,7 +324,7 @@ where
         if pending.len() < channels {
             return stats;
         }
-        stats.push_frame::<f32>(pending.as_slice(), ring);
+        stats.push_frame::<f32>(pending.as_slice(), producer);
         pending.clear();
     }
 
@@ -370,7 +332,7 @@ where
     let usable = rest.len() / channels * channels;
     let mut offset = 0;
     while offset < usable {
-        stats.push_frame(&rest[offset..offset + channels], ring);
+        stats.push_frame(&rest[offset..offset + channels], producer);
         offset += channels;
     }
     for &sample in &rest[usable..] {
@@ -380,14 +342,15 @@ where
     stats
 }
 
-/// The device callback: downmix one buffer and publish it to the shared state.
-///
-/// Real-time rules: the ring lock is only tried, never waited on, and the only
-/// moment a frame is lost is a busy lock (`WouldBlock`) or a full ring. Both
-/// are counted in `dropped_frames`, and `pending` is cleared on a busy lock
-/// because an incomplete frame can no longer be completed.
-fn capture_block<T>(shared: &Shared, data: &[T], channels: usize, pending: &mut Vec<f32>)
-where
+/// The device callback: downmix one buffer and publish it to the ring and
+/// shared counters. Lock-free and allocation-free.
+fn capture_block<T>(
+    shared: &Shared,
+    producer: &mut Producer<f32>,
+    data: &[T],
+    channels: usize,
+    pending: &mut Vec<f32>,
+) where
     T: Sample,
     f32: FromSample<T>,
 {
@@ -395,26 +358,7 @@ where
         return;
     }
 
-    let produced = (pending.len() + data.len()) / channels;
-
-    let mut ring = match shared.ring.try_lock() {
-        Ok(guard) => guard,
-        // A panic elsewhere poisoned the lock; keep capturing instead of
-        // silencing the microphone for the rest of the session.
-        Err(TryLockError::Poisoned(poison)) => poison.into_inner(),
-        Err(TryLockError::WouldBlock) => {
-            // The UI holds the ring while draining. Dropping this buffer is
-            // cheaper than blocking the audio thread; the incomplete frame
-            // from the previous block dies with it.
-            pending.clear();
-            let dropped = produced as u64;
-            shared.captured_frames.fetch_add(dropped, Ordering::Relaxed);
-            shared.dropped_frames.fetch_add(dropped, Ordering::Relaxed);
-            return;
-        }
-    };
-
-    let stats = downmix_into(data, channels, pending, &mut ring);
+    let stats = downmix_into(data, channels, pending, producer);
     let produced = stats.frames + stats.dropped;
     shared
         .captured_frames
@@ -427,33 +371,43 @@ where
     }
 }
 
-/// Lock a mutex, recovering the guard if a panic poisoned it.
-fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
-}
-
 /// Copy everything captured since the last call into `scratch` and hand it to
-/// `sink` **after** the ring lock is released.
+/// `sink`.
 ///
 /// `scratch` is the recorder's preallocated buffer, so the copy allocates
-/// nothing. Keeping `sink` outside the lock means a slow sink can only delay
-/// polling; it cannot make the capture callback's `try_lock` fail.
-fn drain_shared(shared: &Shared, scratch: &mut [f32], sink: &mut impl FnMut(&[f32])) -> usize {
-    let copied = lock_recover(&shared.ring).drain_into(scratch);
-    if copied > 0 {
-        sink(&scratch[..copied]);
+/// nothing. Because the ring is wait-free SPSC, draining and running `sink`
+/// never blocks capture.
+fn drain_consumer(
+    consumer: &mut Consumer<f32>,
+    scratch: &mut [f32],
+    sink: &mut impl FnMut(&[f32]),
+) -> usize {
+    let available = consumer.slots().min(scratch.len());
+    if available == 0 {
+        return 0;
     }
-    copied
+    let Ok(chunk) = consumer.read_chunk(available) else {
+        return 0;
+    };
+    let (first, second) = chunk.as_slices();
+    let first_len = first.len();
+    let total = first_len + second.len();
+    scratch[..first_len].copy_from_slice(first);
+    scratch[first_len..total].copy_from_slice(second);
+    chunk.commit_all();
+    sink(&scratch[..total]);
+    total
 }
 
-/// Build a cpal input stream that feeds `shared`.
+/// Build a cpal input stream that feeds `producer` and `shared`.
 ///
 /// The callback allocates nothing: `pending` is allocated here, once, with room
-/// for a whole frame, and the ring lives in `shared`.
+/// for a whole frame, and the ring is preallocated before the stream starts.
 fn build_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
     shared: Arc<Shared>,
+    mut producer: Producer<f32>,
     channels: usize,
 ) -> Result<cpal::Stream, RecordError>
 where
@@ -473,7 +427,7 @@ where
         .build_input_stream::<T, _, _>(
             config,
             move |data: &[T], _: &cpal::InputCallbackInfo| {
-                capture_block(&shared, data, channels, &mut pending);
+                capture_block(&shared, &mut producer, data, channels, &mut pending);
             },
             error_callback,
             Some(STREAM_TIMEOUT),
@@ -490,6 +444,7 @@ where
 pub struct Recorder {
     stream: cpal::Stream,
     shared: Arc<Shared>,
+    consumer: Consumer<f32>,
     /// Preallocated drain buffer, at least as large as the ring.
     scratch: Vec<f32>,
     device_name: String,
@@ -535,7 +490,8 @@ impl Recorder {
         let capacity = (negotiated.sample_rate as usize)
             .saturating_mul(RING_SECONDS)
             .max(1);
-        let shared = Arc::new(Shared::new(capacity));
+        let (producer, consumer) = RingBuffer::<f32>::new(capacity);
+        let shared = Arc::new(Shared::new());
         let scratch = vec![0.0; capacity];
         let config = StreamConfig {
             channels: negotiated.channels,
@@ -545,16 +501,16 @@ impl Recorder {
 
         let stream = match negotiated.sample_format {
             SampleFormat::F32 => {
-                build_stream::<f32>(&device, config, Arc::clone(&shared), channels)?
+                build_stream::<f32>(&device, config, Arc::clone(&shared), producer, channels)?
             }
             SampleFormat::I16 => {
-                build_stream::<i16>(&device, config, Arc::clone(&shared), channels)?
+                build_stream::<i16>(&device, config, Arc::clone(&shared), producer, channels)?
             }
             SampleFormat::I32 => {
-                build_stream::<i32>(&device, config, Arc::clone(&shared), channels)?
+                build_stream::<i32>(&device, config, Arc::clone(&shared), producer, channels)?
             }
             SampleFormat::U16 => {
-                build_stream::<u16>(&device, config, Arc::clone(&shared), channels)?
+                build_stream::<u16>(&device, config, Arc::clone(&shared), producer, channels)?
             }
             other => {
                 return Err(RecordError::UnsupportedFormat {
@@ -574,6 +530,7 @@ impl Recorder {
         Ok(Self {
             stream,
             shared,
+            consumer,
             scratch,
             device_name,
             sample_rate: negotiated.sample_rate,
@@ -612,10 +569,9 @@ impl Recorder {
 
     /// Mono frames that never reached the ring.
     ///
-    /// A frame is dropped when the callback cannot take the ring lock (the UI
-    /// is polling at that instant) or when the ring holds a full ten seconds of
-    /// audio. A non-zero count is a real gap in the take, not an
-    /// approximation.
+    /// A frame is dropped when the ring holds a full ten seconds of audio
+    /// because the UI has not polled. A non-zero count is a real gap in the
+    /// take, not an approximation.
     pub fn dropped_frames(&self) -> u64 {
         self.shared.dropped_frames.load(Ordering::Relaxed)
     }
@@ -624,15 +580,14 @@ impl Recorder {
     ///
     /// The samples are interleaved frames of one channel at [`sample_rate`],
     /// passed as one contiguous slice. The ring is copied into a buffer
-    /// allocated once by [`Recorder::new`] and the lock is released before
-    /// `sink` runs, so this allocates nothing per call and a slow sink never
-    /// makes the audio callback drop frames. Returns the number of frames
-    /// delivered; a second immediate call returns `0` because the ring is
-    /// empty.
+    /// allocated once by [`Recorder::new`] before `sink` runs, so this
+    /// allocates nothing per call and a slow sink never blocks the audio
+    /// callback. Returns the number of frames delivered; a second immediate
+    /// call returns `0` because the ring is empty.
     ///
     /// [`sample_rate`]: Recorder::sample_rate
     pub fn poll(&mut self, sink: &mut impl FnMut(&[f32])) -> usize {
-        drain_shared(&self.shared, &mut self.scratch, sink)
+        drain_consumer(&mut self.consumer, &mut self.scratch, sink)
     }
 
     /// Current meter values, lock-free.
@@ -670,15 +625,15 @@ impl Drop for Recorder {
 mod tests {
     use super::*;
 
-    fn shared(capacity: usize) -> Shared {
-        Shared::new(capacity)
+    fn channel(capacity: usize) -> (Shared, Producer<f32>, Consumer<f32>) {
+        let (producer, consumer) = RingBuffer::<f32>::new(capacity);
+        (Shared::new(), producer, consumer)
     }
 
-    fn drain(shared: &Shared) -> Vec<f32> {
-        let capacity = lock_recover(&shared.ring).capacity();
+    fn drain(consumer: &mut Consumer<f32>, capacity: usize) -> Vec<f32> {
         let mut scratch = vec![0.0; capacity];
         let mut out = Vec::new();
-        let delivered = drain_shared(shared, &mut scratch, &mut |frames| {
+        let delivered = drain_consumer(consumer, &mut scratch, &mut |frames| {
             out.extend_from_slice(frames);
         });
         assert_eq!(delivered, out.len(), "the count matches the sink");
@@ -696,43 +651,56 @@ mod tests {
 
     #[test]
     fn mono_input_passes_through_unchanged() {
-        let shared = shared(8);
+        let (shared, mut producer, mut consumer) = channel(8);
         let mut pending = Vec::with_capacity(1);
-        capture_block(&shared, &[0.5_f32, -0.25], 1, &mut pending);
-        assert_eq!(drain(&shared), vec![0.5, -0.25]);
+        capture_block(&shared, &mut producer, &[0.5_f32, -0.25], 1, &mut pending);
+        assert_eq!(drain(&mut consumer, 8), vec![0.5, -0.25]);
     }
 
     #[test]
     fn stereo_input_is_averaged_to_mono() {
-        let shared = shared(8);
+        let (shared, mut producer, mut consumer) = channel(8);
         let mut pending = Vec::with_capacity(2);
-        capture_block(&shared, &[1.0_f32, 0.0, 0.5, -0.5], 2, &mut pending);
-        assert_eq!(drain(&shared), vec![0.5, 0.0]);
+        capture_block(
+            &shared,
+            &mut producer,
+            &[1.0_f32, 0.0, 0.5, -0.5],
+            2,
+            &mut pending,
+        );
+        assert_eq!(drain(&mut consumer, 8), vec![0.5, 0.0]);
     }
 
     #[test]
     fn four_channel_input_is_averaged_to_mono() {
-        let shared = shared(8);
+        let (shared, mut producer, mut consumer) = channel(8);
         let mut pending = Vec::with_capacity(4);
         capture_block(
             &shared,
+            &mut producer,
             &[1.0_f32, 2.0, 3.0, 4.0, -1.0, -2.0, -3.0, -4.0],
             4,
             &mut pending,
         );
-        assert_eq!(drain(&shared), vec![2.5, -2.5]);
+        assert_eq!(drain(&mut consumer, 8), vec![2.5, -2.5]);
     }
 
     #[test]
     fn poll_drains_everything_once_and_then_zero() {
-        let shared = shared(16);
+        let (shared, mut producer, mut consumer) = channel(16);
         let mut pending = Vec::with_capacity(1);
-        capture_block(&shared, &[0.1_f32, 0.2, 0.3], 1, &mut pending);
+        capture_block(
+            &shared,
+            &mut producer,
+            &[0.1_f32, 0.2, 0.3],
+            1,
+            &mut pending,
+        );
 
-        assert_eq!(drain(&shared), vec![0.1, 0.2, 0.3]);
+        assert_eq!(drain(&mut consumer, 16), vec![0.1, 0.2, 0.3]);
         let mut scratch = vec![0.0; 16];
         assert_eq!(
-            drain_shared(&shared, &mut scratch, &mut |_| {}),
+            drain_consumer(&mut consumer, &mut scratch, &mut |_| {}),
             0,
             "nothing new after the drain"
         );
@@ -744,52 +712,44 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_ring_lock_drops_the_block_and_counts_it() {
-        let shared = shared(8);
-        let mut pending = Vec::with_capacity(2);
-
-        let guard = shared.ring.lock().expect("the test holds the ring");
-        capture_block(&shared, &[0.1_f32, 0.2, 0.3, 0.4], 2, &mut pending);
-        assert_eq!(
-            shared.dropped_frames.load(Ordering::Relaxed),
-            2,
-            "both complete frames are lost while the UI holds the lock"
-        );
-        assert_eq!(shared.captured_frames.load(Ordering::Relaxed), 2);
-        drop(guard);
-
-        capture_block(&shared, &[0.25_f32, 0.5], 2, &mut pending);
-        assert_eq!(
-            drain(&shared),
-            vec![0.375],
-            "capture resumes after the drain"
-        );
-        assert_eq!(shared.captured_frames.load(Ordering::Relaxed), 3);
-    }
-
-    #[test]
     fn a_full_ring_drops_new_frames_and_counts_them() {
-        let shared = shared(2);
+        let (shared, mut producer, mut consumer) = channel(2);
         let mut pending = Vec::with_capacity(1);
-        capture_block(&shared, &[0.1_f32, 0.2, 0.3], 1, &mut pending);
+        capture_block(
+            &shared,
+            &mut producer,
+            &[0.1_f32, 0.2, 0.3],
+            1,
+            &mut pending,
+        );
 
-        assert_eq!(drain(&shared), vec![0.1, 0.2], "the oldest audio is kept");
+        assert_eq!(
+            drain(&mut consumer, 2),
+            vec![0.1, 0.2],
+            "the oldest audio is kept"
+        );
         assert_eq!(shared.dropped_frames.load(Ordering::Relaxed), 1);
         assert_eq!(shared.captured_frames.load(Ordering::Relaxed), 3);
     }
 
     #[test]
     fn a_frame_split_across_callbacks_is_completed() {
-        let shared = shared(8);
+        let (shared, mut producer, mut consumer) = channel(8);
         let mut pending = Vec::with_capacity(2);
 
-        capture_block(&shared, &[0.0_f32, 1.0, 0.5], 2, &mut pending);
+        capture_block(
+            &shared,
+            &mut producer,
+            &[0.0_f32, 1.0, 0.5],
+            2,
+            &mut pending,
+        );
         assert_eq!(pending.len(), 1, "half a stereo frame waits");
         assert_eq!(shared.captured_frames.load(Ordering::Relaxed), 1);
 
-        capture_block(&shared, &[0.5_f32], 2, &mut pending);
+        capture_block(&shared, &mut producer, &[0.5_f32], 2, &mut pending);
         assert!(pending.is_empty(), "the split frame was completed");
-        assert_eq!(drain(&shared), vec![0.5, 0.5]);
+        assert_eq!(drain(&mut consumer, 8), vec![0.5, 0.5]);
         assert_eq!(shared.captured_frames.load(Ordering::Relaxed), 2);
     }
 
@@ -877,9 +837,9 @@ mod tests {
 
     #[test]
     fn level_tracks_the_capture_callback() {
-        let shared = shared(8);
+        let (shared, mut producer, _consumer) = channel(8);
         let mut pending = Vec::with_capacity(1);
-        capture_block(&shared, &[0.5_f32, -0.5], 1, &mut pending);
+        capture_block(&shared, &mut producer, &[0.5_f32, -0.5], 1, &mut pending);
 
         let level = shared.meter.read();
         assert_eq!(level.peak, 0.5, "peak is the loudest captured sample");
@@ -888,11 +848,17 @@ mod tests {
 
     #[test]
     fn i16_input_is_scaled_and_averaged() {
-        let shared = shared(8);
+        let (shared, mut producer, mut consumer) = channel(8);
         let mut pending = Vec::with_capacity(2);
-        capture_block(&shared, &[i16::MAX, 0, 0, i16::MIN], 2, &mut pending);
+        capture_block(
+            &shared,
+            &mut producer,
+            &[i16::MAX, 0, 0, i16::MIN],
+            2,
+            &mut pending,
+        );
 
-        let mono = drain(&shared);
+        let mono = drain(&mut consumer, 8);
         assert_eq!(mono.len(), 2);
         let near_full_scale = f32::from(i16::MAX) / 32_768.0;
         assert!(
@@ -909,11 +875,17 @@ mod tests {
 
     #[test]
     fn u16_input_is_scaled_and_averaged() {
-        let shared = shared(8);
+        let (shared, mut producer, mut consumer) = channel(8);
         let mut pending = Vec::with_capacity(2);
-        capture_block(&shared, &[u16::MAX, 32_768, 0, 32_768], 2, &mut pending);
+        capture_block(
+            &shared,
+            &mut producer,
+            &[u16::MAX, 32_768, 0, 32_768],
+            2,
+            &mut pending,
+        );
 
-        let mono = drain(&shared);
+        let mono = drain(&mut consumer, 8);
         assert_eq!(mono.len(), 2);
         let near_full_scale = f32::from(i16::MAX) / 32_768.0;
         assert!(
@@ -930,18 +902,18 @@ mod tests {
 
     #[test]
     fn a_slow_sink_does_not_make_the_callback_drop() {
-        let shared = shared(8);
+        let (shared, mut producer, mut consumer) = channel(8);
         let mut pending = Vec::with_capacity(1);
-        capture_block(&shared, &[0.25_f32], 1, &mut pending);
+        capture_block(&shared, &mut producer, &[0.25_f32], 1, &mut pending);
 
         let mut scratch = vec![0.0; 8];
         let mut sink_pending = Vec::with_capacity(1);
         let mut seen = Vec::new();
-        let delivered = drain_shared(&shared, &mut scratch, &mut |frames| {
+        let delivered = drain_consumer(&mut consumer, &mut scratch, &mut |frames| {
             seen.extend_from_slice(frames);
             // Simulate the audio callback running while the sink is busy: the
-            // ring lock must already be free.
-            capture_block(&shared, &[0.5_f32], 1, &mut sink_pending);
+            // wait-free ring accepts new frames without contention.
+            capture_block(&shared, &mut producer, &[0.5_f32], 1, &mut sink_pending);
         });
 
         assert_eq!(delivered, 1);
@@ -949,9 +921,13 @@ mod tests {
         assert_eq!(
             shared.dropped_frames.load(Ordering::Relaxed),
             0,
-            "a sink holding no lock cannot make the callback drop"
+            "a sink cannot make the wait-free callback drop"
         );
-        assert_eq!(drain(&shared), vec![0.5], "the callback's frame survived");
+        assert_eq!(
+            drain(&mut consumer, 8),
+            vec![0.5],
+            "the callback's frame survived"
+        );
     }
 
     #[test]

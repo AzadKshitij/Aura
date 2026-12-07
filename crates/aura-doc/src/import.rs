@@ -9,13 +9,12 @@
 //! file as its [`origin`](crate::Project::origin). The `.aura` itself is not
 //! written here — the UI autosaves it.
 
-use std::error::Error;
-use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use aura_dsp::resample::{resample_to, scaled_len};
 use aura_io::{ImportLimits, IoError, Wav, WavFormat, read_audio_limited, write_wav};
+use thiserror::Error;
 
 use crate::Project;
 
@@ -36,42 +35,14 @@ pub struct Imported {
 }
 
 /// Everything that can go wrong importing an audio file.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum ImportError {
     /// The source could not be read or decoded, or broke an import cap.
-    Audio(IoError),
+    #[error("could not read the audio file: {0}")]
+    Audio(#[from] IoError),
     /// The working WAV could not be written.
-    Io(std::io::Error),
-}
-
-impl fmt::Display for ImportError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ImportError::Audio(err) => write!(f, "could not read the audio file: {err}"),
-            ImportError::Io(err) => write!(f, "could not write the imported audio: {err}"),
-        }
-    }
-}
-
-impl Error for ImportError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            ImportError::Audio(err) => Some(err),
-            ImportError::Io(err) => Some(err),
-        }
-    }
-}
-
-impl From<IoError> for ImportError {
-    fn from(err: IoError) -> Self {
-        ImportError::Audio(err)
-    }
-}
-
-impl From<std::io::Error> for ImportError {
-    fn from(err: std::io::Error) -> Self {
-        ImportError::Io(err)
-    }
+    #[error("could not write the imported audio: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 /// Import `origin` into `dest_dir` using the default import caps.
@@ -287,11 +258,16 @@ mod tests {
         }
     }
 
-    /// The `fmt ` chunk's format tag (3 = IEEE float, 1 = PCM), read from the raw
-    /// bytes since [`Wav`] keeps no record of the on-disk encoding.
+    /// The effective WAV format tag (3 = IEEE float, 1 = PCM), resolving
+    /// `WAVE_FORMAT_EXTENSIBLE` (0xFFFE) to its sub-format tag when present.
     fn wav_format_tag(path: &Path) -> u16 {
         let bytes = fs::read(path).unwrap();
-        u16::from_le_bytes([bytes[20], bytes[21]])
+        let tag = u16::from_le_bytes([bytes[20], bytes[21]]);
+        if tag == 0xFFFE {
+            u16::from_le_bytes([bytes[44], bytes[45]])
+        } else {
+            tag
+        }
     }
 
     #[test]
