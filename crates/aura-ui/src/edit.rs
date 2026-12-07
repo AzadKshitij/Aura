@@ -26,8 +26,9 @@ use std::time::{Duration, Instant};
 use aura_ai::config::BackendSelection;
 use aura_ai::download::DownloadError;
 use aura_ai::models::ModelDownload;
-use aura_audio::{Output, Player};
+use aura_audio::{Output, Player, list_output_devices};
 use aura_doc::{Edit, Marker, Project, Range};
+use aura_dsp::resample::{resample_to, scaled_len};
 use aura_dsp::{
     CleanupSettings, DEFAULT_HIGH_PASS_HZ, DEFAULT_LEVELER_AMOUNT, DeEssSettings, DeHumSettings,
     HIGH_PASS_CHOICES_HZ, HumTarget, KEEP_SILENCE_MAX_SECS, KEEP_SILENCE_MIN_SECS, LevelerSettings,
@@ -52,7 +53,7 @@ use crate::components::{
 };
 use crate::icons::{Glyph, icon, icon_at};
 use crate::library;
-use crate::theme::{MOTION, Theme, radius, space};
+use crate::theme::{MOTION, Theme, appearance_index, radius, space};
 use crate::timecode::{format_khz, format_timecode, seconds_to_tenths};
 
 /// The toolbar row under the title bar (the design's docked toolbar).
@@ -401,6 +402,14 @@ pub struct State {
     export_focus_pending: bool,
     /// A real message from the last `Open folder` attempt, shown inline in the done state.
     export_open_error: Option<String>,
+    /// `true` exports only the active selection; `false` exports the whole take (Slice 10).
+    export_selection_only: bool,
+    /// Target sample rate for export: `44_100`, `48_000` or `96_000` (Slice 10).
+    export_sample_rate: u32,
+    /// Persisted output device ID for playback (`output-device.txt`), or `None` for OS default.
+    selected_output_device_id: Option<String>,
+    /// Output devices listed when Edit's `···` menu opened (Slice 10).
+    output_devices: Vec<aura_audio::OutputDeviceInfo>,
 }
 
 /// One Cleanup pass row (CLN-03).
@@ -1503,6 +1512,12 @@ impl State {
             || path.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
+        // The saved output device is read once per screen; a headless run never opens one.
+        let selected_output_device_id = if silent {
+            None
+        } else {
+            load_saved_output_device_from(&output_device_file())
+        };
         Self {
             path: path.to_path_buf(),
             name,
@@ -1576,6 +1591,10 @@ impl State {
             export_phase: ExportPhase::Idle,
             export_focus_pending: false,
             export_open_error: None,
+            export_selection_only: false,
+            export_sample_rate: 48_000,
+            selected_output_device_id,
+            output_devices: Vec::new(),
         }
     }
 
@@ -2085,15 +2104,15 @@ impl State {
     /// Push the current loop range, in take frames, to whichever transport is playing.
     ///
     /// Runs whenever the selection or the take changes, so a loop always follows the
-    /// selection the user sees, and clears itself when there is nothing to loop.
+    /// selection the user sees, and clears itself when there is nothing to loop. A loop
+    /// with no range is not a loop: the lit `↻ Loop` button must never mean "no loop", or
+    /// playback would run straight past the out point the user last saw (Slice 7).
     fn sync_loop_range(&mut self) {
-        let range = if self.loop_enabled {
-            self.selection
-                .filter(|selection| !selection.is_empty())
-                .map(|selection| (selection.start, selection.end))
-        } else {
-            None
-        };
+        let range = self.active_loop_range();
+        if self.loop_enabled && range.is_none() {
+            // Esc, Home/End or a click dropped the selection under a lit loop: turn it off.
+            self.loop_enabled = false;
+        }
         let Ok(loaded) = &mut self.loaded else {
             return;
         };
@@ -2104,10 +2123,25 @@ impl State {
         }
     }
 
+    /// The range the transport should loop: the selection, but only while the loop is on
+    /// and the selection is non-empty (Slice 7). `None` means playback stops at the out
+    /// point (or runs to the take's end when nothing is selected).
+    fn active_loop_range(&self) -> Option<(usize, usize)> {
+        if !self.loop_enabled {
+            return None;
+        }
+        self.selection
+            .filter(|selection| !selection.is_empty())
+            .map(|selection| (selection.start, selection.end))
+    }
+
     /// `1×` / `1.25×` / `1.5×` / `2×`: natural-pitch playback speed (Slice 7).
     ///
     /// Playback-only view state: the take, its length, its duration and the edit list
-    /// are untouched, so nothing here ever bumps [`State::edit_version`].
+    /// are untouched, so nothing here ever bumps [`State::edit_version`]. The rate is
+    /// recorded at once because the segmented control draws it, while the device output
+    /// rebuilds its buffer on a worker (the old speed keeps playing until it lands, so the
+    /// window never freezes on a whole-take stretch).
     pub fn set_playback_rate(&mut self, rate: f32) {
         let rate = if rate.is_finite() {
             rate.clamp(PLAYBACK_RATES[0], PLAYBACK_RATES[PLAYBACK_RATES.len() - 1])
@@ -2126,6 +2160,28 @@ impl State {
             output.set_playback_rate(rate);
         }
         self.last_poll = None;
+    }
+
+    /// Take a landed speed change from the output device (Slice 7). Returns whether one did.
+    fn poll_playback_rate(&mut self) -> bool {
+        match self.loaded.as_mut() {
+            Ok(Loaded {
+                playback: Playback::Device(output),
+                ..
+            }) => output.poll_playback_rate(),
+            _ => false,
+        }
+    }
+
+    /// Whether the device is still preparing a speed change (Slice 7).
+    fn playback_rate_pending(&self) -> bool {
+        match self.loaded.as_ref() {
+            Ok(Loaded {
+                playback: Playback::Device(output),
+                ..
+            }) => output.pending_playback_rate().is_some(),
+            _ => false,
+        }
     }
 
     /// `Shift+Space`: start one second before the selection's in point, or before the
@@ -2159,6 +2215,90 @@ impl State {
     /// Whether the shortcuts sheet is open.
     fn shortcuts_shown(&self) -> bool {
         self.shortcuts_open
+    }
+
+    /// Toggle the `···` overflow (EXP-01). Opening it lists the output devices, so the picker
+    /// is current the moment the menu is drawn (Slice 10); an enumeration failure is written
+    /// inline and leaves the list empty.
+    fn open_overflow_menu(&mut self) {
+        self.menu_open = !self.menu_open;
+        self.fade_menu = false;
+        if !self.menu_open {
+            return;
+        }
+        match list_output_devices() {
+            Ok(devices) => {
+                self.output_devices = devices;
+            }
+            Err(error) => {
+                self.output_devices.clear();
+                self.notice = Some(error.to_string());
+            }
+        }
+    }
+
+    /// Switch playback to `id` (`None` is the OS default) from the `···` menu (Slice 10).
+    ///
+    /// Only a live device is rebuilt: a fresh [`Player`] over the current render carries the
+    /// playhead, the play state, the loop and the monitor mute across, and the speed request is
+    /// re-issued so the new stream prepares its buffer at the rate the bar shows. A failed open
+    /// keeps the old stream running and writes the real error inline, and the chosen ID is only
+    /// remembered once the device really opened.
+    fn select_output_device(&mut self, id: Option<String>) {
+        self.menu_open = false;
+        self.fade_menu = false;
+        let position = self.position_frames();
+        let was_playing = self.is_playing();
+        let loop_range = self.active_loop_range();
+        let rate = self.playback_rate;
+        let muted = self.monitor_muted;
+        let Ok(loaded) = &mut self.loaded else {
+            self.remember_output_device(id);
+            return;
+        };
+        if !matches!(&loaded.playback, Playback::Device(_)) {
+            // Nothing to reopen: the choice applies the next time a device opens.
+            self.remember_output_device(id);
+            return;
+        }
+        let mut player = Player::from_rendered(&loaded.project, Arc::clone(&loaded.rendered));
+        player.transport_mut().seek_frames(position);
+        player.transport_mut().set_loop_range(loop_range);
+        let opened = match id.as_deref() {
+            Some(device_id) => Output::open_device(player, device_id),
+            None => Output::new(player),
+        };
+        match opened {
+            Ok(mut output) => {
+                attach_monitor(muted, &output);
+                output.set_playback_rate(rate);
+                if was_playing {
+                    output.play();
+                }
+                loaded.playback = Playback::Device(Box::new(output));
+                loaded.device_error = None;
+                self.remember_output_device(id);
+                self.last_poll = None;
+            }
+            Err(error) => {
+                // The old stream keeps playing; the real reason is shown inline.
+                loaded.device_error = Some(error.to_string());
+            }
+        }
+    }
+
+    /// Remember the chosen output device: the screen field, and `output-device.txt` for the next
+    /// launch (a blank file is the OS default). A headless run never writes into a person's
+    /// settings.
+    fn remember_output_device(&mut self, id: Option<String>) {
+        if !rune::is_headless()
+            && let Err(error) = save_output_device_to(&output_device_file(), id.as_deref())
+        {
+            self.notice = Some(format!("Could not save the output device: {error}"));
+            self.selected_output_device_id = id;
+            return;
+        }
+        self.selected_output_device_id = id;
     }
 
     /// Whether a sheet is the top layer (Cleanup, Export or shortcuts). GLB-01 gates the
@@ -3303,6 +3443,9 @@ impl State {
         self.export_open_error = None;
         self.export_flac = false;
         self.export_wav_format = WavFormat::Pcm16;
+        // Slice 10: a fresh sheet exports the whole take, at the rate nearest the take's own.
+        self.export_selection_only = false;
+        self.export_sample_rate = closest_export_rate(self.sample_rate.max(44_100));
         // EXP-05 / D-06: Export mirrors Cleanup's loudness target.
         if self.export_loudness.is_none() {
             self.export_loudness = self.applied_cleanup().loudness;
@@ -3382,6 +3525,16 @@ impl State {
             .export_loudness
             .filter(|&target| self.applied_cleanup().loudness != Some(target));
         let path = unique_export_path(&self.export_dir, &file_name);
+        // Slice 10: the scope only trims when a selection really exists; choosing an empty one
+        // would otherwise export nothing.
+        let selection = if self.export_selection_only {
+            self.selection
+                .filter(|selection| !selection.is_empty())
+                .map(|selection| (selection.start, selection.end))
+        } else {
+            None
+        };
+        let target_rate = self.export_sample_rate;
         self.stop_playback();
         self.export_open_error = None;
         let shared = spawn_export(
@@ -3389,6 +3542,8 @@ impl State {
             path.clone(),
             self.export_format(),
             export_loudness,
+            selection,
+            target_rate,
         );
         self.export_phase = ExportPhase::Running(ExportRun {
             shared,
@@ -3781,10 +3936,12 @@ impl State {
 
     /// Stop at the selection's out point (EDT-21). Returns whether playback was stopped.
     ///
-    /// A looped selection never stops there: its transport wraps back to the in point
-    /// instead (Slice 7, `L`).
+    /// A selection that is actually looping never stops there: its transport wraps back to
+    /// the in point instead (Slice 7, `L`). The test is the loop's real range rather than
+    /// the button's lit state, so a stale `loop_enabled` can never let playback run past
+    /// the out point.
     fn stop_at_selection_end(&mut self) -> bool {
-        if self.loop_enabled {
+        if self.active_loop_range().is_some() {
             return false;
         }
         let Some(selection) = self.selection else {
@@ -3852,7 +4009,7 @@ impl State {
     /// A `--scene menu` hook: show the `···` overflow over a visible selection.
     pub fn scene_menu(&mut self) {
         self.set_scene_selection();
-        self.menu_open = true;
+        self.open_overflow_menu();
         self.fade_menu = false;
     }
 
@@ -4005,7 +4162,12 @@ impl State {
                     else {
                         return;
                     };
-                    match Output::new(player) {
+                    // Slice 10: the chosen output device, or the OS default when none is saved.
+                    let opened = match self.selected_output_device_id.as_deref() {
+                        Some(device_id) => Output::open_device(player, device_id),
+                        None => Output::new(player),
+                    };
+                    match opened {
                         Ok(mut output) => {
                             // Carry the current monitor state onto the fresh stream (EDT-17). A
                             // retry after a failed open comes through here too, so a muted
@@ -4140,6 +4302,12 @@ pub trait Host: 'static {
     fn edit_state_mut(&mut self) -> Option<&mut State>;
     /// Leave this take and return to the Record screen.
     fn leave_edit(&mut self) {}
+    /// Choose the appearance (`System / Light / Dark`); the app shell repaints and remembers it.
+    fn set_theme(&mut self, _dark: Option<bool>) {}
+    /// The appearance currently chosen, or `None` for System, for the `Appearance` switch.
+    fn theme_choice(&self) -> Option<bool> {
+        None
+    }
 }
 
 impl Host for State {
@@ -4159,6 +4327,14 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = state.tick_autosave(now);
     if let Some(wait) = state.autosave_wake(now) {
         tx.wake_after(wait);
+    }
+    // A speed change is installed by a worker (Slice 7): adopt the landed buffer and keep
+    // waking while one is still being prepared, even on a paused take.
+    if state.poll_playback_rate() {
+        changed = true;
+    }
+    if state.playback_rate_pending() {
+        tx.wake_after(POLL_INTERVAL);
     }
     // D-18: finalize any finished render, then start the preview the open sheet needs. While a
     // job is still running, wake again soon and keep painting rather than blocking on it.
@@ -4594,7 +4770,7 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
     if state.menu_open {
         root = root
             .child(menu_scrim::<S>(&theme))
-            .child(overflow_menu::<S>(state, &theme));
+            .child(overflow_menu::<S>(state, &theme, shell.theme_choice()));
     }
     if let Some(toast) = &state.toast {
         // Bottom-left over the canvas, clear of the transport bar so the timecode stays visible.
@@ -5251,8 +5427,7 @@ fn overflow_button<S: Host>(t: &Theme) -> El {
         .key("edit-overflow")
         .on_press(|s: &mut S| {
             if let Some(state) = s.edit_state_mut() {
-                state.menu_open = !state.menu_open;
-                state.fade_menu = false;
+                state.open_overflow_menu();
             }
         })
 }
@@ -5927,8 +6102,9 @@ pub fn overflow_items() -> [OverflowItem; 8] {
     ]
 }
 
-/// The Edit overflow menu (EXP-01): every control the 44 pt bar no longer shows.
-fn overflow_menu<S: Host>(state: &State, t: &Theme) -> El {
+/// The Edit overflow menu (EXP-01): every control the 44 pt bar no longer shows, then the
+/// appearance switch and the output-device picker (Slice 10).
+fn overflow_menu<S: Host>(state: &State, t: &Theme, theme_choice: Option<bool>) -> El {
     let mut list = col().w(236.0).gap(2.0);
     for item in overflow_items() {
         match item {
@@ -5944,9 +6120,98 @@ fn overflow_menu<S: Host>(state: &State, t: &Theme) -> El {
         }
         list = list.child(overflow_entry::<S>(state, t, item));
     }
+    list = list
+        .child(menu_divider(t))
+        .child(menu_label(t, "Appearance"))
+        .child(row().w_full().px(space::XS).child(segmented::<S>(
+            t,
+            &["System", "Light", "Dark"],
+            appearance_index(theme_choice),
+            "Appearance",
+            false,
+            |s, index| {
+                s.set_theme(match index {
+                    1 => Some(false),
+                    2 => Some(true),
+                    _ => None,
+                });
+            },
+        )))
+        .child(menu_divider(t))
+        .child(menu_label(t, "Output device"))
+        .child(output_device_row::<S>(
+            t,
+            "System default",
+            "output-device-default",
+            state.selected_output_device_id.is_none(),
+            None,
+        ));
+    for (index, device) in state.output_devices.iter().enumerate() {
+        let key = format!("output-device-{index}");
+        let active = state.selected_output_device_id.as_deref() == Some(device.id.as_str());
+        list = list.child(output_device_row::<S>(
+            t,
+            &device.name,
+            &key,
+            active,
+            Some(device.id.clone()),
+        ));
+    }
     popover(t, list)
         .w(252.0)
         .anchored("edit-overflow", Side::Bottom, Align::End, 6.0)
+}
+
+/// A section title inside the overflow menu, in the menu's mono caption style.
+fn menu_label(t: &Theme, label: &str) -> El {
+    row().h(24.0).w_full().px(space::SM).items_center().child(
+        text(label)
+            .nowrap()
+            .font(t.mono(11.0, 600.0))
+            .color(t.text_muted),
+    )
+}
+
+/// One output-device row: a ready check marks the active device and pressing the row switches
+/// playback to it (Slice 10). `device_id` is `None` for the OS default.
+fn output_device_row<S: Host>(
+    t: &Theme,
+    label: &str,
+    key: &str,
+    active: bool,
+    device_id: Option<String>,
+) -> El {
+    let name = row().grow(1.0).min_w(0.0).child(
+        text(label.to_owned())
+            .nowrap()
+            .truncate()
+            .font(t.ui(14.0, 500.0))
+            .color(if active { t.text } else { t.text_muted }),
+    );
+    row()
+        .key(key)
+        .h(32.0)
+        .w_full()
+        .px(space::SM)
+        .gap(space::SM)
+        .center_y()
+        .radius(radius::SM)
+        .fill(t.surface.alpha(0.0))
+        .role("button")
+        .label(label)
+        .child(icon(Glyph::Check, if active { t.ready } else { t.clear() }))
+        .child(name)
+        .hover_fill(t.surface_subtle)
+        .press_fill(t.neutral_90)
+        .hover_motion(MOTION, MOTION)
+        .press_motion(MOTION, MOTION)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.text)
+        .on_press(move |s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.select_output_device(device_id.clone());
+            }
+        })
 }
 
 /// The compact zoom value kept inside the menu (EDT-25).
@@ -6471,6 +6736,81 @@ fn export_form<S: Host>(state: &State, t: &Theme) -> El {
 
     let raw = state.export_name.text.as_str();
     let sanitized = sanitize_file_stem(raw);
+    // Slice 10: scope (a selection is required for `Selection only`) and the export rate.
+    let has_selection = state
+        .selection
+        .is_some_and(|selection| !selection.is_empty());
+    let scope_index = usize::from(state.export_selection_only && has_selection);
+    let scope_row = col()
+        .w_full()
+        .gap(space::SM)
+        .child(control_label(t, "Scope"))
+        .child(segmented_with_disabled::<S>(
+            t,
+            &["Whole take", "Selection only"],
+            &[false, !has_selection],
+            scope_index,
+            "Export scope",
+            false,
+            |s: &mut S, index| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.export_selection_only = index == 1;
+                }
+            },
+        ));
+    let rate_index = EXPORT_SAMPLE_RATES
+        .iter()
+        .position(|rate| *rate == state.export_sample_rate)
+        .unwrap_or(1);
+    let rate_row = col()
+        .w_full()
+        .gap(space::SM)
+        .child(control_label(t, "Sample rate"))
+        .child(segmented::<S>(
+            t,
+            &["44.1 kHz", "48 kHz", "96 kHz"],
+            rate_index,
+            "Sample rate",
+            false,
+            |s: &mut S, index| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.export_sample_rate = EXPORT_SAMPLE_RATES[index];
+                }
+            },
+        ));
+    // The size the current scope, rate and format will write, so a long take is never a surprise.
+    let total_frames = state.take_frames();
+    let export_frames = match (state.export_selection_only, state.selection) {
+        (true, Some(selection)) if !selection.is_empty() => selection
+            .end
+            .min(total_frames)
+            .saturating_sub(selection.start.min(total_frames)),
+        _ => total_frames,
+    };
+    let estimated = estimate_export_bytes(
+        export_frames,
+        state.channels,
+        state.sample_rate,
+        state.export_sample_rate,
+        state.export_format(),
+    );
+    let size_row = row()
+        .w_full()
+        .items_center()
+        .gap(space::SM)
+        .child(
+            text("Estimated size")
+                .nowrap()
+                .font(t.ui(12.0, 500.0))
+                .color(t.text_muted),
+        )
+        .child(el().grow(1.0))
+        .child(
+            text(format_bytes(estimated))
+                .nowrap()
+                .font(t.mono(12.0, 500.0))
+                .color(t.text),
+        );
     let mut body = col()
         .w_full()
         .gap(space::MD)
@@ -6483,6 +6823,8 @@ fn export_form<S: Host>(state: &State, t: &Theme) -> El {
                 .color(t.text_muted),
         )
         .child(second)
+        .child(scope_row)
+        .child(rate_row)
         .child(loudness_row)
         .child(control_label(t, "File name"))
         .child(name_row);
@@ -6544,8 +6886,106 @@ fn export_form<S: Host>(state: &State, t: &Theme) -> El {
                 }),
         );
 
-    body.child(control_label(t, "Destination"))
+    body = body
+        .child(control_label(t, "Destination"))
         .child(destination_row)
+        .child(size_row);
+
+    // Slice 10: the take's markers as YouTube / podcast chapters, copied or saved. Both act
+    // without closing the sheet, so the export form keeps everything the person set up.
+    if !state.markers().is_empty() {
+        let count = state.markers().len();
+        let noun = if count == 1 { "Marker" } else { "Markers" };
+        let chapters = row()
+            .w_full()
+            .items_center()
+            .gap(space::SM)
+            .child(icon(Glyph::Marker, t.text_muted))
+            .child(
+                text(format!("{count} {noun} \u{2192} Chapters"))
+                    .nowrap()
+                    .font(t.ui(12.0, 500.0))
+                    .color(t.text_muted),
+            )
+            .child(el().grow(1.0))
+            .child(
+                button_quiet(t, "Copy", false)
+                    .key("export-chapters-copy")
+                    .help("Copy the chapters to the clipboard")
+                    .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                        let Some(state) = s.edit_state_mut() else {
+                            return;
+                        };
+                        let count = state.markers().len();
+                        let chapters = format_youtube_chapters(
+                            state.markers(),
+                            state.sample_rate,
+                            state.take_frames(),
+                        );
+                        tx.copy(chapters);
+                        state.show_toast(
+                            format!("Copied {count} chapters to clipboard"),
+                            tx.clock() + TOAST_SECS,
+                        );
+                        tx.wake_after(Duration::from_secs(6));
+                    }),
+            )
+            .child(
+                button_quiet(t, "Save .txt", false)
+                    .key("export-chapters-save")
+                    .help("Save the chapters as a text file")
+                    .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                        let Some(state) = s.edit_state_mut() else {
+                            return;
+                        };
+                        let chapters = format_youtube_chapters(
+                            state.markers(),
+                            state.sample_rate,
+                            state.take_frames(),
+                        );
+                        let options = FileDialogOptions {
+                            title: "Save chapters".to_owned(),
+                            ..FileDialogOptions::default()
+                        }
+                        .filter("Text", &["txt"]);
+                        tx.save_file(options, move |s: &mut S, result, tx| {
+                            let path = match result {
+                                Ok(Some(path)) => path,
+                                Ok(None) => return,
+                                Err(error) => {
+                                    if let Some(state) = s.edit_state_mut() {
+                                        state.show_toast(
+                                            format!("Could not save the chapters: {error}"),
+                                            tx.clock() + TOAST_SECS,
+                                        );
+                                    }
+                                    return;
+                                }
+                            };
+                            if let Err(error) = std::fs::write(&path, &chapters) {
+                                if let Some(state) = s.edit_state_mut() {
+                                    state.show_toast(
+                                        format!("Could not save the chapters: {error}"),
+                                        tx.clock() + TOAST_SECS,
+                                    );
+                                }
+                                return;
+                            }
+                            if let Some(state) = s.edit_state_mut() {
+                                let name = path.file_name().map_or_else(String::new, |name| {
+                                    name.to_string_lossy().into_owned()
+                                });
+                                state.show_toast(
+                                    format!("Saved chapters to {name}"),
+                                    tx.clock() + TOAST_SECS,
+                                );
+                            }
+                        });
+                    }),
+            );
+        body = body.child(menu_divider(t)).child(chapters);
+    }
+    body
 }
 
 /// The done state: moss check, `Exported`, the name, size and duration (EXP-10).
@@ -8709,6 +9149,88 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// The export sample rates the sheet offers, in Hz, ascending (Slice 10).
+pub const EXPORT_SAMPLE_RATES: [u32; 3] = [44_100, 48_000, 96_000];
+
+/// The offered export rate closest to `sample_rate`, so a 47 kHz take still offers 48 kHz.
+pub fn closest_export_rate(sample_rate: u32) -> u32 {
+    EXPORT_SAMPLE_RATES
+        .into_iter()
+        .min_by_key(|rate| rate.abs_diff(sample_rate))
+        .unwrap_or(48_000)
+}
+
+/// Estimated file size for an export, in bytes (Slice 10, plan §7.4.3): the container header
+/// plus the payload at the export rate, or FLAC's typical 55% of a 16-bit payload for voice.
+pub fn estimate_export_bytes(
+    frames: usize,
+    channels: u16,
+    sample_rate: u32,
+    target_rate: u32,
+    format: ExportFormat,
+) -> u64 {
+    let out_frames = scaled_len(frames, sample_rate.max(1), target_rate.max(1)) as u64;
+    let channels = u64::from(channels.max(1));
+    match format {
+        ExportFormat::Wav(WavFormat::Pcm16) => 44 + out_frames * channels * 2,
+        ExportFormat::Wav(WavFormat::F32) => 68 + out_frames * channels * 4,
+        ExportFormat::Flac => out_frames * channels * 2 * 55 / 100,
+    }
+}
+
+/// Format project markers as YouTube / podcast chapters (Slice 10): `MM:SS Label`, or
+/// `H:MM:SS Label` once the take reaches an hour, one marker per line.
+pub fn format_youtube_chapters(
+    markers: &[Marker],
+    sample_rate: u32,
+    total_frames: usize,
+) -> String {
+    let rate = f64::from(sample_rate.max(1));
+    let an_hour_or_longer = total_frames as f64 / rate >= 3_600.0;
+    let mut lines = Vec::with_capacity(markers.len());
+    for (index, marker) in markers.iter().enumerate() {
+        let frame = marker.frame.min(total_frames);
+        let secs = (frame as f64 / rate).floor() as u64;
+        let (hours, minutes, seconds) = (secs / 3_600, (secs % 3_600) / 60, secs % 60);
+        let stamp = if an_hour_or_longer {
+            format!("{hours}:{minutes:02}:{seconds:02}")
+        } else {
+            format!("{minutes:02}:{seconds:02}")
+        };
+        let label = marker.label.trim();
+        let label = if label.is_empty() {
+            format!("Marker {}", index + 1)
+        } else {
+            label.to_owned()
+        };
+        lines.push(format!("{stamp} {label}"));
+    }
+    lines.join("\n")
+}
+
+/// Settings file storing the chosen output device ID (Slice 10).
+const OUTPUT_DEVICE_FILE_NAME: &str = "output-device.txt";
+
+/// The settings file beside `input-device.txt` and `theme.txt` (Slice 10).
+fn output_device_file() -> PathBuf {
+    aura_ai::config::settings_dir().join(OUTPUT_DEVICE_FILE_NAME)
+}
+
+/// The saved output device ID, trimmed; an empty file means the OS default.
+fn load_saved_output_device_from(path: &Path) -> Option<String> {
+    let id = std::fs::read_to_string(path).ok()?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+/// Persist the chosen output device; the OS default (`None`) writes an empty file.
+fn save_output_device_to(path: &Path, device_id: Option<&str>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, device_id.unwrap_or(""))
+}
+
 /// The first free name: `take.wav`, then `take (2).wav` (EXP-03's auto-suffix).
 fn unique_export_path(dir: &Path, file_name: &str) -> PathBuf {
     let first = dir.join(file_name);
@@ -9154,7 +9676,9 @@ fn spawn_model_download(model: &'static ModelDownload) -> Arc<ModelDownloadShare
 
 /// Start the export worker over the editor's cached render. The worker only encodes; the
 /// samples were rendered when the edit list last changed, so Cancel is live from the first
-/// block and nothing heavy runs before the encoder's first cancellation check.
+/// block and nothing heavy runs before the encoder's first cancellation check. The scope and
+/// the target sample rate are applied here too, so a long resample never blocks the sheet
+/// (Slice 10).
 ///
 /// The body is caught with `catch_unwind`, so a panic still records an error outcome and the
 /// sheet cannot stay stuck in `Running`. A panic hook prints the payload to stderr as usual.
@@ -9163,20 +9687,20 @@ fn spawn_export(
     path: PathBuf,
     format: ExportFormat,
     loudness: Option<LoudnessTarget>,
+    selection: Option<(usize, usize)>,
+    target_rate: u32,
 ) -> Arc<ExportShared> {
     let shared = Arc::new(ExportShared::new());
     let worker = Arc::clone(&shared);
     std::thread::spawn(move || {
         let result = caught_outcome(|| {
-            let wav: Cow<'_, Wav> = match loudness {
-                Some(target) => {
-                    if worker.cancel.load(Ordering::Relaxed) {
-                        return Err(aura_io::IoError::Cancelled);
-                    }
-                    Cow::Owned(normalize_wav_loudness(&rendered, target))
-                }
-                None => Cow::Borrowed(&rendered),
-            };
+            if worker.cancel.load(Ordering::Relaxed) {
+                return Err(aura_io::IoError::Cancelled);
+            }
+            let wav = prepare_export_wav(&rendered, selection, target_rate, loudness);
+            if worker.cancel.load(Ordering::Relaxed) {
+                return Err(aura_io::IoError::Cancelled);
+            }
             let mut progress = |fraction: f32| worker.set_progress(fraction);
             export(&path, &wav, format, &mut progress, &worker.cancel)
         });
@@ -9187,6 +9711,64 @@ fn spawn_export(
         worker.finished.store(true, Ordering::Release);
     });
     shared
+}
+
+/// The WAV an export writes: `selection` of the rendered take (clamped to it), the sheet's
+/// loudness target when one was chosen, and the sheet's target sample rate (Slice 10).
+///
+/// The scope is applied before loudness, so an excerpt is leveled as an excerpt rather than
+/// inheriting a level measured from audio the file does not contain.
+fn prepare_export_wav(
+    wav: &Wav,
+    selection: Option<(usize, usize)>,
+    target_rate: u32,
+    loudness: Option<LoudnessTarget>,
+) -> Wav {
+    let total = wav.frames();
+    let scoped = match selection {
+        Some((start, end)) => slice_wav(wav, (start.min(total), end.min(total))),
+        None => wav.clone(),
+    };
+    let leveled = match loudness {
+        Some(target) => normalize_wav_loudness(&scoped, target),
+        None => scoped,
+    };
+    resample_wav_rate(leveled, target_rate)
+}
+
+/// Resample every channel of `wav` to `target_rate` with `aura_dsp`'s resampler; a matching
+/// rate (or an empty take) comes back unchanged (Slice 10).
+fn resample_wav_rate(wav: Wav, target_rate: u32) -> Wav {
+    let channels = usize::from(wav.channels);
+    if wav.sample_rate == target_rate || wav.sample_rate == 0 || target_rate == 0 || channels == 0 {
+        return wav;
+    }
+    let frames = wav.frames();
+    if frames == 0 {
+        return Wav {
+            sample_rate: target_rate,
+            channels: wav.channels,
+            samples: Vec::new(),
+        };
+    }
+    let target_frames = scaled_len(frames, wav.sample_rate, target_rate);
+    let mut samples = vec![0.0_f32; target_frames * channels];
+    let mut channel_buf = Vec::with_capacity(frames);
+    for channel in 0..channels {
+        channel_buf.clear();
+        for frame in 0..frames {
+            channel_buf.push(wav.samples[frame * channels + channel]);
+        }
+        let resampled = resample_to(&channel_buf, target_frames);
+        for (frame, sample) in resampled.into_iter().enumerate() {
+            samples[frame * channels + channel] = sample;
+        }
+    }
+    Wav {
+        sample_rate: target_rate,
+        channels: wav.channels,
+        samples,
+    }
 }
 
 /// Apply loudness normalization per channel for an Export loudness override (EXP-05, D-06).
@@ -10215,6 +10797,102 @@ mod tests {
     }
 
     #[test]
+    fn estimate_export_bytes_matches_wav_and_flac_shapes() {
+        // One second of mono 48 kHz audio, exported at its own rate.
+        assert_eq!(
+            estimate_export_bytes(
+                48_000,
+                1,
+                48_000,
+                48_000,
+                ExportFormat::Wav(WavFormat::Pcm16)
+            ),
+            44 + 48_000 * 2,
+            "16-bit WAV is the 44-byte header plus two bytes a sample"
+        );
+        assert_eq!(
+            estimate_export_bytes(48_000, 1, 48_000, 48_000, ExportFormat::Wav(WavFormat::F32)),
+            68 + 48_000 * 4,
+            "float WAV is the 68-byte header plus four bytes a sample"
+        );
+        assert_eq!(
+            estimate_export_bytes(48_000, 1, 48_000, 48_000, ExportFormat::Flac),
+            48_000 * 2 * 55 / 100,
+            "FLAC is budgeted at 55% of the 16-bit payload"
+        );
+        // Doubling the rate doubles the payload; stereo doubles it again.
+        assert_eq!(
+            estimate_export_bytes(
+                48_000,
+                2,
+                48_000,
+                96_000,
+                ExportFormat::Wav(WavFormat::Pcm16)
+            ),
+            44 + 96_000 * 2 * 2
+        );
+    }
+
+    #[test]
+    fn format_youtube_chapters_uses_mmss_and_switches_to_hmmss_over_one_hour() {
+        let rate = 48_000;
+        let markers = [
+            Marker {
+                frame: 0,
+                label: "Intro".to_owned(),
+            },
+            Marker {
+                frame: 48_000 * 75,
+                label: "  Middle  ".to_owned(),
+            },
+            Marker {
+                frame: 48_000 * 3_600,
+                label: String::new(),
+            },
+        ];
+
+        let short = format_youtube_chapters(&markers[..2], rate, 48_000 * 600);
+        assert_eq!(
+            short, "00:00 Intro\n01:15 Middle",
+            "a take under an hour uses MM:SS, one marker per line, trimmed"
+        );
+
+        let long = format_youtube_chapters(&markers, rate, 48_000 * 7_200);
+        assert_eq!(
+            long, "0:00:00 Intro\n0:01:15 Middle\n1:00:00 Marker 3",
+            "an hour or longer uses H:MM:SS, and a blank label falls back to its number"
+        );
+    }
+
+    #[test]
+    fn export_selection_only_and_resample_writes_expected_frame_count_and_rate() {
+        let wav = Wav {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.25; 48_000],
+        };
+
+        let whole = prepare_export_wav(&wav, None, 48_000, None);
+        assert_eq!(whole.frames(), 48_000, "the whole take is unchanged");
+        assert_eq!(whole.sample_rate, 48_000);
+        assert_eq!(
+            whole.samples, wav.samples,
+            "a matching rate copies no samples"
+        );
+
+        // Half a second of take at double the rate is one second of 96 kHz audio.
+        let excerpt = prepare_export_wav(&wav, Some((1_000, 1_500)), 96_000, None);
+        assert_eq!(excerpt.frames(), 1_000, "500 frames become 1 000 at 96 kHz");
+        assert_eq!(excerpt.sample_rate, 96_000);
+        assert_eq!(excerpt.channels, 1);
+
+        // A selection running past the take is clamped to it before resampling.
+        let clamped = prepare_export_wav(&wav, Some((47_000, 99_000)), 48_000, None);
+        assert_eq!(clamped.frames(), 1_000);
+        assert_eq!(clamped.sample_rate, 48_000);
+    }
+
+    #[test]
     fn command_chords_match_both_rune_representations() {
         let command = rune::Mods {
             ctrl: true,
@@ -10273,6 +10951,8 @@ mod tests {
             path.clone(),
             ExportFormat::Wav(WavFormat::Pcm16),
             None,
+            None,
+            48_000,
         );
 
         let mut waited = 0;
@@ -10367,7 +11047,14 @@ mod tests {
             channels: 1,
             samples: vec![0.2; 480_000],
         };
-        let shared = spawn_export(Arc::new(wav), path.clone(), ExportFormat::Flac, None);
+        let shared = spawn_export(
+            Arc::new(wav),
+            path.clone(),
+            ExportFormat::Flac,
+            None,
+            None,
+            48_000,
+        );
 
         let mut cancelled = false;
         for _ in 0..5_000 {
@@ -13417,6 +14104,74 @@ mod tests {
             0,
             "the pre-roll saturates at the start"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn loop_stays_inside_the_selection_after_playback_starts() {
+        let (mut state, path) = edit_state(vec![0.2; 8_000 * 4], 8_000, "loop-wrap");
+        let selection = Selection::new(8_000, 16_000, 32_000);
+        state.selection = Some(selection);
+        state.toggle_loop();
+        assert!(state.loop_enabled, "the loop is on");
+        state.seek_frames(8_000);
+        state.start_playback();
+        assert!(state.is_playing(), "playback starts at the in point");
+
+        // 5 s at 8 kHz is 40 000 frames: five whole loop periods on a 4 s take, so the pull
+        // must wrap instead of running to the take's end.
+        state.advance(5.0);
+        let position = state.position_frames();
+        assert!(
+            (selection.start..=selection.end).contains(&position),
+            "the loop holds the playhead in the selection: {position}"
+        );
+        assert!(state.is_playing(), "looping never pauses at the out point");
+
+        state.advance(5.0);
+        let position = state.position_frames();
+        assert!(
+            (selection.start..=selection.end).contains(&position),
+            "a second span of playback stays in the selection: {position}"
+        );
+        assert!(state.is_playing());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clearing_the_selection_turns_the_loop_off_and_stops_at_the_end_guard() {
+        let (mut state, path) = edit_state(vec![0.2; 8_000 * 4], 8_000, "loop-clear");
+        let selection = Selection::new(8_000, 16_000, 32_000);
+        state.selection = Some(selection);
+        state.toggle_loop();
+        assert!(state.loop_enabled, "the loop is on with a selection");
+
+        // Esc / Home / End drop the selection; the lit button must not survive without a
+        // range, or the run would play straight past the out point.
+        state.clear_selection();
+        assert!(!state.loop_enabled, "no selection means no loop");
+        {
+            let Ok(loaded) = &state.loaded else {
+                panic!("the take loads")
+            };
+            let Playback::Silent(player) = &loaded.playback else {
+                panic!("a headless screen plays silently")
+            };
+            assert_eq!(
+                player.transport().loop_range(),
+                None,
+                "the transport's loop range is cleared"
+            );
+        }
+
+        // With the loop off the end guard is live again: a run past a selection stops on
+        // its out point instead of playing on.
+        state.selection = Some(selection);
+        state.seek_frames(12_000);
+        state.start_playback();
+        state.advance(2.0);
+        assert!(!state.is_playing(), "the run stops at the out point");
+        assert_eq!(state.position_frames(), 16_000, "the playhead rests on it");
         let _ = std::fs::remove_file(&path);
     }
 

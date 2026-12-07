@@ -21,7 +21,7 @@ mod player;
 mod preview;
 mod transport;
 
-pub use output::{Output, OutputError};
+pub use output::{Output, OutputDeviceInfo, OutputError, list_output_devices};
 pub use player::Player;
 pub use preview::Preview;
 pub use transport::Transport;

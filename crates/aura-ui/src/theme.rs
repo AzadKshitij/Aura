@@ -4,6 +4,8 @@
 //! The light palette is the canonical "Quiet Instrument" paper-and-ink set, and the dark palette
 //! is its warm-charcoal counterpart.
 
+use std::path::Path;
+
 use rune::color::{Color, hex};
 use rune::tok::{Family, TextStyle};
 
@@ -152,23 +154,110 @@ impl Theme {
 }
 
 /// The `--theme dark|light` choice, or `None` to follow the system.
+///
+/// The command line wins (snapshots and tests pass it explicitly); otherwise, in a live
+/// window, the appearance chosen last time is read from [`THEME_FILE_NAME`] beside the other
+/// settings (Slice 10).
 pub fn initial_dark() -> Option<bool> {
+    if let Some(choice) = cli_theme_choice() {
+        return Some(choice);
+    }
+    if rune::is_headless() {
+        return None;
+    }
+    load_saved_theme_from(&aura_ai::config::settings_dir().join(THEME_FILE_NAME))
+}
+
+/// The appearance a `--theme dark|light` argument selects, in either the `--theme value` or
+/// `--theme=value` form. `None` when no valid appearance is named, so the saved choice applies.
+fn cli_theme_choice() -> Option<bool> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--theme" {
-            return match args.next().as_deref() {
-                Some("dark") => Some(true),
-                Some("light") => Some(false),
-                _ => None,
-            };
-        }
         if let Some(value) = arg.strip_prefix("--theme=") {
-            return match value {
-                "dark" => Some(true),
-                "light" => Some(false),
-                _ => None,
-            };
+            if let Some(choice) = parse_theme(value) {
+                return Some(choice);
+            }
+        } else if arg == "--theme"
+            && let Some(choice) = args.next().as_deref().and_then(parse_theme)
+        {
+            return Some(choice);
         }
     }
     None
+}
+
+/// `dark` and `light` as the two explicit appearances; anything else is not a choice.
+fn parse_theme(value: &str) -> Option<bool> {
+    match value {
+        "dark" => Some(true),
+        "light" => Some(false),
+        _ => None,
+    }
+}
+
+/// The file the appearance choice is persisted in, beside `input-device.txt` (Slice 10).
+pub const THEME_FILE_NAME: &str = "theme.txt";
+
+/// Load the persisted appearance: `Some(true)` = Dark, `Some(false)` = Light, `None` = System.
+pub fn load_saved_theme_from(path: &Path) -> Option<bool> {
+    match std::fs::read_to_string(path).ok()?.trim() {
+        "dark" => Some(true),
+        "light" => Some(false),
+        _ => None,
+    }
+}
+
+/// Persist the appearance choice; `None` writes `system`, so following the OS stays explicit.
+pub fn save_theme_to(path: &Path, dark: Option<bool>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let value = match dark {
+        Some(true) => "dark",
+        Some(false) => "light",
+        None => "system",
+    };
+    std::fs::write(path, value)
+}
+
+/// The `Appearance` switch's index for a choice: `System`, `Light`, `Dark` (Slice 10).
+pub fn appearance_index(dark: Option<bool>) -> usize {
+    match dark {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_theme_round_trips_dark_light_and_system() {
+        let dir = std::env::temp_dir().join(format!("aura-ui-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(THEME_FILE_NAME);
+
+        assert_eq!(
+            load_saved_theme_from(&path),
+            None,
+            "no file yet means follow the system"
+        );
+
+        save_theme_to(&path, Some(true)).expect("save dark");
+        assert_eq!(load_saved_theme_from(&path), Some(true));
+
+        save_theme_to(&path, Some(false)).expect("save light");
+        assert_eq!(load_saved_theme_from(&path), Some(false));
+
+        save_theme_to(&path, None).expect("save system");
+        assert_eq!(load_saved_theme_from(&path), None);
+
+        // A hand-edited file with trailing whitespace is still the appearance it names.
+        std::fs::write(&path, " dark \r\n").expect("write a padded choice");
+        assert_eq!(load_saved_theme_from(&path), Some(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

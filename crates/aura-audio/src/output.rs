@@ -47,7 +47,8 @@
 //! rendered take, export and the saved project never see it. v1 switches the
 //! gain instantly with no click-safe ramp, so muting during playback may pop.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
@@ -57,7 +58,7 @@ use aura_dsp::resample::{resample_to, scaled_len};
 use aura_dsp::time_scale_speech;
 use aura_io::Wav;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize};
+use cpal::{BufferSize, DeviceId, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize};
 use thiserror::Error;
 
 use crate::player::Player;
@@ -128,6 +129,15 @@ pub enum OutputError {
     /// The device name could not be read.
     #[error("could not read the output device description: {0}")]
     DeviceDescription(#[source] cpal::Error),
+    /// Output devices could not be enumerated from the host.
+    #[error("could not list audio output devices: {0}")]
+    OutputDevices(#[source] cpal::Error),
+    /// The explicitly requested output device is no longer connected or invalid.
+    #[error("the selected output device is no longer available ({id})")]
+    DeviceNotFound {
+        /// Stable device identifier that could not be resolved.
+        id: String,
+    },
     /// The device's supported configurations could not be queried.
     #[error("could not query the output device's formats: {0}")]
     SupportedConfigs(#[source] cpal::Error),
@@ -319,6 +329,21 @@ fn device_to_take_frame(
     (scaled as f64 * f64::from(playback_rate)).round() as usize
 }
 
+/// The playback rate the buffer in the player was actually prepared at (Slice 7).
+///
+/// A speed change runs on a worker thread: the buffer is swapped in before the UI
+/// polls the change, so the frame mapping must follow the installed rate the moment
+/// it lands. `installed` stores that rate's `f32` bits, or zero when no install has
+/// happened and `playback_rate` is still the truth.
+fn active_rate(playback_rate: f32, installed: &AtomicU32) -> f32 {
+    let bits = installed.load(Ordering::Acquire);
+    if bits == 0 {
+        playback_rate
+    } else {
+        f32::from_bits(bits)
+    }
+}
+
 /// Take seconds as a take frame index, rounded and clamped the way
 /// [`Transport::seek_secs`](crate::Transport::seek_secs) clamps (Slice 7).
 fn take_frame_for_secs(secs: f64, take_rate: u32) -> usize {
@@ -379,6 +404,154 @@ fn stretch_wav(wav: &Arc<Wav>, rate: f32) -> Arc<Wav> {
         sample_rate: wav.sample_rate,
         channels: wav.channels,
         samples,
+    })
+}
+
+/// Install an already-prepared playback buffer at `new_rate`, keeping the take-frame
+/// position, the play state and the loop range (Slice 7).
+///
+/// The caller prepared `playback_wav` from the source `Arc` whose pointer is
+/// `source_ptr`, outside the player lock. This takes the lock exactly once and, while
+/// holding it, re-checks `generation` against `my_generation` and that pointer against
+/// the player's current source: a newer speed request, or a newer render installed by
+/// [`Output::adopt`] or [`Output::sync`], supersedes this buffer, so it is discarded
+/// without touching the player and without publishing a rate. The player's current
+/// frames are frames of the `old_rate` buffer, so they are mapped back to take frames
+/// and then forward through `new_rate`.
+///
+/// The install and the publish of `new_rate` into `installed` share the same lock, so
+/// a cancel on the UI thread can never land between them: the buffer and the frame
+/// mapping always agree. Returns whether the buffer was installed.
+#[allow(clippy::too_many_arguments)]
+fn install_rate_blocking_if_current(
+    shared: &Mutex<Player>,
+    playback_wav: Arc<Wav>,
+    source_ptr: usize,
+    take_rate: u32,
+    device_rate: u32,
+    old_rate: f32,
+    new_rate: f32,
+    generation: &AtomicU64,
+    my_generation: u64,
+    installed: &AtomicU32,
+) -> bool {
+    let mut player = lock_recover(shared);
+    if generation.load(Ordering::Acquire) != my_generation
+        || Arc::as_ptr(player.source_wav()) as usize != source_ptr
+    {
+        return false;
+    }
+    let playing = player.transport().is_playing();
+    let take_position = device_to_take_frame(
+        player.transport().position_frames(),
+        take_rate,
+        device_rate,
+        old_rate,
+    );
+    let take_loop = player.transport().loop_range().map(|(start, end)| {
+        (
+            device_to_take_frame(start, take_rate, device_rate, old_rate),
+            device_to_take_frame(end, take_rate, device_rate, old_rate),
+        )
+    });
+
+    let position = take_to_device_frame(take_position, take_rate, device_rate, new_rate);
+    let loop_range = take_loop.map(|(start, end)| {
+        (
+            take_to_device_frame(start, take_rate, device_rate, new_rate),
+            take_to_device_frame(end, take_rate, device_rate, new_rate),
+        )
+    });
+    player.replace_playback(playback_wav, position, playing, loop_range);
+    // Publish the installed rate before unlocking, so the frame mapping follows the
+    // buffer in the same critical section that swapped it in.
+    installed.store(new_rate.to_bits(), Ordering::Release);
+    true
+}
+
+/// Rebuild the playback buffer at `new_rate` and install it, on a worker thread (Slice 7).
+///
+/// The WSOLA stretch plus resample of a whole take must never run on the UI thread: that
+/// is what froze the window when the speed changed. The caller's only work is this spawn.
+/// `generation` is compared before the stretch (to skip obvious waste) and again under the
+/// player lock at install, together with the source pointer, so a newer speed request or a
+/// newer render discards this job; only the install that lands publishes into `installed`.
+///
+/// A render can land between the request and the install ([`Output::adopt`], [`Output::sync`])
+/// while the generation is unchanged, so the first install is discarded on the source pointer.
+/// That must not strand the request: the job retries once against the player's *current*
+/// source. If that also fails, it records `my_generation` in `rate_aborted`, so
+/// [`Output::poll_playback_rate`] can clear the pending state and retry from the UI thread;
+/// either way the pending speed and the poll's wake always settle.
+///
+/// Too many arguments is accepted here: the job is a plain function of its inputs, and
+/// bundling them into a struct would only add a type with no behaviour.
+#[allow(clippy::too_many_arguments)]
+fn spawn_rate_job(
+    shared: Arc<Mutex<Player>>,
+    source: Arc<Wav>,
+    take_rate: u32,
+    device_rate: u32,
+    old_rate: f32,
+    new_rate: f32,
+    generation: Arc<AtomicU64>,
+    my_generation: u64,
+    installed: Arc<AtomicU32>,
+    rate_aborted: Arc<AtomicU64>,
+) -> std::thread::JoinHandle<()> {
+    let source_ptr = Arc::as_ptr(&source) as usize;
+    std::thread::spawn(move || {
+        if generation.load(Ordering::Acquire) != my_generation {
+            return;
+        }
+        let playback_wav = prepare_playback_wav(&source, device_rate, new_rate);
+        if install_rate_blocking_if_current(
+            &shared,
+            playback_wav,
+            source_ptr,
+            take_rate,
+            device_rate,
+            old_rate,
+            new_rate,
+            &generation,
+            my_generation,
+            &installed,
+        ) {
+            return;
+        }
+        // The install was discarded. If the generation is gone a newer request owns the
+        // pending speed, so this job is done. Otherwise a render replaced the player's
+        // source while we stretched: retry once against that current source.
+        if generation.load(Ordering::Acquire) != my_generation {
+            return;
+        }
+        // Clone the `Arc` and take its pointer under one short lock, so the stretch below
+        // runs without holding the player lock and cannot block the audio callback.
+        let (retry_source, retry_ptr) = {
+            let player = lock_recover(&shared);
+            let retry_source = Arc::clone(player.source_wav());
+            let retry_ptr = Arc::as_ptr(&retry_source) as usize;
+            (retry_source, retry_ptr)
+        };
+        let retry_wav = prepare_playback_wav(&retry_source, device_rate, new_rate);
+        if !install_rate_blocking_if_current(
+            &shared,
+            retry_wav,
+            retry_ptr,
+            take_rate,
+            device_rate,
+            old_rate,
+            new_rate,
+            &generation,
+            my_generation,
+            &installed,
+        ) && generation.load(Ordering::Acquire) == my_generation
+        {
+            // The retry also lost its source, still under our generation: hand the request
+            // back to the UI so the pending state is cleared and retried against the source
+            // the player holds by then.
+            rate_aborted.store(my_generation, Ordering::Release);
+        }
     })
 }
 
@@ -603,12 +776,73 @@ where
         .map_err(OutputError::BuildStream)
 }
 
+/// Summary of one available audio output device (Slice 10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputDeviceInfo {
+    /// Stable identifier from `cpal::Device::id()`, suitable for saving in settings.
+    pub id: String,
+    /// Human-readable device name shown in the output picker.
+    pub name: String,
+    /// Whether this device is currently the OS default output device.
+    pub is_default: bool,
+    /// Default output sample rate reported by the device, if available.
+    pub default_sample_rate: Option<u32>,
+}
+
+/// List all available output devices, default device first and the rest sorted by name
+/// (Slice 10). Mirrors `aura_record::list_input_devices`.
+pub fn list_output_devices() -> Result<Vec<OutputDeviceInfo>, OutputError> {
+    let host = cpal::default_host();
+    let default_id = host
+        .default_output_device()
+        .and_then(|device| device.id().ok())
+        .map(|id| id.to_string());
+
+    let mut devices = Vec::new();
+    for device in host.output_devices().map_err(OutputError::OutputDevices)? {
+        let Ok(id) = device.id().map(|id| id.to_string()) else {
+            continue;
+        };
+        let Ok(description) = device.description() else {
+            continue;
+        };
+        let default_sample_rate = device
+            .default_output_config()
+            .ok()
+            .map(|config| config.sample_rate());
+        let is_default = default_id.as_deref() == Some(id.as_str());
+        devices.push(OutputDeviceInfo {
+            id,
+            name: description.name().to_owned(),
+            is_default,
+            default_sample_rate,
+        });
+    }
+    sort_output_devices(&mut devices);
+    Ok(devices)
+}
+
+/// Deterministic ordering for the output picker: OS default first, then case-insensitive
+/// name, then stable ID as tiebreaker.
+fn sort_output_devices(devices: &mut [OutputDeviceInfo]) {
+    devices.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 /// A live output stream driving a [`Player`].
 ///
 /// [`Output::new`] takes ownership of the [`Player`] (no copy of the rendered
-/// samples), opens the default device and starts the stream. The transport is
-/// paused, so the stream emits silence until [`Output::play`]. Dropping the
-/// handle stops the stream.
+/// samples), opens the default device and starts the stream; [`Output::open_device`]
+/// opens a named device instead (Slice 10). The transport is paused, so the stream
+/// emits silence until [`Output::play`]. Dropping the handle stops the stream.
 pub struct Output {
     stream: cpal::Stream,
     player: Arc<Mutex<Player>>,
@@ -619,6 +853,8 @@ pub struct Output {
     /// (Slice 8). Shared with the device callback like `monitor`, so Edit's meter
     /// never locks the audio thread.
     peak: Arc<AtomicU32>,
+    /// Stable identifier of the open device, if the backend reports one (Slice 10).
+    device_id: Option<String>,
     device_name: String,
     /// Sample rate of the take (project) frames exposed to callers.
     take_rate: u32,
@@ -630,6 +866,20 @@ pub struct Output {
     /// Playback speed multiplier (`1.0..=2.0`, Slice 7). Playback-only view state: the
     /// take, its frames, its edit list and export never see it.
     playback_rate: f32,
+    /// The speed a worker is preparing right now, if any (Slice 7). The old buffer keeps
+    /// playing until the new one is installed, so the window never freezes.
+    pending_rate: Option<f32>,
+    /// The generation that [`Output::pending_rate`] belongs to, so a job that could not
+    /// install can be told apart from a superseded one (Slice 7).
+    pending_generation: u64,
+    /// Bumped on every speed request so a superseded worker discards its result.
+    rate_generation: Arc<AtomicU64>,
+    /// The rate of the buffer a finished worker installed, as `f32` bits; zero means the
+    /// mapping should use [`Output::playback_rate`].
+    rate_installed: Arc<AtomicU32>,
+    /// The generation of a speed job whose install was discarded because the source kept
+    /// changing (zero means none), so [`Output::poll_playback_rate`] can retry it (Slice 7).
+    rate_aborted: Arc<AtomicU64>,
 }
 
 impl Output {
@@ -638,12 +888,34 @@ impl Output {
     /// Prefers the take's exact sample rate; when the device only supports
     /// other rates, resamples playback audio to the closest writable rate so
     /// playback runs at true speed on any hardware.
-    pub fn new(mut player: Player) -> Result<Self, OutputError> {
+    pub fn new(player: Player) -> Result<Self, OutputError> {
+        let host = cpal::default_host();
+        let device = host.default_output_device().ok_or(OutputError::NoDevice)?;
+        Self::from_device(player, device)
+    }
+
+    /// Open a specific output device by the [`OutputDeviceInfo::id`] that [`list_output_devices`]
+    /// returned (Slice 10).
+    pub fn open_device(player: Player, device_id: &str) -> Result<Self, OutputError> {
+        let host = cpal::default_host();
+        let parsed = DeviceId::from_str(device_id).map_err(|_| OutputError::DeviceNotFound {
+            id: device_id.to_owned(),
+        })?;
+        let device = host
+            .device_by_id(&parsed)
+            .ok_or_else(|| OutputError::DeviceNotFound {
+                id: device_id.to_owned(),
+            })?;
+        Self::from_device(player, device)
+    }
+
+    /// Open `device` and take ownership of `player`: the shared tail of [`Output::new`] and
+    /// [`Output::open_device`].
+    fn from_device(mut player: Player, device: cpal::Device) -> Result<Self, OutputError> {
         let take_rate = player.preview().sample_rate();
         let take_channels = usize::from(player.preview().channels()).max(1);
 
-        let host = cpal::default_host();
-        let device = host.default_output_device().ok_or(OutputError::NoDevice)?;
+        let device_id = device.id().ok().map(|id| id.to_string());
         let device_name = device
             .description()
             .map_err(OutputError::DeviceDescription)?
@@ -729,6 +1001,7 @@ impl Output {
             player: shared,
             monitor,
             peak,
+            device_id,
             device_name,
             take_rate,
             sample_rate: negotiated.sample_rate,
@@ -736,12 +1009,22 @@ impl Output {
             buffer_size,
             buffer_fixed,
             playback_rate: MIN_PLAYBACK_RATE,
+            pending_rate: None,
+            pending_generation: 0,
+            rate_generation: Arc::new(AtomicU64::new(0)),
+            rate_installed: Arc::new(AtomicU32::new(0)),
+            rate_aborted: Arc::new(AtomicU64::new(0)),
         })
     }
 
     /// Human-readable name of the negotiated output device.
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    /// Stable identifier of the open device, if the backend reports one (Slice 10).
+    pub fn device_id(&self) -> Option<&str> {
+        self.device_id.as_deref()
     }
 
     /// Negotiated device sample rate, in Hz.
@@ -772,7 +1055,12 @@ impl Output {
     /// paused transport at a clamped position. Returns whether a re-render
     /// happened.
     pub fn sync(&self, project: &Project) -> bool {
-        sync_player(&self.player, project, self.sample_rate, self.playback_rate)
+        sync_player(
+            &self.player,
+            project,
+            self.sample_rate,
+            self.active_playback_rate(),
+        )
     }
 
     /// Adopt an already-rendered take into the shared player without rendering (D-18).
@@ -785,7 +1073,7 @@ impl Output {
             project,
             rendered,
             self.sample_rate,
-            self.playback_rate,
+            self.active_playback_rate(),
         )
     }
 
@@ -845,49 +1133,115 @@ impl Output {
 
     /// Change the playback speed (`1×`–`2×`, natural pitch, Slice 7).
     ///
-    /// The playback buffer is rebuilt from the take-rate render off the audio
-    /// thread, keeping the current take-frame position, the play state and the loop
-    /// range. The take, its length, its edit list and export are untouched.
+    /// The playback buffer is rebuilt from the take-rate render on a worker thread, keeping
+    /// the current take-frame position, the play state and the loop range. Nothing here
+    /// stretches audio: a whole-take WSOLA used to run on the UI thread and froze the window
+    /// for the length of the take, so the request only clones an `Arc` and spawns. The old
+    /// buffer keeps playing until [`Self::poll_playback_rate`] sees the new one installed.
+    /// The take, its length, its edit list and export are untouched.
+    ///
+    /// The active rate, the source and the generation bump are taken under the player lock,
+    /// so a worker's install-and-publish cannot interleave with a request or a cancel.
     pub fn set_playback_rate(&mut self, rate: f32) {
         let rate = if rate.is_finite() {
             rate.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE)
         } else {
             MIN_PLAYBACK_RATE
         };
-        if (rate - self.playback_rate).abs() < f32::EPSILON {
+        if self
+            .pending_rate
+            .is_some_and(|pending| (rate - pending).abs() < f32::EPSILON)
+        {
             return;
         }
+        // Snapshot under the player lock: an install holds the lock while it swaps the
+        // buffer and publishes its rate, so this sees them together, and the generation
+        // bump below cannot interleave with one.
+        let guard = self.lock_player();
+        let active = self.active_playback_rate();
+        if (rate - active).abs() < f32::EPSILON {
+            // Back to the speed already installed: cancel an in-flight change so a fast
+            // `1×` → `2×` → `1×` does not leave the buffer at a stale speed.
+            self.rate_generation.fetch_add(1, Ordering::AcqRel);
+            drop(guard);
+            self.pending_rate = None;
+            self.pending_generation = 0;
+            return;
+        }
+        let source = Arc::clone(guard.source_wav());
+        let my_generation = self.rate_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        drop(guard);
 
-        let take_position = self.position_frames();
-        let playing = self.is_playing();
-        let loop_range = self.lock_player().transport().loop_range();
-        let loop_take = loop_range.map(|(start, end)| {
-            (
-                self.device_to_take_frame(start),
-                self.device_to_take_frame(end),
-            )
-        });
-        let source = {
-            let player = self.lock_player();
-            Arc::clone(player.source_wav())
+        self.pending_rate = Some(rate);
+        self.pending_generation = my_generation;
+        // The handle is dropped on purpose: the worker owns the job and publishes its result.
+        drop(spawn_rate_job(
+            Arc::clone(&self.player),
+            source,
+            self.take_rate,
+            self.sample_rate,
+            active,
+            rate,
+            Arc::clone(&self.rate_generation),
+            my_generation,
+            Arc::clone(&self.rate_installed),
+            Arc::clone(&self.rate_aborted),
+        ));
+    }
+
+    /// Take a finished speed change, if one landed (Slice 7). Returns whether it did.
+    ///
+    /// The worker installs the buffer and publishes its rate; this makes that rate the
+    /// active one and clears the pending request, so Edit can redraw a settled control.
+    ///
+    /// If the worker could not install because a render replaced the source under it, it
+    /// records its generation in `rate_aborted`. This clears the pending state (ending the
+    /// 16 ms wake) and retries the speed from here against the source the player now holds.
+    pub fn poll_playback_rate(&mut self) -> bool {
+        let Some(pending) = self.pending_rate else {
+            return false;
         };
+        if self.rate_aborted.load(Ordering::Acquire) == self.pending_generation {
+            self.pending_rate = None;
+            self.pending_generation = 0;
+            self.rate_aborted.store(0, Ordering::Release);
+            self.rate_installed.store(0, Ordering::Release);
+            // Nothing to retry when the buffer is already at the requested speed.
+            if (pending - self.active_playback_rate()).abs() < f32::EPSILON {
+                return false;
+            }
+            self.set_playback_rate(pending);
+            return true;
+        }
+        let bits = self.rate_installed.load(Ordering::Acquire);
+        if bits == 0 {
+            return false;
+        }
+        let installed = f32::from_bits(bits);
+        if (installed - pending).abs() >= 1e-6 {
+            return false;
+        }
+        self.playback_rate = installed;
+        self.pending_rate = None;
+        self.pending_generation = 0;
+        self.rate_installed.store(0, Ordering::Release);
+        true
+    }
 
-        self.playback_rate = rate;
-        let playback_wav = prepare_playback_wav(&source, self.sample_rate, rate);
-        let device_position = self.take_to_device_frame(take_position);
-        let device_loop = loop_take.map(|(start, end)| {
-            (
-                self.take_to_device_frame(start),
-                self.take_to_device_frame(end),
-            )
-        });
-        self.lock_player()
-            .replace_playback(playback_wav, device_position, playing, device_loop);
+    /// The speed a worker is still preparing, if any (Slice 7).
+    pub fn pending_playback_rate(&self) -> Option<f32> {
+        self.pending_rate
     }
 
     /// The playback speed the transport is running at (Slice 7).
     pub fn playback_rate(&self) -> f32 {
-        self.playback_rate
+        self.active_playback_rate()
+    }
+
+    /// The rate the buffer in the player is actually at: one a finished worker published,
+    /// otherwise [`Output::playback_rate`] (Slice 7).
+    fn active_playback_rate(&self) -> f32 {
+        active_rate(self.playback_rate, &self.rate_installed)
     }
 
     /// Whether playback is currently running.
@@ -941,13 +1295,23 @@ impl Output {
     /// A take frame as a frame of the playback buffer: the take frame is divided by
     /// the playback speed, then mapped from the take's rate to the device's (Slice 7).
     fn take_to_device_frame(&self, frame: usize) -> usize {
-        take_to_device_frame(frame, self.take_rate, self.sample_rate, self.playback_rate)
+        take_to_device_frame(
+            frame,
+            self.take_rate,
+            self.sample_rate,
+            self.active_playback_rate(),
+        )
     }
 
     /// The inverse of [`Self::take_to_device_frame`], so callers only ever see take
     /// frames however the buffer was prepared (Slice 7).
     fn device_to_take_frame(&self, frame: usize) -> usize {
-        device_to_take_frame(frame, self.take_rate, self.sample_rate, self.playback_rate)
+        device_to_take_frame(
+            frame,
+            self.take_rate,
+            self.sample_rate,
+            self.active_playback_rate(),
+        )
     }
 
     fn run(&self, command: Command) {
@@ -1643,5 +2007,405 @@ mod tests {
         let dev_frame = scale_frame(2_400, 48_000, device_rate);
         assert_eq!(dev_frame, 2_205);
         assert_eq!(scale_frame(dev_frame, device_rate, 48_000), 2_400);
+    }
+
+    #[test]
+    fn installing_a_playback_rate_maps_position_and_loop() {
+        // A 48 kHz ramp so every take frame is distinguishable after the stretch.
+        let samples: Vec<f32> = (0..4_800).map(|index| index as f32 / 4_800.0).collect();
+        let project = Project::new(Wav {
+            sample_rate: RATE,
+            channels: 1,
+            samples,
+        });
+        let mut player = Player::new(&project);
+        player.transport_mut().seek_frames(2_400);
+        player.transport_mut().set_loop_range(Some((1_200, 3_600)));
+        player.transport_mut().play();
+        let source = Arc::clone(player.source_wav());
+        let source_ptr = Arc::as_ptr(&source) as usize;
+        let shared = Mutex::new(player);
+        let generation = AtomicU64::new(1);
+        let installed = AtomicU32::new(0);
+
+        // 2× halves the buffer: the 0.1 s take becomes 2 400 frames.
+        let at_2x = prepare_playback_wav(&source, RATE, 2.0);
+        assert!(
+            install_rate_blocking_if_current(
+                &shared,
+                at_2x,
+                source_ptr,
+                RATE,
+                RATE,
+                1.0,
+                2.0,
+                &generation,
+                1,
+                &installed,
+            ),
+            "the install lands on the current source and generation"
+        );
+        assert_eq!(
+            f32::from_bits(installed.load(Ordering::Acquire)),
+            2.0,
+            "the install publishes its rate together with the buffer"
+        );
+        {
+            let player = shared.lock().unwrap();
+            assert_eq!(player.preview().frames(), 2_400, "2× halves the buffer");
+            assert_eq!(
+                player.transport().position_frames(),
+                1_200,
+                "0.05 s of take is half the buffer at 2×"
+            );
+            assert_eq!(
+                player.transport().loop_range(),
+                Some((600, 1_800)),
+                "the loop maps through the new rate"
+            );
+            assert!(player.transport().is_playing(), "the install never pauses");
+        }
+
+        // Back to real time: the mappings come back to the take's own frames.
+        let at_1x = prepare_playback_wav(&source, RATE, 1.0);
+        assert!(install_rate_blocking_if_current(
+            &shared,
+            at_1x,
+            source_ptr,
+            RATE,
+            RATE,
+            2.0,
+            1.0,
+            &generation,
+            1,
+            &installed,
+        ));
+        {
+            let player = shared.lock().unwrap();
+            assert_eq!(player.preview().frames(), 4_800, "1× is the whole take");
+            assert_eq!(player.transport().position_frames(), 2_400);
+            assert_eq!(player.transport().loop_range(), Some((1_200, 3_600)));
+            assert!(player.transport().is_playing());
+        }
+        assert_eq!(f32::from_bits(installed.load(Ordering::Acquire)), 1.0);
+    }
+
+    #[test]
+    fn a_stale_rate_job_does_not_install_over_a_new_render() {
+        // A 48 kHz ramp so every take frame is distinguishable after the stretch.
+        let samples: Vec<f32> = (0..4_800).map(|index| index as f32 / 4_800.0).collect();
+        let project = Project::new(Wav {
+            sample_rate: RATE,
+            channels: 1,
+            samples,
+        });
+        let mut player = Player::new(&project);
+        player.transport_mut().seek_frames(2_400);
+        player.transport_mut().set_loop_range(Some((1_200, 3_600)));
+        let source = Arc::clone(player.source_wav());
+        let source_ptr = Arc::as_ptr(&source) as usize;
+        let shared = Mutex::new(player);
+        let generation = AtomicU64::new(1);
+        let installed = AtomicU32::new(0);
+
+        // The buffer was built from a source the player no longer holds: `adopt`/`sync`
+        // installed a new render while the worker stretched, so its pointer is stale.
+        let superseded_source = Arc::new(Wav {
+            sample_rate: RATE,
+            channels: 1,
+            samples: vec![0.5; 4_800],
+        });
+        let stale_wav = prepare_playback_wav(&superseded_source, RATE, 2.0);
+        assert!(
+            !install_rate_blocking_if_current(
+                &shared,
+                stale_wav,
+                Arc::as_ptr(&superseded_source) as usize,
+                RATE,
+                RATE,
+                1.0,
+                2.0,
+                &generation,
+                1,
+                &installed,
+            ),
+            "a buffer built from a superseded source is discarded"
+        );
+        {
+            let player = shared.lock().unwrap();
+            assert_eq!(
+                player.preview().frames(),
+                4_800,
+                "the player keeps its current render"
+            );
+            assert_eq!(
+                player.transport().position_frames(),
+                2_400,
+                "the position is untouched by a discarded install"
+            );
+            assert_eq!(
+                player.transport().loop_range(),
+                Some((1_200, 3_600)),
+                "the loop is untouched by a discarded install"
+            );
+            assert!(
+                !player.transport().is_playing(),
+                "the play state is untouched"
+            );
+        }
+        assert_eq!(
+            installed.load(Ordering::Acquire),
+            0,
+            "a discarded source publishes no rate"
+        );
+
+        // A generation the UI has already bumped past is discarded the same way.
+        let current_wav = prepare_playback_wav(&source, RATE, 2.0);
+        assert!(
+            !install_rate_blocking_if_current(
+                &shared,
+                current_wav,
+                source_ptr,
+                RATE,
+                RATE,
+                1.0,
+                2.0,
+                &generation,
+                0,
+                &installed,
+            ),
+            "a superseded generation is discarded"
+        );
+        assert_eq!(
+            shared.lock().unwrap().preview().frames(),
+            4_800,
+            "a superseded generation leaves the buffer alone"
+        );
+        assert_eq!(
+            installed.load(Ordering::Acquire),
+            0,
+            "a discarded generation publishes no rate"
+        );
+
+        // The right source and generation installs.
+        let current_wav = prepare_playback_wav(&source, RATE, 2.0);
+        assert!(install_rate_blocking_if_current(
+            &shared,
+            current_wav,
+            source_ptr,
+            RATE,
+            RATE,
+            1.0,
+            2.0,
+            &generation,
+            1,
+            &installed,
+        ));
+        {
+            let player = shared.lock().unwrap();
+            assert_eq!(player.preview().frames(), 2_400, "2× halves the buffer");
+            assert_eq!(
+                player.transport().position_frames(),
+                1_200,
+                "the position maps through the new rate"
+            );
+            assert_eq!(
+                player.transport().loop_range(),
+                Some((600, 1_800)),
+                "the loop maps through the new rate"
+            );
+        }
+        assert_eq!(
+            f32::from_bits(installed.load(Ordering::Acquire)),
+            2.0,
+            "the install publishes its rate"
+        );
+    }
+
+    #[test]
+    fn spawn_rate_job_returns_before_the_stretch_finishes() {
+        // Two seconds at 48 kHz: long enough that a main-thread stretch is measurable.
+        let samples: Vec<f32> = (0..RATE as usize * 2)
+            .map(|index| (index as f32 * 0.01).sin() * 0.5)
+            .collect();
+        let project = Project::new(Wav {
+            sample_rate: RATE,
+            channels: 1,
+            samples,
+        });
+        let player = Player::new(&project);
+        let source = Arc::clone(player.source_wav());
+        let shared = Arc::new(Mutex::new(player));
+        let generation = Arc::new(AtomicU64::new(0));
+        let installed = Arc::new(AtomicU32::new(0));
+        let rate_aborted = Arc::new(AtomicU64::new(0));
+
+        let started = std::time::Instant::now();
+        let handle = spawn_rate_job(
+            Arc::clone(&shared),
+            source,
+            RATE,
+            RATE,
+            1.0,
+            2.0,
+            Arc::clone(&generation),
+            0,
+            Arc::clone(&installed),
+            rate_aborted,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "the caller must not be stretched on: {elapsed:?}"
+        );
+
+        handle.join().expect("the rate job finishes");
+        assert_eq!(
+            f32::from_bits(installed.load(Ordering::Acquire)),
+            2.0,
+            "the finished job publishes the installed rate"
+        );
+        assert_eq!(
+            shared.lock().unwrap().preview().frames(),
+            RATE as usize,
+            "2× halves the playback buffer"
+        );
+    }
+
+    #[test]
+    fn a_stale_rate_job_retries_against_the_new_source() {
+        // A 48 kHz ramp the player actually holds.
+        let samples: Vec<f32> = (0..4_800).map(|index| index as f32 / 4_800.0).collect();
+        let project = Project::new(Wav {
+            sample_rate: RATE,
+            channels: 1,
+            samples,
+        });
+        let mut player = Player::new(&project);
+        player.transport_mut().seek_frames(2_400);
+        player.transport_mut().play();
+        let shared = Arc::new(Mutex::new(player));
+        let generation = Arc::new(AtomicU64::new(1));
+        let installed = Arc::new(AtomicU32::new(0));
+        let aborted = Arc::new(AtomicU64::new(0));
+
+        // The job is handed a render the player no longer holds, as when `adopt`/`sync`
+        // installed a new render while the worker stretched: the first install is discarded.
+        let superseded = Arc::new(Wav {
+            sample_rate: RATE,
+            channels: 1,
+            samples: vec![0.5; 9_600],
+        });
+
+        spawn_rate_job(
+            Arc::clone(&shared),
+            superseded,
+            RATE,
+            RATE,
+            1.0,
+            2.0,
+            Arc::clone(&generation),
+            1,
+            Arc::clone(&installed),
+            Arc::clone(&aborted),
+        )
+        .join()
+        .expect("the rate job finishes");
+
+        {
+            let player = shared.lock().unwrap();
+            let current_frames = player.source_wav().frames();
+            assert_eq!(
+                player.preview().frames(),
+                current_frames / 2,
+                "2× halves the player's own current source, not the stale one"
+            );
+            assert_eq!(
+                player.transport().position_frames(),
+                1_200,
+                "0.05 s of take is half the buffer at 2×"
+            );
+            assert!(player.transport().is_playing(), "the retry never pauses");
+        }
+        assert_eq!(
+            f32::from_bits(installed.load(Ordering::Acquire)),
+            2.0,
+            "the retry publishes its rate"
+        );
+        assert_eq!(
+            aborted.load(Ordering::Acquire),
+            0,
+            "a retry that installs records no abort"
+        );
+
+        // A generation the UI has already bumped past still installs nothing at all.
+        let stale = Arc::new(Wav {
+            sample_rate: RATE,
+            channels: 1,
+            samples: vec![0.5; 9_600],
+        });
+        let frames_before = shared.lock().unwrap().preview().frames();
+        spawn_rate_job(
+            Arc::clone(&shared),
+            stale,
+            RATE,
+            RATE,
+            2.0,
+            1.0,
+            Arc::clone(&generation),
+            0,
+            Arc::clone(&installed),
+            Arc::clone(&aborted),
+        )
+        .join()
+        .expect("the stale job finishes");
+        {
+            let player = shared.lock().unwrap();
+            assert_eq!(
+                player.preview().frames(),
+                frames_before,
+                "a mismatched generation installs nothing"
+            );
+        }
+        assert_eq!(
+            f32::from_bits(installed.load(Ordering::Acquire)),
+            2.0,
+            "a mismatched generation publishes no new rate"
+        );
+        assert_eq!(
+            aborted.load(Ordering::Acquire),
+            0,
+            "a mismatched generation records no abort"
+        );
+    }
+
+    #[test]
+    fn sort_output_devices_puts_default_first_then_alphabetical() {
+        let mut devices = vec![
+            OutputDeviceInfo {
+                id: "wasapi:3".into(),
+                name: "Speakers (USB DAC)".into(),
+                is_default: false,
+                default_sample_rate: Some(48_000),
+            },
+            OutputDeviceInfo {
+                id: "wasapi:1".into(),
+                name: "headphones".into(),
+                is_default: false,
+                default_sample_rate: Some(44_100),
+            },
+            OutputDeviceInfo {
+                id: "wasapi:2".into(),
+                name: "Studio Monitor".into(),
+                is_default: true,
+                default_sample_rate: Some(48_000),
+            },
+        ];
+        sort_output_devices(&mut devices);
+        let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["Studio Monitor", "headphones", "Speakers (USB DAC)"]
+        );
     }
 }

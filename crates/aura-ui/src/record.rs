@@ -33,13 +33,13 @@ use rune::{
 };
 
 use crate::components::{
-    ChipTone, button_icon, button_secondary, button_with_icon, chip as chip_component, title_bar,
-    title_bar_with,
+    ChipTone, button_icon, button_secondary, button_with_icon, chip as chip_component, segmented,
+    title_bar, title_bar_with,
 };
 use crate::edit;
 use crate::icons::{Glyph, icon, icon_at};
 use crate::library;
-use crate::theme::{MOTION, Theme, initial_dark, radius, space};
+use crate::theme::{MOTION, Theme, appearance_index, initial_dark, radius, space};
 use crate::timecode::{format_khz, format_timecode, seconds_to_tenths};
 
 /// Meter track width in points.
@@ -290,6 +290,11 @@ impl State {
     /// Show a launch problem (a project that would not load) inline on Record, never a modal.
     pub fn set_notice(&mut self, message: String) {
         self.notice = Some(message);
+    }
+
+    /// Apply an appearance chosen in the shell (Slice 10): the record page repaints in it.
+    pub fn set_dark(&mut self, dark: Option<bool>) {
+        self.dark = dark;
     }
 
     /// The launch notice, for the UI and tests.
@@ -795,6 +800,12 @@ pub trait Host: 'static {
     /// Open a file the person picked or dropped. The app shell replaces the screen with the
     /// opening take; a host that only draws Record ignores it.
     fn open_path(&mut self, _path: PathBuf) {}
+    /// Choose the appearance (`System / Light / Dark`); the app shell repaints and remembers it.
+    fn set_theme(&mut self, _dark: Option<bool>) {}
+    /// The appearance currently chosen, or `None` for System, for the `Appearance` switch.
+    fn theme_choice(&self) -> Option<bool> {
+        None
+    }
 }
 
 impl Host for State {
@@ -910,9 +921,11 @@ pub fn view<S: Host>(shell: &S, cx: &mut Cx<S>) -> El {
     }
     // REC-12: the menu, then the map and About over it, in the order they open.
     if state.menu_open {
-        root = root
-            .child(menu_scrim::<S>(&theme))
-            .child(menu_popover::<S>(state, &theme));
+        root = root.child(menu_scrim::<S>(&theme)).child(menu_popover::<S>(
+            state,
+            &theme,
+            shell.theme_choice(),
+        ));
     }
     if state.shortcuts_open {
         root = root
@@ -945,9 +958,9 @@ fn sheet_scrim() -> El {
         .fill(Color::BLACK.alpha(0.20))
 }
 
-/// The `···` overflow (REC-12): open a recording, the recent projects, the keyboard map and
-/// About. Anchored under its trigger in the title bar.
-fn menu_popover<S: Host>(state: &State, t: &Theme) -> El {
+/// The `···` overflow (REC-12): open a recording, the recent projects, the appearance, the
+/// keyboard map and About. Anchored under its trigger in the title bar.
+fn menu_popover<S: Host>(state: &State, t: &Theme, theme_choice: Option<bool>) -> El {
     let mut list = col().w(236.0).gap(2.0);
     list = list.child(menu_entry::<S>(
         t,
@@ -998,6 +1011,22 @@ fn menu_popover<S: Host>(state: &State, t: &Theme) -> El {
         }
     }
     list = list
+        .child(menu_divider(t))
+        .child(menu_label(t, "Appearance"))
+        .child(row().w_full().px(space::XS).child(segmented::<S>(
+            t,
+            &["System", "Light", "Dark"],
+            appearance_index(theme_choice),
+            "Appearance",
+            false,
+            |s, index| {
+                s.set_theme(match index {
+                    1 => Some(false),
+                    2 => Some(true),
+                    _ => None,
+                });
+            },
+        )))
         .child(menu_divider(t))
         .child(menu_entry::<S>(
             t,

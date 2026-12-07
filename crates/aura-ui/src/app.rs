@@ -194,6 +194,28 @@ impl State {
         self.screen = Screen::Record(Box::default());
     }
 
+    /// Choose the appearance (`System / Light / Dark`): repaint in it, carry it to the Record
+    /// screen, and remember it for the next launch (Slice 10).
+    pub fn set_theme(&mut self, dark: Option<bool>) {
+        self.choose_theme(dark);
+    }
+
+    /// The body of [`State::set_theme`], named apart so the two `Host` impls below can forward
+    /// to it without recursing into their own trait method of the same name.
+    fn choose_theme(&mut self, dark: Option<bool>) {
+        self.dark = dark;
+        if let Screen::Record(record) = &mut self.screen {
+            record.set_dark(dark);
+        }
+        // A headless snapshot has no person to remember, and must not write into their settings.
+        if !rune::is_headless() {
+            let _ = crate::theme::save_theme_to(
+                &aura_ai::config::settings_dir().join(crate::theme::THEME_FILE_NAME),
+                dark,
+            );
+        }
+    }
+
     /// Turn a finished opening into Edit, or restore the screen it came from with the real notice
     /// when it fails (MOD-04). Shared by [`poll`] and the snapshot settle, so both take the one
     /// code path.
@@ -277,8 +299,9 @@ impl State {
         }
     }
 
-    /// A `--scene menu` hook: open the `Â·Â·Â·` overflow over a selection for a snapshot.
+    /// A `--scene menu` hook: open the `···` overflow over a selection for a snapshot.
     pub fn scene_menu(&mut self) {
+        self.settle_open();
         if let Screen::Edit(edit) = &mut self.screen {
             edit.scene_menu();
         }
@@ -352,6 +375,15 @@ impl record::Host for State {
     fn open_path(&mut self, path: PathBuf) {
         self.open_file(&path);
     }
+
+    /// The Record menu's `Appearance` switch, applied to the whole window (Slice 10).
+    fn set_theme(&mut self, dark: Option<bool>) {
+        self.choose_theme(dark);
+    }
+
+    fn theme_choice(&self) -> Option<bool> {
+        self.dark
+    }
 }
 
 impl edit::Host for State {
@@ -371,6 +403,15 @@ impl edit::Host for State {
 
     fn leave_edit(&mut self) {
         self.show_record();
+    }
+
+    /// The Edit menu's `Appearance` switch, applied to the whole window (Slice 10).
+    fn set_theme(&mut self, dark: Option<bool>) {
+        self.choose_theme(dark);
+    }
+
+    fn theme_choice(&self) -> Option<bool> {
+        self.dark
     }
 }
 
