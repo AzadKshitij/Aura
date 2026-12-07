@@ -276,6 +276,9 @@ pub struct State {
     drag_max_travel: f32,
     /// Deadline until which the brief `⌭` zero-crossing snap indicator stays visible (EDT-03).
     snap_indicator_until: Option<f64>,
+    /// The opposite edge (in frames) held still while a selection-in or selection-out handle is
+    /// dragged, so the other edge resizes against it.
+    edge_drag_fixed: Option<usize>,
     /// Whether the Fade button's small menu is open (EDT-13).
     fade_menu: bool,
     /// Whether the Silence button's popover is open (Silence selection + Truncate silence).
@@ -1350,6 +1353,7 @@ impl State {
             drag_anchor: None,
             drag_max_travel: 0.0,
             snap_indicator_until: None,
+            edge_drag_fixed: None,
             fade_menu: false,
             silence_menu: false,
             truncate_expanded: false,
@@ -1570,6 +1574,67 @@ impl State {
         self.zoom_to(target);
     }
 
+    /// Zoom in (`zoom_in`) or out around `anchor_secs`, keeping it at screen fraction `fraction`
+    /// of the viewport (`0.0..=1.0`) so the time under the pointer stays put (Slice 6).
+    pub fn zoom_at_time(&mut self, zoom_in: bool, anchor_secs: f64, fraction: f64) {
+        if self.sample_rate == 0
+            || self.duration_secs <= 0.0
+            || !anchor_secs.is_finite()
+            || !fraction.is_finite()
+        {
+            return;
+        }
+        let target = if zoom_in {
+            next_zoom_step(self.zoom_percent)
+        } else {
+            previous_zoom_step(self.zoom_percent)
+        };
+        self.zoom_percent = target.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.view = zoom_view(
+            self.duration_secs,
+            self.zoom_percent,
+            anchor_secs.clamp(0.0, self.duration_secs),
+            fraction.clamp(0.0, 1.0),
+        );
+    }
+
+    /// Shift a zoomed-in viewport horizontally by `delta_secs`, clamped to the take (Slice 6).
+    pub fn pan_by_secs(&mut self, delta_secs: f64) {
+        if self.zoom_percent <= 100.0 + 1e-9 || self.duration_secs <= 0.0 || !delta_secs.is_finite()
+        {
+            return;
+        }
+        let span = self.current_view_span();
+        let max_start = (self.duration_secs - span).max(0.0);
+        let start = (self.view.start_secs + delta_secs).clamp(0.0, max_start);
+        self.view = View {
+            start_secs: start,
+            end_secs: (start + span).min(self.duration_secs),
+        };
+    }
+
+    /// Center a zoomed-in viewport on `center_secs`, clamped to the take (Slice 6 minimap drag).
+    pub fn pan_to_center_secs(&mut self, center_secs: f64) {
+        if self.zoom_percent <= 100.0 + 1e-9
+            || self.duration_secs <= 0.0
+            || !center_secs.is_finite()
+        {
+            return;
+        }
+        let span = self.current_view_span();
+        let max_start = (self.duration_secs - span).max(0.0);
+        let start = (center_secs - span * 0.5).clamp(0.0, max_start);
+        self.view = View {
+            start_secs: start,
+            end_secs: (start + span).min(self.duration_secs),
+        };
+    }
+
+    /// The visible span, never longer than the take.
+    fn current_view_span(&self) -> f64 {
+        self.view.span().min(self.duration_secs)
+    }
+
     /// `0` or `Fit`: the whole take at 100%.
     fn zoom_fit(&mut self) {
         self.zoom_percent = 100.0;
@@ -1653,12 +1718,24 @@ impl State {
         if anchor.is_none() {
             return false;
         }
-        let Some(mut selection) = self.selection else {
+        let Some(selection) = self.selection else {
             return false;
         };
+        let (selection, snapped) = self.snap_selection_edges(selection);
+        self.snap_indicator_until = snapped.then_some(now + SNAP_INDICATOR_SECS);
+        self.selection = (!selection.is_empty()).then_some(selection);
+        self.sync_gain_readout();
+        snapped
+    }
+
+    /// Snap `selection` edges to the nearest zero crossing within ±5 ms (`ZERO_CROSSING_SNAP_MS`),
+    /// after growing a selection that is shorter than `MIN_SELECTION_MS` (EDT-03, EDT-11).
+    /// Returns the selection to keep and whether either edge actually snapped.
+    fn snap_selection_edges(&self, selection: Selection) -> (Selection, bool) {
         let total = self.take_frames();
         let min_frames =
             ((MIN_SELECTION_MS / 1000.0) * f64::from(self.sample_rate)).ceil() as usize;
+        let mut selection = selection;
         if selection.len() < min_frames {
             selection = Selection::new(
                 selection.start,
@@ -1667,32 +1744,72 @@ impl State {
             );
         }
 
-        // EDT-03: snap both edges to the nearest zero crossing within ±5 ms.
-        let mut snapped = false;
-        if let Ok(loaded) = &self.loaded
-            && self.sample_rate > 0
-        {
-            let radius =
-                ((ZERO_CROSSING_SNAP_MS / 1000.0) * f64::from(self.sample_rate)).round() as usize;
-            let channels = usize::from(loaded.rendered.channels);
-            let samples = &loaded.rendered.samples;
-            let snapped_start =
-                snap_zero_crossing_interleaved(samples, channels, selection.start, radius)
-                    .unwrap_or(selection.start);
-            let snapped_end =
-                snap_zero_crossing_interleaved(samples, channels, selection.end, radius)
-                    .unwrap_or(selection.end);
-            if snapped_end > snapped_start
-                && (snapped_end - snapped_start) >= min_frames.min(total)
-                && (snapped_start != selection.start || snapped_end != selection.end)
-            {
-                selection = Selection::new(snapped_start, snapped_end, total);
-                snapped = true;
-            }
+        let Ok(loaded) = &self.loaded else {
+            return (selection, false);
+        };
+        if self.sample_rate == 0 {
+            return (selection, false);
         }
+        // EDT-03: snap both edges to the nearest zero crossing within ±5 ms.
+        let radius =
+            ((ZERO_CROSSING_SNAP_MS / 1000.0) * f64::from(self.sample_rate)).round() as usize;
+        let channels = usize::from(loaded.rendered.channels);
+        let samples = &loaded.rendered.samples;
+        let snapped_start =
+            snap_zero_crossing_interleaved(samples, channels, selection.start, radius)
+                .unwrap_or(selection.start);
+        let snapped_end = snap_zero_crossing_interleaved(samples, channels, selection.end, radius)
+            .unwrap_or(selection.end);
+        if snapped_end > snapped_start
+            && (snapped_end - snapped_start) >= min_frames.min(total)
+            && (snapped_start != selection.start || snapped_end != selection.end)
+        {
+            (Selection::new(snapped_start, snapped_end, total), true)
+        } else {
+            (selection, false)
+        }
+    }
 
+    /// Start dragging the in (`drag_start_edge`) or out handle, holding the opposite edge still.
+    fn begin_edge_drag(&mut self, drag_start_edge: bool) {
+        let Some(selection) = self.selection else {
+            return;
+        };
+        self.edge_drag_fixed = Some(if drag_start_edge {
+            selection.end
+        } else {
+            selection.start
+        });
+    }
+
+    /// Resize the selection against the held edge to `frame`; crossing it normalizes the range.
+    fn update_edge_drag(&mut self, frame: usize) {
+        let Some(fixed) = self.edge_drag_fixed else {
+            return;
+        };
+        let total = self.take_frames();
+        let selection = Selection::new(fixed, frame, total);
+        if !selection.is_empty() {
+            self.selection = Some(selection);
+            self.sync_gain_readout();
+        }
+    }
+
+    /// Release an edge drag: a cancelled one keeps the live range, otherwise both edges snap to
+    /// the nearest zero crossing (EDT-03). Returns whether a snap occurred.
+    fn finish_edge_drag(&mut self, cancelled: bool, now: f64) -> bool {
+        let Some(_fixed) = self.edge_drag_fixed.take() else {
+            return false;
+        };
+        if cancelled {
+            return false;
+        }
+        let Some(selection) = self.selection else {
+            return false;
+        };
+        let (snapped_selection, snapped) = self.snap_selection_edges(selection);
+        self.selection = (!snapped_selection.is_empty()).then_some(snapped_selection);
         self.snap_indicator_until = snapped.then_some(now + SNAP_INDICATOR_SECS);
-        self.selection = (!selection.is_empty()).then_some(selection);
         self.sync_gain_readout();
         snapped
     }
@@ -4299,11 +4416,8 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
                         .absolute(x0, 0.0)
                         .fill(t.selection_tint),
                 );
-                selection_edges.push(("selection-in", x0));
-                selection_edges.push((
-                    "selection-out",
-                    (x1 - 1.0).clamp(0.0, (width - 1.0).max(0.0)),
-                ));
+                selection_edges.push(("selection-in", x0, true));
+                selection_edges.push(("selection-out", x1, false));
             }
         }
     }
@@ -4373,13 +4487,66 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
         }
     }
 
-    for (key, x) in selection_edges {
+    for (key, edge_x, is_start) in selection_edges {
+        // A 12 pt hit target centred on the edge (held inside the lane at its ends), with the
+        // 1.5 pt signal line at the true edge and a round grab handle at the vertical centre.
+        const EDGE_HIT: f32 = 12.0;
+        const EDGE_PILL_H: f32 = 24.0;
+        let target_x = (edge_x - EDGE_HIT * 0.5).clamp(0.0, (width - EDGE_HIT).max(0.0));
+        let line_x = (edge_x - 0.75 - target_x).clamp(0.0, EDGE_HIT - 1.5);
+        let pill_x = (line_x + 0.75 - 4.5).clamp(0.0, EDGE_HIT - 9.0);
+        let pill_y = (height - EDGE_PILL_H).max(0.0) * 0.5;
         lane = lane.child(
             el().key(key)
-                .w(1.0)
+                .w(EDGE_HIT)
                 .h_full()
-                .absolute(x, 0.0)
-                .fill(t.signal),
+                .absolute(target_x, 0.0)
+                .cursor(Cursor::ResizeEw)
+                .help(if is_start {
+                    "Drag the selection in point (snaps to a zero crossing)"
+                } else {
+                    "Drag the selection out point (snaps to a zero crossing)"
+                })
+                .child(
+                    el().w(1.5)
+                        .h_full()
+                        .absolute(line_x, 0.0)
+                        .fill(t.signal)
+                        .inert(),
+                )
+                .child(
+                    el().size(9.0, EDGE_PILL_H)
+                        .radius(3.0)
+                        .absolute(pill_x, pill_y)
+                        .fill(t.signal)
+                        .border(1.5, t.surface)
+                        .inert(),
+                )
+                .on_drag(move |s: &mut S, d, tx| {
+                    let Some(state) = s.edit_state_mut() else {
+                        return;
+                    };
+                    match d.phase {
+                        Phase::Down => state.begin_edge_drag(is_start),
+                        Phase::Move => {
+                            // `d.x` is the pointer inside this hit target, so anchoring on the
+                            // target (not the edge, which moves with the tree) follows the
+                            // pointer exactly, like the playhead triangle.
+                            let x = (target_x + d.x).clamp(0.0, width);
+                            let frame = frame_at_time(
+                                view.x_to_time(x, width),
+                                state.sample_rate,
+                                total_frames,
+                            );
+                            state.update_edge_drag(frame);
+                        }
+                        Phase::Up => {
+                            if state.finish_edge_drag(d.cancelled(), tx.clock()) {
+                                tx.wake_after(Duration::from_secs_f64(SNAP_INDICATOR_SECS));
+                            }
+                        }
+                    }
+                }),
         );
     }
     if playhead_in_view {
@@ -4441,6 +4608,44 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
             }
         }
     });
+    // Slice 6: Ctrl/Cmd + wheel zooms around the pointer, Shift + wheel (or a horizontal
+    // trackpad scroll) pans a zoomed-in viewport. Anything else is left to the scroll views.
+    lane = lane.on_wheel(move |s: &mut S, e, tx| {
+        let Some(state) = s.edit_state_mut() else {
+            return false;
+        };
+        if e.mods.ctrl || e.mods.cmd {
+            if e.dy == 0.0 {
+                return false;
+            }
+            let fraction = f64::from((e.x / width.max(1.0)).clamp(0.0, 1.0));
+            let anchor = view.x_to_time(e.x, width);
+            // Rune's wheel deltas follow browser convention: a positive `dy` is the wheel turned
+            // away from the user, which zooms in.
+            state.zoom_at_time(e.dy > 0.0, anchor, fraction);
+            tx.live_only();
+            return true;
+        }
+        if state.zoom_percent > 100.0 + 1e-9 {
+            let px_delta = if e.dx.abs() > 0.01 {
+                e.dx
+            } else if e.mods.shift {
+                e.dy
+            } else {
+                0.0
+            };
+            if px_delta != 0.0 {
+                let delta_secs =
+                    (f64::from(px_delta) / f64::from(width.max(1.0))) * view.span() * 1.5;
+                // Wheel deltas move content, so a positive delta scrolls the content right and
+                // reveals earlier time: pan the window the opposite way.
+                state.pan_by_secs(-delta_secs);
+                tx.live_only();
+                return true;
+            }
+        }
+        false
+    });
 
     let mut body =
         col()
@@ -4479,15 +4684,106 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
 
     let ruler_row = ruler_with_markers::<S>(state, t, ruler, view, width);
 
-    body.child(
-        col()
+    let mut timeline = col().w_full().grow(1.0).px(space::LG);
+    // Slice 6: the zoomed overview strip appears only once the view is narrower than the take.
+    if state.zoom_percent > 100.0 + 1e-9 && state.duration_secs > 0.0 {
+        timeline = timeline.child(minimap_strip::<S>(state, t, peaks, width).mb(space::SM));
+    }
+    body.child(timeline.child(ruler_row).child(lane))
+        .child(transport_bar::<S>(state, t))
+}
+
+/// The zoomed overview strip above the ruler (Slice 6): the whole take in miniature, the
+/// selection echoed on it, and the visible window as a draggable thumb that pans the viewport.
+fn minimap_strip<S: Host>(state: &State, t: &Theme, peaks: &Peaks, width: f32) -> El {
+    const MINIMAP_HEIGHT: f32 = 24.0;
+    const THUMB_INSET: f32 = 2.0;
+    let minimap_w = width.max(1.0);
+    let duration = state.duration_secs;
+    let full = View::full(duration);
+    let mut strip = el()
+        .key("edit-minimap")
+        .w_full()
+        .h(MINIMAP_HEIGHT)
+        .radius(radius::SM)
+        .clip_rounded(radius::SM)
+        .fill(t.surface)
+        .border(1.0, t.hairline)
+        .help("Drag to pan the zoomed viewport")
+        .on_drag(move |s: &mut S, d, _tx| {
+            if !matches!(d.phase, Phase::Down | Phase::Move) {
+                return;
+            }
+            let Some(state) = s.edit_state_mut() else {
+                return;
+            };
+            let center = f64::from(d.x.clamp(0.0, minimap_w)) / f64::from(minimap_w) * duration;
+            state.pan_to_center_secs(center);
+        });
+
+    let wave = memo(
+        "edit-minimap-wave",
+        (
+            minimap_w.to_bits(),
+            t.dark,
+            state.sample_rate,
+            duration.to_bits(),
+            state.take_version,
+            state.path.as_os_str(),
+        ),
+        || {
+            canvas(waveform_shape_for_view(
+                state.sample_rate,
+                state.take_frames(),
+                full,
+                minimap_w,
+                MINIMAP_HEIGHT,
+                t.text_muted.alpha(0.55),
+                t.clear(),
+                |start, end, columns| peaks.columns(start, end, columns),
+            ))
             .w_full()
-            .grow(1.0)
-            .px(space::LG)
-            .child(ruler_row)
-            .child(lane),
+            .h_full()
+            .inert()
+        },
+    );
+    strip = strip.child(wave);
+
+    if let Some(selection) = state.selection
+        && !selection.is_empty()
+        && duration > 0.0
+    {
+        let start = selection.start as f64 / f64::from(state.sample_rate.max(1));
+        let end = selection.end as f64 / f64::from(state.sample_rate.max(1));
+        let x = full.time_to_x(start, minimap_w);
+        let x1 = full.time_to_x(end, minimap_w);
+        strip = strip.child(
+            el().key("edit-minimap-selection")
+                .w((x1 - x).max(1.0))
+                .h_full()
+                .absolute(x, 0.0)
+                .fill(t.selection_tint)
+                .inert(),
+        );
+    }
+
+    let view = state.current_view();
+    let thumb_x = full.time_to_x(view.start_secs, minimap_w);
+    let thumb_w = (full.time_to_x(view.end_secs, minimap_w) - thumb_x)
+        .max(16.0)
+        .min(minimap_w);
+    strip.child(
+        el().key("edit-minimap-thumb")
+            .size(thumb_w, (MINIMAP_HEIGHT - THUMB_INSET * 2.0).max(0.0))
+            .radius(4.0)
+            .absolute(
+                thumb_x.clamp(0.0, (minimap_w - thumb_w).max(0.0)),
+                THUMB_INSET,
+            )
+            .border(1.5, t.text)
+            .fill(t.text.alpha(0.06))
+            .inert(),
     )
-    .child(transport_bar::<S>(state, t))
 }
 
 /// Layer clickable marker pins on top of the memoized ruler strip.
@@ -12507,6 +12803,128 @@ mod tests {
         );
         poll(&mut state, 6.0, &mut tx);
         assert!(state.snap_indicator_until.is_none(), "clears at 1 s");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn edge_drag_resizes_selection_and_snaps_to_zero_crossing() {
+        // 8 kHz mono: zero crossings at frames 1_000 and 2_000 (radius = 40 frames at 5 ms).
+        let mut samples = vec![0.4_f32; 4_000];
+        for s in &mut samples[1_000..2_000] {
+            *s = -0.4;
+        }
+        let (mut state, path) = edit_state(samples, 8_000, "edge-drag-snap");
+        state.selection = Some(Selection {
+            start: 900,
+            end: 2_400,
+        });
+
+        // Dragging the in handle moves only the in edge.
+        state.begin_edge_drag(true);
+        state.update_edge_drag(1_100);
+        assert_eq!(
+            state.selection,
+            Some(Selection {
+                start: 1_100,
+                end: 2_400,
+            })
+        );
+        state.update_edge_drag(1_200);
+        assert_eq!(
+            state.selection,
+            Some(Selection {
+                start: 1_200,
+                end: 2_400,
+            }),
+            "the out edge stays fixed while the in handle drags"
+        );
+
+        // Dragging the out handle moves only the out edge.
+        state.begin_edge_drag(false);
+        state.update_edge_drag(2_100);
+        assert_eq!(
+            state.selection,
+            Some(Selection {
+                start: 1_200,
+                end: 2_100,
+            })
+        );
+        state.update_edge_drag(2_050);
+        assert_eq!(
+            state.selection,
+            Some(Selection {
+                start: 1_200,
+                end: 2_050,
+            }),
+            "the in edge stays fixed while the out handle drags"
+        );
+
+        // Crossing the held edge normalizes the range instead of inverting it.
+        state.update_edge_drag(1_100);
+        assert_eq!(
+            state.selection,
+            Some(Selection {
+                start: 1_100,
+                end: 1_200,
+            })
+        );
+
+        // Release snaps the dragged edge to the zero crossing within 5 ms (40 frames at 8 kHz).
+        state.update_edge_drag(1_012);
+        assert_eq!(
+            state.selection,
+            Some(Selection {
+                start: 1_012,
+                end: 1_200,
+            })
+        );
+        assert!(state.finish_edge_drag(false, 5.0), "the in edge snaps");
+        assert_eq!(
+            state.selection,
+            Some(Selection {
+                start: 1_000,
+                end: 1_200,
+            })
+        );
+        assert_eq!(state.snap_indicator_until, Some(5.0 + SNAP_INDICATOR_SECS));
+        assert_eq!(state.edge_drag_fixed, None);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wheel_zoom_at_time_keeps_anchor_under_cursor_and_pan_clamps_bounds() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000 * 10], 8_000, "zoom-pan");
+        let anchor = 4.0;
+        state.zoom_at_time(true, anchor, 0.35);
+        assert_eq!(state.zoom_percent, 200.0);
+        assert!(
+            (state.view.fraction(anchor) - 0.35).abs() < 1e-9,
+            "the anchor stays under the pointer"
+        );
+        assert!((state.view.span() - 5.0).abs() < 1e-9);
+
+        // A negative delta moves the window earlier, a positive one later (the wheel handler
+        // negates its content-moving delta before calling this).
+        state.pan_by_secs(-0.5);
+        assert!((state.view.start_secs - 1.75).abs() < 1e-9);
+        assert!((state.view.end_secs - 6.75).abs() < 1e-9);
+        state.pan_by_secs(0.5);
+        assert!((state.view.start_secs - 2.25).abs() < 1e-9);
+
+        // Panning stops at the take's ends instead of scrolling past them.
+        state.pan_by_secs(-999.0);
+        assert_eq!(state.view.start_secs, 0.0);
+        assert!((state.view.end_secs - 5.0).abs() < 1e-9);
+        state.pan_by_secs(999.0);
+        assert!((state.view.start_secs - 5.0).abs() < 1e-9);
+        assert!((state.view.end_secs - state.duration_secs).abs() < 1e-9);
+
+        // At Fit there is nothing to pan.
+        state.zoom_fit();
+        state.pan_by_secs(1.0);
+        assert_eq!(state.view, View::full(state.duration_secs));
 
         let _ = std::fs::remove_file(&path);
     }
