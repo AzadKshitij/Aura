@@ -9,6 +9,8 @@
 //! * [`noise_removal`] — CLN-04/CLN-05 broadband reduction (`-6..=-30 dB`).
 //! * [`de_hum`] — CLN-05 mains hum and harmonics, 50/60 Hz or auto.
 //! * [`de_ess`] — CLN-06 sibilance reduction, 4–9 kHz split.
+//! * [`high_pass`] — Pro rumble filter at `60 / 80 / 100 Hz` ([`HIGH_PASS_CHOICES_HZ`]).
+//! * [`voice_tone`] — 3-band Warmth / Presence / Air shaping ([`ToneSettings`]).
 //! * [`voice_leveler`] — gentle RMS leveler that evens out quiet and loud phrases.
 //! * [`normalize_loudness`] / [`measure_loudness`] — CLN-07 integrated loudness
 //!   (`-14 / -16 / -23 LUFS`) with a `-1.0 dBTP` true-peak lookahead limiter.
@@ -51,6 +53,7 @@ mod noise;
 pub mod resample;
 mod silence;
 mod timescale;
+mod tone;
 mod util;
 
 pub use deess::{DeEssSettings, de_ess};
@@ -67,6 +70,10 @@ pub use silence::{
     SILENCE_THRESHOLD_MAX_DB, SILENCE_THRESHOLD_MIN_DB, SilenceSettings, find_removable_silences,
 };
 pub use timescale::{PLAYBACK_RATES, time_scale_speech};
+pub use tone::{
+    DEFAULT_HIGH_PASS_HZ, HIGH_PASS_CHOICES_HZ, TONE_MAX_DB, TONE_MIN_DB, ToneSettings, high_pass,
+    voice_tone,
+};
 
 /// Default noise-removal amount from CLN-04.
 pub const DEFAULT_NOISE_REDUCTION_DB: f32 = -18.0;
@@ -83,6 +90,10 @@ pub struct CleanupSettings {
     pub de_hum: Option<DeHumSettings>,
     /// De-ess settings, CLN-06.
     pub de_ess: Option<DeEssSettings>,
+    /// High-Pass cutoff in Hz, clamped to `20..=300` when it runs (offered as 60/80/100).
+    pub high_pass_hz: Option<f32>,
+    /// Voice Tone band gains (Warmth / Presence / Air).
+    pub tone: Option<ToneSettings>,
     /// Voice leveler settings (gentle RMS phrase leveling).
     pub leveler: Option<LevelerSettings>,
     /// Integrated loudness normalization target, CLN-07 (`-14 / -16 / -23 LUFS`, `-1.0 dBTP`).
@@ -95,18 +106,27 @@ impl CleanupSettings {
         self.noise_removal.is_none()
             && self.de_hum.is_none()
             && self.de_ess.is_none()
+            && self.high_pass_hz.is_none()
+            && self.tone.is_none()
             && self.leveler.is_none()
             && self.loudness.is_none()
     }
 }
 
-/// Run the enabled cleanup passes in sheet order: noise removal, de-hum,
-/// de-ess, voice leveler, loudness.
+/// Run the enabled cleanup passes in sheet order: high-pass, noise removal,
+/// de-hum, de-ess, voice tone, voice leveler, loudness.
+///
+/// The High-Pass runs first so rumble never confuses the denoiser or the
+/// leveler, and the Voice Tone runs after de-ess so it does not re-brighten the
+/// sibilance that pass just removed (Slice 9).
 ///
 /// The input is never mutated. An empty buffer returns an empty buffer.
 pub fn apply_cleanup(input: &[f32], sample_rate: u32, settings: &CleanupSettings) -> Vec<f32> {
     let mut current = input.to_vec();
 
+    if let Some(cutoff_hz) = settings.high_pass_hz {
+        current = high_pass(&current, sample_rate, cutoff_hz);
+    }
     if let Some(reduction_db) = settings.noise_removal {
         current = noise_removal(&current, sample_rate, reduction_db);
     }
@@ -115,6 +135,9 @@ pub fn apply_cleanup(input: &[f32], sample_rate: u32, settings: &CleanupSettings
     }
     if let Some(ess) = settings.de_ess {
         current = de_ess(&current, sample_rate, ess);
+    }
+    if let Some(tone) = settings.tone {
+        current = voice_tone(&current, sample_rate, tone);
     }
     if let Some(leveler) = settings.leveler {
         current = voice_leveler(&current, sample_rate, leveler);

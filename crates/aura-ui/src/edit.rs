@@ -29,11 +29,12 @@ use aura_ai::models::ModelDownload;
 use aura_audio::{Output, Player};
 use aura_doc::{Edit, Marker, Project, Range};
 use aura_dsp::{
-    CleanupSettings, DEFAULT_LEVELER_AMOUNT, DeEssSettings, DeHumSettings, HumTarget,
-    KEEP_SILENCE_MAX_SECS, KEEP_SILENCE_MIN_SECS, LevelerSettings, LoudnessMeasurement,
-    LoudnessTarget, MIN_SILENCE_MAX_SECS, MIN_SILENCE_MIN_SECS, PLAYBACK_RATES,
-    SILENCE_THRESHOLD_MAX_DB, SILENCE_THRESHOLD_MIN_DB, SilenceSettings, find_removable_silences,
-    measure_loudness, normalize_loudness,
+    CleanupSettings, DEFAULT_HIGH_PASS_HZ, DEFAULT_LEVELER_AMOUNT, DeEssSettings, DeHumSettings,
+    HIGH_PASS_CHOICES_HZ, HumTarget, KEEP_SILENCE_MAX_SECS, KEEP_SILENCE_MIN_SECS, LevelerSettings,
+    LoudnessMeasurement, LoudnessTarget, MIN_SILENCE_MAX_SECS, MIN_SILENCE_MIN_SECS,
+    PLAYBACK_RATES, SILENCE_THRESHOLD_MAX_DB, SILENCE_THRESHOLD_MIN_DB, SilenceSettings,
+    TONE_MAX_DB, TONE_MIN_DB, ToneSettings, find_removable_silences, measure_loudness,
+    normalize_loudness,
 };
 use aura_io::{ExportFormat, ExportReport, Wav, WavFormat, export, read_wav};
 use aura_wave::{Peaks, Timeline, snap_zero_crossing_interleaved};
@@ -405,17 +406,123 @@ pub struct State {
 /// One Cleanup pass row (CLN-03).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CleanupPass {
+    HighPass,
     Noise,
     Hum,
     DeEss,
+    Tone,
     Leveler,
     Loudness,
+}
+
+/// A one-click voice preset (Slice 9): it fills the whole [`CleanupDraft`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanupPreset {
+    Podcast,
+    Voiceover,
+    Interview,
+    CleanRoom,
+}
+
+impl CleanupPreset {
+    /// The four presets in the sheet's bar order.
+    pub const ALL: [Self; 4] = [
+        Self::Podcast,
+        Self::Voiceover,
+        Self::Interview,
+        Self::CleanRoom,
+    ];
+
+    /// The label shown in the preset bar.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Podcast => "Podcast",
+            Self::Voiceover => "Voiceover",
+            Self::Interview => "Interview",
+            Self::CleanRoom => "Clean Room",
+        }
+    }
+
+    /// The draft this preset fills in one click (plan §6.4.1).
+    pub fn draft(self) -> CleanupDraft {
+        let defaults = CleanupDraft::default();
+        match self {
+            Self::Podcast => CleanupDraft {
+                high_pass_on: true,
+                high_pass_hz: 80.0,
+                noise_on: true,
+                noise_db: -18.0,
+                hum_on: false,
+                deess_on: false,
+                tone_on: true,
+                tone_warmth_db: 2.0,
+                tone_presence_db: 3.0,
+                tone_air_db: 1.0,
+                leveler_on: true,
+                leveler_amount: 40.0,
+                loudness_on: true,
+                loudness_target: LoudnessTarget::Lufs16,
+                ..defaults
+            },
+            Self::Voiceover => CleanupDraft {
+                high_pass_on: true,
+                high_pass_hz: 80.0,
+                noise_on: true,
+                noise_db: -12.0,
+                hum_on: false,
+                deess_on: true,
+                deess_center_hz: 6_500.0,
+                deess_amount: 35.0,
+                tone_on: true,
+                tone_warmth_db: 1.0,
+                tone_presence_db: 2.0,
+                tone_air_db: 2.0,
+                leveler_on: true,
+                leveler_amount: 30.0,
+                loudness_on: true,
+                loudness_target: LoudnessTarget::Lufs16,
+                ..defaults
+            },
+            Self::Interview => CleanupDraft {
+                high_pass_on: true,
+                high_pass_hz: 100.0,
+                noise_on: true,
+                noise_db: -24.0,
+                hum_on: true,
+                deess_on: false,
+                tone_on: true,
+                tone_warmth_db: 0.0,
+                tone_presence_db: 3.0,
+                tone_air_db: 0.0,
+                leveler_on: true,
+                leveler_amount: 60.0,
+                loudness_on: true,
+                loudness_target: LoudnessTarget::Lufs16,
+                ..defaults
+            },
+            Self::CleanRoom => CleanupDraft {
+                high_pass_on: true,
+                high_pass_hz: 60.0,
+                noise_on: true,
+                noise_db: -14.0,
+                hum_on: false,
+                deess_on: false,
+                tone_on: false,
+                leveler_on: false,
+                loudness_on: true,
+                loudness_target: LoudnessTarget::Lufs23,
+                ..defaults
+            },
+        }
+    }
 }
 
 /// The sheet's pending values, including each pass's off switch. Keeping the parameters while a
 /// pass is off is what makes toggling it back on restore what the user had (CLN-03).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CleanupDraft {
+    pub high_pass_on: bool,
+    pub high_pass_hz: f32,
     pub noise_on: bool,
     pub noise_db: f32,
     pub hum_on: bool,
@@ -426,6 +533,10 @@ pub struct CleanupDraft {
     pub deess_on: bool,
     pub deess_center_hz: f32,
     pub deess_amount: f32,
+    pub tone_on: bool,
+    pub tone_warmth_db: f32,
+    pub tone_presence_db: f32,
+    pub tone_air_db: f32,
     pub leveler_on: bool,
     pub leveler_amount: f32,
     pub loudness_on: bool,
@@ -435,6 +546,8 @@ pub struct CleanupDraft {
 impl Default for CleanupDraft {
     fn default() -> Self {
         Self {
+            high_pass_on: false,
+            high_pass_hz: f32::from(DEFAULT_HIGH_PASS_HZ),
             noise_on: false,
             noise_db: CLEANUP_NOISE_DEFAULT_DB,
             hum_on: false,
@@ -444,6 +557,10 @@ impl Default for CleanupDraft {
             deess_on: false,
             deess_center_hz: CLEANUP_DEESS_DEFAULT_HZ,
             deess_amount: CLEANUP_DEESS_DEFAULT_AMOUNT,
+            tone_on: false,
+            tone_warmth_db: 0.0,
+            tone_presence_db: 0.0,
+            tone_air_db: 0.0,
             leveler_on: false,
             leveler_amount: DEFAULT_LEVELER_AMOUNT,
             loudness_on: false,
@@ -465,10 +582,13 @@ impl CleanupDraft {
             center_hz: defaults.deess_center_hz,
             amount: defaults.deess_amount,
         });
+        let tone = settings.tone.unwrap_or_default();
         let leveler = settings.leveler.unwrap_or(LevelerSettings {
             amount: defaults.leveler_amount,
         });
         Self {
+            high_pass_on: settings.high_pass_hz.is_some(),
+            high_pass_hz: settings.high_pass_hz.unwrap_or(defaults.high_pass_hz),
             noise_on: settings.noise_removal.is_some(),
             noise_db: settings.noise_removal.unwrap_or(defaults.noise_db),
             hum_on: settings.de_hum.is_some(),
@@ -478,6 +598,10 @@ impl CleanupDraft {
             deess_on: settings.de_ess.is_some(),
             deess_center_hz: deess.center_hz,
             deess_amount: deess.amount,
+            tone_on: settings.tone.is_some(),
+            tone_warmth_db: tone.warmth_db,
+            tone_presence_db: tone.presence_db,
+            tone_air_db: tone.air_db,
             leveler_on: settings.leveler.is_some(),
             leveler_amount: leveler.amount.clamp(0.0, 100.0),
             loudness_on: settings.loudness.is_some(),
@@ -488,6 +612,7 @@ impl CleanupDraft {
     /// The settings Apply would run. An off pass is `None`, which is what makes all-off empty.
     pub fn to_settings(self) -> CleanupSettings {
         CleanupSettings {
+            high_pass_hz: self.high_pass_on.then_some(self.high_pass_hz),
             noise_removal: self.noise_on.then(|| {
                 self.noise_db
                     .clamp(CLEANUP_NOISE_MIN_DB, CLEANUP_NOISE_MAX_DB)
@@ -503,6 +628,11 @@ impl CleanupDraft {
                     .clamp(CLEANUP_DEESS_MIN_HZ, CLEANUP_DEESS_MAX_HZ),
                 amount: self.deess_amount.clamp(0.0, 100.0),
             }),
+            tone: self.tone_on.then_some(ToneSettings {
+                warmth_db: self.tone_warmth_db.clamp(TONE_MIN_DB, TONE_MAX_DB),
+                presence_db: self.tone_presence_db.clamp(TONE_MIN_DB, TONE_MAX_DB),
+                air_db: self.tone_air_db.clamp(TONE_MIN_DB, TONE_MAX_DB),
+            }),
             leveler: self.leveler_on.then_some(LevelerSettings {
                 amount: self.leveler_amount.clamp(0.0, 100.0),
             }),
@@ -512,15 +642,23 @@ impl CleanupDraft {
 
     /// Whether at least one pass is on.
     pub fn any_on(self) -> bool {
-        self.noise_on || self.hum_on || self.deess_on || self.leveler_on || self.loudness_on
+        self.high_pass_on
+            || self.noise_on
+            || self.hum_on
+            || self.deess_on
+            || self.tone_on
+            || self.leveler_on
+            || self.loudness_on
     }
 
     /// Whether `pass` is on.
     pub fn pass_on(self, pass: CleanupPass) -> bool {
         match pass {
+            CleanupPass::HighPass => self.high_pass_on,
             CleanupPass::Noise => self.noise_on,
             CleanupPass::Hum => self.hum_on,
             CleanupPass::DeEss => self.deess_on,
+            CleanupPass::Tone => self.tone_on,
             CleanupPass::Leveler => self.leveler_on,
             CleanupPass::Loudness => self.loudness_on,
         }
@@ -529,9 +667,11 @@ impl CleanupDraft {
     /// Turn `pass` on or off without touching its parameters.
     pub fn set_pass(&mut self, pass: CleanupPass, on: bool) {
         match pass {
+            CleanupPass::HighPass => self.high_pass_on = on,
             CleanupPass::Noise => self.noise_on = on,
             CleanupPass::Hum => self.hum_on = on,
             CleanupPass::DeEss => self.deess_on = on,
+            CleanupPass::Tone => self.tone_on = on,
             CleanupPass::Leveler => self.leveler_on = on,
             CleanupPass::Loudness => self.loudness_on = on,
         }
@@ -582,9 +722,11 @@ pub fn divider_labels(fraction: f32) -> (u8, u8) {
 /// chosen backend is part of the key so switching the denoiser rebuilds the preview (D-19, D-20).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CleanupPreviewKey {
+    high_pass: Option<u32>,
     noise: Option<u32>,
     hum: Option<(u8, u8, u32)>,
     deess: Option<(u32, u32)>,
+    tone: Option<(u32, u32, u32)>,
     leveler: Option<u32>,
     loudness: Option<LoudnessTarget>,
     /// The backend's stable token, so a switch is a different preview.
@@ -600,6 +742,7 @@ impl CleanupPreviewKey {
     fn new(settings: CleanupSettings, take_version: u64, window: (usize, usize)) -> Self {
         let backend = aura_ai::selection();
         Self {
+            high_pass: settings.high_pass_hz.map(f32::to_bits),
             noise: settings.noise_removal.map(f32::to_bits),
             hum: settings.de_hum.map(|hum| {
                 (
@@ -611,6 +754,13 @@ impl CleanupPreviewKey {
             deess: settings
                 .de_ess
                 .map(|deess| (deess.center_hz.to_bits(), deess.amount.to_bits())),
+            tone: settings.tone.map(|tone| {
+                (
+                    tone.warmth_db.to_bits(),
+                    tone.presence_db.to_bits(),
+                    tone.air_db.to_bits(),
+                )
+            }),
             leveler: settings.leveler.map(|leveler| leveler.amount.to_bits()),
             loudness: settings.loudness,
             backend: backend.key(),
@@ -2890,6 +3040,39 @@ impl State {
     /// Expand one pass row, or collapse it when it is already open (CLN-03: one at a time).
     fn toggle_cleanup_row(&mut self, pass: CleanupPass) {
         self.cleanup_expanded = (self.cleanup_expanded != Some(pass)).then_some(pass);
+    }
+
+    /// Fill the whole draft from a one-click preset (Slice 9). The debounced preview then
+    /// re-renders because the settings, and so the preview key, changed.
+    pub(crate) fn apply_cleanup_preset(&mut self, preset: CleanupPreset) {
+        self.cleanup_draft = preset.draft();
+        if self.cleanup_draft.loudness_on {
+            // D-06: the Export target mirrors Cleanup's loudness row.
+            self.export_loudness = Some(self.cleanup_draft.loudness_target);
+        }
+    }
+
+    /// `Fill with room tone` (Slice 9): replace the selection with a room-tone tile borrowed
+    /// from the take's quietest window. Returns the toast message, or `None` with no selection.
+    fn apply_room_tone(&mut self) -> Option<String> {
+        let selection = self.selection.filter(|selection| !selection.is_empty())?;
+        let total = self.take_frames();
+        if total == 0 {
+            return None;
+        }
+        let start = selection.start.min(total);
+        let end = selection.end.min(total);
+        if end <= start {
+            return None;
+        }
+        let seconds = (end - start) as f64 / f64::from(self.sample_rate.max(1));
+        self.commit(
+            vec![Edit::RoomTone {
+                range: Range::new(start, end),
+            }],
+            KEEP_VIEW,
+        );
+        Some(format!("Filled {seconds:.1} s with room tone"))
     }
 
     /// The sampled before/after peaks for the pending settings, from the cache only (CLN-08,
@@ -5383,6 +5566,27 @@ fn silence_popover<S: Host>(state: &State, t: &Theme) -> El {
             }
         },
     ));
+    // Slice 9: borrow the take's own quiet room tone for the selection, so the
+    // gap sounds like the recording instead of a dead cut.
+    list = list.child(menu_row::<S>(
+        t,
+        Glyph::Mic,
+        "Fill with room tone",
+        "fill-room-tone",
+        state
+            .selection
+            .is_some_and(|selection| !selection.is_empty()),
+        |s, tx| {
+            if let Some(state) = s.edit_state_mut() {
+                state.close_silence_menu();
+                if let Some(message) = state.apply_room_tone() {
+                    state.show_toast(message, tx.clock() + TOAST_SECS);
+                    tx.wake_after(Duration::from_secs(6));
+                    tx.wake_after(RENDER_POLL_INTERVAL);
+                }
+            }
+        },
+    ));
 
     if !state.truncate_expanded {
         list = list.child(menu_row::<S>(
@@ -6568,9 +6772,46 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
 
     let header = col().w_full().gap(space::SM).child(title_row).child(chips);
 
+    // Slice 9: one-click voice presets fill the whole draft. The selected index is
+    // `usize::MAX` so no preset ever shows as active: the bar is an action, not a mode.
+    let preset_labels: Vec<&str> = CleanupPreset::ALL
+        .iter()
+        .map(|preset| preset.label())
+        .collect();
+    let presets = col()
+        .w_full()
+        .gap(space::XS)
+        .child(control_label(t, "Preset"))
+        .child(
+            segmented::<S>(
+                t,
+                &preset_labels,
+                usize::MAX,
+                "Cleanup preset",
+                false,
+                |s: &mut S, index| {
+                    if let Some(state) = s.edit_state_mut()
+                        && let Some(preset) = CleanupPreset::ALL.get(index).copied()
+                    {
+                        state.apply_cleanup_preset(preset);
+                    }
+                },
+            )
+            .key("cleanup-presets"),
+        );
+
     let rows = col()
         .w_full()
         .border_sides([1.0, 0.0, 1.0, 0.0], t.hairline)
+        .child(cleanup_row::<S>(
+            t,
+            state,
+            CleanupPass::HighPass,
+            "High-pass",
+            "Cuts desk thumps & AC rumble",
+            &high_pass_value(state.cleanup_draft),
+            cleanup_high_pass_controls::<S>(t, state),
+        ))
         .child(cleanup_row::<S>(
             t,
             state,
@@ -6597,6 +6838,15 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
             "Softens sharp sibilance",
             &deess_value(state.cleanup_draft),
             cleanup_deess_controls::<S>(t, state),
+        ))
+        .child(cleanup_row::<S>(
+            t,
+            state,
+            CleanupPass::Tone,
+            "Voice tone",
+            "Warmth, presence & air",
+            &tone_value(state.cleanup_draft),
+            cleanup_tone_controls::<S>(t, state),
         ))
         .child(cleanup_row::<S>(
             t,
@@ -6737,6 +6987,7 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
             }
         })
         .child(header)
+        .child(presets)
         .child(
             col()
                 .w_full()
@@ -7066,6 +7317,121 @@ fn cleanup_model_controls<S: Host>(t: &Theme, state: &State) -> El {
         }
     }
     body
+}
+
+/// The High-Pass row's controls: the three offered cutoffs (Slice 9).
+fn cleanup_high_pass_controls<S: Host>(t: &Theme, state: &State) -> El {
+    let draft = state.cleanup_draft;
+    let labels: Vec<String> = HIGH_PASS_CHOICES_HZ
+        .iter()
+        .map(|hz| format!("{hz} Hz"))
+        .collect();
+    let options: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let selected = HIGH_PASS_CHOICES_HZ
+        .iter()
+        .position(|hz| (f32::from(*hz) - draft.high_pass_hz).abs() < 0.5)
+        .unwrap_or(usize::MAX);
+    col()
+        .w_full()
+        .gap(space::SM)
+        .child(control_label(t, "Cutoff"))
+        .child(
+            segmented(
+                t,
+                &options,
+                selected,
+                "High-pass cutoff",
+                !draft.high_pass_on,
+                |s: &mut S, index| {
+                    if let Some(state) = s.edit_state_mut()
+                        && let Some(hz) = HIGH_PASS_CHOICES_HZ.get(index)
+                    {
+                        state.cleanup_draft.high_pass_hz = f32::from(*hz);
+                    }
+                },
+            )
+            .key("cleanup-high-pass"),
+        )
+        .child(
+            text("Removes rumble below the cutoff and leaves the speech band alone.")
+                .wrap()
+                .font(t.ui(12.0, 400.0))
+                .color(t.text_muted),
+        )
+}
+
+/// The Voice tone row's controls: Warmth / Presence / Air, each `−6..=+6 dB` in half steps.
+fn cleanup_tone_controls<S: Host>(t: &Theme, state: &State) -> El {
+    let draft = state.cleanup_draft;
+    let warmth = format!("{} dB", signed_db_label(draft.tone_warmth_db));
+    let presence = format!("{} dB", signed_db_label(draft.tone_presence_db));
+    let air = format!("{} dB", signed_db_label(draft.tone_air_db));
+    col()
+        .w_full()
+        .gap(space::SM)
+        .child(control_label(t, "Warmth · low shelf 180 Hz"))
+        .child(
+            slider(
+                t,
+                draft.tone_warmth_db,
+                SliderSpec {
+                    min: TONE_MIN_DB,
+                    max: TONE_MAX_DB,
+                    step: 0.5,
+                    display: &warmth,
+                    label: "Warmth",
+                    disabled: !draft.tone_on,
+                },
+                |s: &mut S, value| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.cleanup_draft.tone_warmth_db = snap_half_db(value);
+                    }
+                },
+            )
+            .key("cleanup-tone-warmth"),
+        )
+        .child(control_label(t, "Presence · peak 3.2 kHz"))
+        .child(
+            slider(
+                t,
+                draft.tone_presence_db,
+                SliderSpec {
+                    min: TONE_MIN_DB,
+                    max: TONE_MAX_DB,
+                    step: 0.5,
+                    display: &presence,
+                    label: "Presence",
+                    disabled: !draft.tone_on,
+                },
+                |s: &mut S, value| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.cleanup_draft.tone_presence_db = snap_half_db(value);
+                    }
+                },
+            )
+            .key("cleanup-tone-presence"),
+        )
+        .child(control_label(t, "Air · high shelf 9 kHz"))
+        .child(
+            slider(
+                t,
+                draft.tone_air_db,
+                SliderSpec {
+                    min: TONE_MIN_DB,
+                    max: TONE_MAX_DB,
+                    step: 0.5,
+                    display: &air,
+                    label: "Air",
+                    disabled: !draft.tone_on,
+                },
+                |s: &mut S, value| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.cleanup_draft.tone_air_db = snap_half_db(value);
+                    }
+                },
+            )
+            .key("cleanup-tone-air"),
+        )
 }
 
 fn cleanup_hum_controls<S: Host>(t: &Theme, state: &State) -> El {
@@ -7580,6 +7946,52 @@ fn noise_value(draft: CleanupDraft) -> String {
         return "Off".to_owned();
     }
     format!("-{:.0} dB", draft.noise_db.abs())
+}
+
+/// `80 Hz`, or `Off` (Slice 9).
+fn high_pass_value(draft: CleanupDraft) -> String {
+    if !draft.high_pass_on {
+        return "Off".to_owned();
+    }
+    format!("{:.0} Hz", draft.high_pass_hz)
+}
+
+/// `+2 / +3 / +1 dB`, or `Off` (Slice 9).
+fn tone_value(draft: CleanupDraft) -> String {
+    if !draft.tone_on {
+        return "Off".to_owned();
+    }
+    format!(
+        "{} / {} / {} dB",
+        signed_db_label(draft.tone_warmth_db),
+        signed_db_label(draft.tone_presence_db),
+        signed_db_label(draft.tone_air_db)
+    )
+}
+
+/// Snap a slider value to the half-dB steps the Voice tone row offers.
+fn snap_half_db(value: f32) -> f32 {
+    if value.is_finite() {
+        (value * 2.0).round() / 2.0
+    } else {
+        0.0
+    }
+}
+
+/// `+2`, `\u{2212}1.5` or `+0`: an explicit sign and the design's typographic minus.
+fn signed_db_label(value: f32) -> String {
+    let rounded = snap_half_db(value);
+    let magnitude = rounded.abs();
+    let text = if (magnitude - magnitude.round()).abs() < 1e-3 {
+        format!("{magnitude:.0}")
+    } else {
+        format!("{magnitude:.1}")
+    };
+    if rounded < 0.0 {
+        format!("\u{2212}{text}")
+    } else {
+        format!("+{text}")
+    }
 }
 
 /// The noise row's second line (D-20): it says when the take fell back to the embedded model,
@@ -11086,8 +11498,24 @@ mod tests {
             "Silence keeps the selection (EDT-26)"
         );
         let samples = rendered_samples(&state);
-        assert!(samples[4_000..8_000].iter().all(|sample| *sample == 0.0));
+        // Slice 9: both edges ramp over 5 ms (40 frames at 8 kHz), so the interior is
+        // exactly zero and each seam is click-free rather than a hard cut.
+        let fade = 8_000 * 5 / 1_000;
+        assert!(
+            samples[4_000 + fade..8_000 - fade]
+                .iter()
+                .all(|sample| *sample == 0.0),
+            "the silenced interior is exactly zero"
+        );
         assert!(samples[..4_000].iter().any(|sample| *sample != 0.0));
+        let max_step = samples[3_990..8_010]
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_step < 0.03,
+            "both silence edges should be click-free (< 0.03), got {max_step}"
+        );
 
         let _ = std::fs::remove_file(&path);
     }
@@ -11423,6 +11851,7 @@ mod tests {
             leveler_amount: 60.0,
             loudness_on: true,
             loudness_target: LoudnessTarget::Lufs14,
+            ..CleanupDraft::default()
         };
         let settings = draft.to_settings();
         assert_eq!(settings.noise_removal, Some(-22.0));
@@ -11471,8 +11900,97 @@ mod tests {
             leveler_amount: 55.0,
             loudness_on: true,
             loudness_target: LoudnessTarget::Lufs23,
+            ..CleanupDraft::default()
         };
         assert_eq!(CleanupDraft::from_settings(draft.to_settings()), draft);
+    }
+
+    #[test]
+    fn cleanup_presets_populate_expected_draft_values() {
+        // Plan §6.4.1, exact values.
+        let podcast = CleanupPreset::Podcast.draft();
+        assert!(podcast.high_pass_on && podcast.noise_on);
+        assert_eq!(podcast.high_pass_hz, 80.0);
+        assert_eq!(podcast.noise_db, -18.0);
+        assert!(!podcast.hum_on && !podcast.deess_on);
+        assert!(podcast.tone_on);
+        assert_eq!(
+            (
+                podcast.tone_warmth_db,
+                podcast.tone_presence_db,
+                podcast.tone_air_db
+            ),
+            (2.0, 3.0, 1.0)
+        );
+        assert!(podcast.leveler_on && podcast.loudness_on);
+        assert_eq!(podcast.leveler_amount, 40.0);
+        assert_eq!(podcast.loudness_target, LoudnessTarget::Lufs16);
+
+        let voiceover = CleanupPreset::Voiceover.draft();
+        assert!(voiceover.high_pass_on && voiceover.noise_on && voiceover.deess_on);
+        assert_eq!(voiceover.high_pass_hz, 80.0);
+        assert_eq!(voiceover.noise_db, -12.0);
+        assert!(!voiceover.hum_on);
+        assert_eq!(voiceover.deess_center_hz, 6_500.0);
+        assert_eq!(voiceover.deess_amount, 35.0);
+        assert!(voiceover.tone_on);
+        assert_eq!(
+            (
+                voiceover.tone_warmth_db,
+                voiceover.tone_presence_db,
+                voiceover.tone_air_db
+            ),
+            (1.0, 2.0, 2.0)
+        );
+        assert!(voiceover.leveler_on && voiceover.loudness_on);
+        assert_eq!(voiceover.leveler_amount, 30.0);
+        assert_eq!(voiceover.loudness_target, LoudnessTarget::Lufs16);
+
+        let interview = CleanupPreset::Interview.draft();
+        assert!(interview.high_pass_on && interview.noise_on && interview.hum_on);
+        assert_eq!(interview.high_pass_hz, 100.0);
+        assert_eq!(interview.noise_db, -24.0);
+        assert_eq!(interview.hum_target, HumTarget::Auto);
+        assert!(!interview.deess_on);
+        assert!(interview.tone_on);
+        assert_eq!(
+            (
+                interview.tone_warmth_db,
+                interview.tone_presence_db,
+                interview.tone_air_db
+            ),
+            (0.0, 3.0, 0.0)
+        );
+        assert!(interview.leveler_on && interview.loudness_on);
+        assert_eq!(interview.leveler_amount, 60.0);
+        assert_eq!(interview.loudness_target, LoudnessTarget::Lufs16);
+
+        let clean_room = CleanupPreset::CleanRoom.draft();
+        assert!(clean_room.high_pass_on && clean_room.noise_on);
+        assert_eq!(clean_room.high_pass_hz, 60.0);
+        assert_eq!(clean_room.noise_db, -14.0);
+        assert!(!clean_room.hum_on && !clean_room.deess_on);
+        assert!(!clean_room.tone_on, "Clean Room leaves the tone flat");
+        assert!(!clean_room.leveler_on);
+        assert!(clean_room.loudness_on);
+        assert_eq!(clean_room.loudness_target, LoudnessTarget::Lufs23);
+
+        // Every preset is applicable, and the cleaned settings carry both new rows.
+        for preset in CleanupPreset::ALL {
+            let settings = preset.draft().to_settings();
+            assert!(!settings.is_empty(), "{preset:?} must be applicable");
+            assert_eq!(settings.high_pass_hz, Some(preset.draft().high_pass_hz));
+        }
+
+        // The sheet's one-click wiring replaces the whole draft and mirrors Export's loudness.
+        let (mut state, path) = edit_state(vec![0.1; 2_000], 8_000, "cleanup-preset");
+        state.open_cleanup();
+        state.apply_cleanup_preset(CleanupPreset::CleanRoom);
+        assert_eq!(state.cleanup_draft, CleanupPreset::CleanRoom.draft());
+        assert!(state.cleanup_can_apply());
+        assert_eq!(state.export_loudness, Some(LoudnessTarget::Lufs23));
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

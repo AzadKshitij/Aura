@@ -27,9 +27,11 @@
 //! audio existed loads with no origin.
 //!
 //! Each edit is a tagged object, `"op"` naming the variant:
-//! `gain`, `fade_in`, `fade_out`, `normalize`, `silence`, `delete` and
-//! `cleanup`. Ranges are `{"start": …, "end": …}` in frames. A cleanup entry
-//! carries `settings`, a serializable mirror of [`aura_dsp::CleanupSettings`].
+//! `gain`, `fade_in`, `fade_out`, `normalize`, `silence`, `room_tone`, `delete`
+//! and `cleanup`. Ranges are `{"start": …, "end": …}` in frames. A cleanup entry
+//! carries `settings`, a serializable mirror of [`aura_dsp::CleanupSettings`];
+//! its `high_pass_hz` and `tone` keys are optional (Slice 9), so a file written
+//! before they existed loads with both off.
 //!
 //! Unknown fields are ignored on read, so a newer writer that only adds
 //! optional fields still loads. A file whose `version` is not
@@ -63,6 +65,7 @@ use std::path::{Path, PathBuf};
 
 use aura_dsp::{
     CleanupSettings, DeEssSettings, DeHumSettings, HumTarget, LevelerSettings, LoudnessTarget,
+    ToneSettings,
 };
 use aura_io::{IoError, read_wav};
 use serde::{Deserialize, Serialize};
@@ -221,13 +224,34 @@ struct MarkerRecord {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum EditRecord {
-    Gain { range: FileRange, db: f32 },
-    FadeIn { range: FileRange },
-    FadeOut { range: FileRange },
-    Normalize { range: FileRange, target: f32 },
-    Silence { range: FileRange },
-    Delete { range: FileRange },
-    Cleanup { settings: CleanupRecord },
+    Gain {
+        range: FileRange,
+        db: f32,
+    },
+    FadeIn {
+        range: FileRange,
+    },
+    FadeOut {
+        range: FileRange,
+    },
+    Normalize {
+        range: FileRange,
+        target: f32,
+    },
+    Silence {
+        range: FileRange,
+    },
+    Delete {
+        range: FileRange,
+    },
+    /// `room_tone` on the wire; the variant name already snake_cases to it.
+    #[serde(rename = "room_tone")]
+    RoomTone {
+        range: FileRange,
+    },
+    Cleanup {
+        settings: CleanupRecord,
+    },
 }
 
 /// Serialized half-open frame range.
@@ -244,10 +268,25 @@ struct CleanupRecord {
     noise_removal: Option<f32>,
     de_hum: Option<DeHumRecord>,
     de_ess: Option<DeEssRecord>,
+    /// High-Pass cutoff (Slice 9). Omitted when off, so a v1 file keeps its shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    high_pass_hz: Option<f32>,
+    /// Voice Tone band gains (Slice 9). Omitted when off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tone: Option<ToneRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     leveler: Option<LevelerRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     loudness: Option<LoudnessTargetRecord>,
+}
+
+/// Serializable mirror of [`ToneSettings`].
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct ToneRecord {
+    warmth_db: f32,
+    presence_db: f32,
+    air_db: f32,
 }
 
 /// Serializable mirror of [`LevelerSettings`].
@@ -389,6 +428,12 @@ impl From<&CleanupSettings> for CleanupRecord {
                 center_hz: ess.center_hz,
                 amount: ess.amount,
             }),
+            high_pass_hz: settings.high_pass_hz,
+            tone: settings.tone.map(|tone| ToneRecord {
+                warmth_db: tone.warmth_db,
+                presence_db: tone.presence_db,
+                air_db: tone.air_db,
+            }),
             leveler: settings.leveler.map(|leveler| LevelerRecord {
                 amount: leveler.amount,
             }),
@@ -409,6 +454,12 @@ impl From<CleanupRecord> for CleanupSettings {
             de_ess: record.de_ess.map(|ess| DeEssSettings {
                 center_hz: ess.center_hz,
                 amount: ess.amount,
+            }),
+            high_pass_hz: record.high_pass_hz,
+            tone: record.tone.map(|tone| ToneSettings {
+                warmth_db: tone.warmth_db,
+                presence_db: tone.presence_db,
+                air_db: tone.air_db,
             }),
             leveler: record.leveler.map(|leveler| LevelerSettings {
                 amount: leveler.amount,
@@ -441,6 +492,9 @@ impl From<&Edit> for EditRecord {
             Edit::Delete { range } => EditRecord::Delete {
                 range: range.into(),
             },
+            Edit::RoomTone { range } => EditRecord::RoomTone {
+                range: range.into(),
+            },
             Edit::Cleanup { settings } => EditRecord::Cleanup {
                 settings: CleanupRecord::from(&settings),
             },
@@ -469,6 +523,9 @@ impl From<EditRecord> for Edit {
                 range: range.into(),
             },
             EditRecord::Delete { range } => Edit::Delete {
+                range: range.into(),
+            },
+            EditRecord::RoomTone { range } => Edit::RoomTone {
                 range: range.into(),
             },
             EditRecord::Cleanup { settings } => Edit::Cleanup {
@@ -733,11 +790,21 @@ fn check_finite(edit: &Edit) -> Result<(), ProjectError> {
             if let Some(leveler) = settings.leveler {
                 require(leveler.amount, "cleanup leveler amount")?;
             }
+            if let Some(cutoff_hz) = settings.high_pass_hz {
+                require(cutoff_hz, "cleanup high_pass_hz")?;
+            }
+            if let Some(tone) = settings.tone {
+                require(tone.warmth_db, "cleanup tone warmth_db")?;
+                require(tone.presence_db, "cleanup tone presence_db")?;
+                require(tone.air_db, "cleanup tone air_db")?;
+            }
             Ok(())
         }
-        Edit::FadeIn { .. } | Edit::FadeOut { .. } | Edit::Silence { .. } | Edit::Delete { .. } => {
-            Ok(())
-        }
+        Edit::FadeIn { .. }
+        | Edit::FadeOut { .. }
+        | Edit::Silence { .. }
+        | Edit::RoomTone { .. }
+        | Edit::Delete { .. } => Ok(()),
     }
 }
 
@@ -745,7 +812,7 @@ fn check_finite(edit: &Edit) -> Result<(), ProjectError> {
 mod tests {
     use super::*;
     use crate::Project;
-    use aura_dsp::{CleanupSettings, DeEssSettings, DeHumSettings, HumTarget};
+    use aura_dsp::{CleanupSettings, DeEssSettings, DeHumSettings, HumTarget, ToneSettings};
     use aura_io::{Wav, WavFormat, write_wav};
     use std::error::Error;
     use std::fs;
@@ -817,6 +884,7 @@ mod tests {
             }),
             leveler: Some(LevelerSettings { amount: 45.0 }),
             loudness: Some(LoudnessTarget::Lufs16),
+            ..CleanupSettings::default()
         }
     }
 
@@ -1166,6 +1234,71 @@ mod tests {
     #[test]
     fn cleanup_auto_target_round_trips_intact() {
         assert_cleanup_round_trip(HumTarget::Auto);
+    }
+
+    #[test]
+    fn cleanup_high_pass_tone_and_room_tone_round_trip_in_project_file() {
+        let dir = TempDir::new("slice9-round-trip");
+        let source = dir.file("take.wav");
+        write_wav(&source, &source_wav(), WavFormat::Pcm16).unwrap();
+        let mut project = Project::new(read_wav(&source).unwrap());
+        let settings = CleanupSettings {
+            high_pass_hz: Some(80.0),
+            tone: Some(ToneSettings {
+                warmth_db: 2.0,
+                presence_db: 3.0,
+                air_db: 1.0,
+            }),
+            loudness: Some(LoudnessTarget::Lufs16),
+            ..CleanupSettings::default()
+        };
+        project.set_cleanup(settings);
+        project.push(Edit::RoomTone {
+            range: Range::new(10, 20),
+        });
+
+        let file = dir.file("take.aura");
+        project.save(&file, &source).unwrap();
+        let json = read_json(&file);
+        assert_eq!(
+            json["edits"][0]["settings"]["high_pass_hz"],
+            serde_json::json!(80.0),
+            "the high-pass cutoff is written"
+        );
+        assert_eq!(
+            json["edits"][0]["settings"]["tone"]["presence_db"],
+            serde_json::json!(3.0),
+            "the tone bands are written"
+        );
+        assert_eq!(
+            json["edits"][1]["op"], "room_tone",
+            "the room-tone fill serialises as room_tone"
+        );
+
+        let (loaded, _) = Project::load(&file).unwrap();
+        assert_eq!(loaded.edits(), project.edits(), "the edit list round-trips");
+
+        // An older file without the two optional keys loads with both off.
+        let mut legacy = json.clone();
+        let settings_value = legacy["edits"][0]["settings"]
+            .as_object_mut()
+            .expect("the cleanup settings are an object");
+        settings_value.remove("high_pass_hz");
+        settings_value.remove("tone");
+        let legacy_file = dir.file("legacy.aura");
+        write_json(&legacy_file, &legacy);
+
+        let (loaded_legacy, _) = Project::load(&legacy_file).unwrap();
+        let loaded_settings = match loaded_legacy.edits() {
+            [Edit::Cleanup { settings }, Edit::RoomTone { range }] => {
+                assert_eq!(*range, Range::new(10, 20), "the room-tone range survives");
+                *settings
+            }
+            other => panic!("expected the cleanup and the room tone, got {other:?}"),
+        };
+        assert_eq!(loaded_settings.high_pass_hz, None);
+        assert_eq!(loaded_settings.tone, None);
+        assert_eq!(loaded_settings.loudness, Some(LoudnessTarget::Lufs16));
     }
 
     #[test]

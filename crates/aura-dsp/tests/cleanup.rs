@@ -352,6 +352,7 @@ fn processors_are_deterministic() {
         de_ess: Some(DeEssSettings::default()),
         leveler: Some(LevelerSettings::default()),
         loudness: Some(LoudnessTarget::Lufs16),
+        ..CleanupSettings::default()
     };
 
     let first = apply_cleanup(&input, SR, &settings);
@@ -380,6 +381,7 @@ fn extreme_finite_input_produces_finite_output() {
         }),
         leveler: Some(LevelerSettings { amount: 100.0 }),
         loudness: Some(LoudnessTarget::Lufs14),
+        ..CleanupSettings::default()
     };
 
     let output = apply_cleanup(&input, SR, &settings);
@@ -466,6 +468,7 @@ fn nan_parameters_do_not_panic_and_stay_finite() {
                 }),
                 leveler: Some(LevelerSettings { amount: f32::NAN }),
                 loudness: Some(LoudnessTarget::Lufs16),
+                ..CleanupSettings::default()
             },
         ),
     ];
@@ -499,6 +502,7 @@ fn f32_max_and_non_finite_input_stay_finite() {
                 de_ess: Some(DeEssSettings::default()),
                 leveler: Some(LevelerSettings::default()),
                 loudness: Some(LoudnessTarget::Lufs16),
+                ..CleanupSettings::default()
             },
         ),
     ];

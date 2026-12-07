@@ -88,6 +88,80 @@ impl Biquad {
         Self::from_coefficients(b0, b1, b0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha)
     }
 
+    /// RBJ shelf bandwidth term: `sin(w0)/2 · sqrt((A + 1/A)(1/S − 1) + 2)`.
+    fn shelf_alpha(a: f64, sin: f64, slope: f64) -> f64 {
+        let slope = if slope.is_finite() && slope > 0.0 {
+            slope
+        } else {
+            1.0
+        };
+        0.5 * sin * ((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0).max(0.0).sqrt()
+    }
+
+    /// RBJ low shelf. `slope` is the shelf slope `S` (`1.0` is the classic shelf).
+    pub(crate) fn low_shelf(sample_rate: f32, freq: f32, gain_db: f32, slope: f64) -> Self {
+        if !gain_db.is_finite() || gain_db.abs() < 1e-4 {
+            return Self::identity();
+        }
+        let Some(f) = Self::clamp_freq(sample_rate, freq) else {
+            return Self::identity();
+        };
+        let a = 10.0_f64.powf(f64::from(gain_db) / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * f / sample_rate as f64;
+        let (sin, cos) = w0.sin_cos();
+        let beta = 2.0 * a.sqrt() * Self::shelf_alpha(a, sin, slope);
+        let b0 = a * ((a + 1.0) - (a - 1.0) * cos + beta);
+        let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos);
+        let b2 = a * ((a + 1.0) - (a - 1.0) * cos - beta);
+        let a0 = (a + 1.0) + (a - 1.0) * cos + beta;
+        let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos);
+        let a2 = (a + 1.0) + (a - 1.0) * cos - beta;
+        Self::from_coefficients(b0, b1, b2, a0, a1, a2)
+    }
+
+    /// RBJ peaking EQ with centre `freq` and quality `q`.
+    pub(crate) fn peaking_eq(sample_rate: f32, freq: f32, gain_db: f32, q: f64) -> Self {
+        if !gain_db.is_finite() || gain_db.abs() < 1e-4 {
+            return Self::identity();
+        }
+        let Some(f) = Self::clamp_freq(sample_rate, freq) else {
+            return Self::identity();
+        };
+        let q = if q.is_finite() && q > 0.0 { q } else { 1.0 };
+        let a = 10.0_f64.powf(f64::from(gain_db) / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * f / sample_rate as f64;
+        let (sin, cos) = w0.sin_cos();
+        let alpha = sin / (2.0 * q);
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos;
+        let a2 = 1.0 - alpha / a;
+        Self::from_coefficients(b0, b1, b2, a0, a1, a2)
+    }
+
+    /// RBJ high shelf. `slope` is the shelf slope `S` (`1.0` is the classic shelf).
+    pub(crate) fn high_shelf(sample_rate: f32, freq: f32, gain_db: f32, slope: f64) -> Self {
+        if !gain_db.is_finite() || gain_db.abs() < 1e-4 {
+            return Self::identity();
+        }
+        let Some(f) = Self::clamp_freq(sample_rate, freq) else {
+            return Self::identity();
+        };
+        let a = 10.0_f64.powf(f64::from(gain_db) / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * f / sample_rate as f64;
+        let (sin, cos) = w0.sin_cos();
+        let beta = 2.0 * a.sqrt() * Self::shelf_alpha(a, sin, slope);
+        let b0 = a * ((a + 1.0) + (a - 1.0) * cos + beta);
+        let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos);
+        let b2 = a * ((a + 1.0) + (a - 1.0) * cos - beta);
+        let a0 = (a + 1.0) - (a - 1.0) * cos + beta;
+        let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos);
+        let a2 = (a + 1.0) - (a - 1.0) * cos - beta;
+        Self::from_coefficients(b0, b1, b2, a0, a1, a2)
+    }
+
     /// Direct Form II transposed, one sample in, one sample out.
     pub(crate) fn process(&mut self, x: f32) -> f32 {
         let x = x as f64;

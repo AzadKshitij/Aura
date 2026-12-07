@@ -31,13 +31,15 @@
 //!
 //! Cleanup has no range: it processes the whole take as it exists when it runs.
 //! [`Project::render`] deinterleaves each channel and cleans it at the project
-//! sample rate: the registry's default backend in [`aura_ai::registry`] removes
-//! broadband noise first (CLN-04, D-16), then [`aura_dsp::apply_cleanup`] runs
-//! the remaining passes (de-hum, de-ess). Channels are independent: a stereo take
-//! is cleaned like two mono takes. An external backend that fails at run time is
-//! replaced by the embedded model, and [`Project::render_reporting`] reports it so
-//! the Cleanup row can say so (D-20). [`cleanup_wav`] exposes the same pass over
-//! an already-rendered take for a stacked Apply or a sampled preview.
+//! sample rate: the High-Pass rumble filter runs first, then the registry's
+//! default backend in [`aura_ai::registry`] removes broadband noise (CLN-04,
+//! D-16), then [`aura_dsp::apply_cleanup`] runs the remaining passes (de-hum,
+//! de-ess, voice tone, leveler, loudness). Channels are independent: a stereo
+//! take is cleaned like two mono takes. An external backend that fails at run
+//! time is replaced by the embedded model, and [`Project::render_reporting`]
+//! reports it so the Cleanup row can say so (D-20). [`cleanup_wav`] exposes the
+//! same pass over an already-rendered take for a stacked Apply or a sampled
+//! preview.
 //!
 //! ## Project file (MOD-04)
 //!
@@ -50,7 +52,7 @@
 
 use std::path::{Path, PathBuf};
 
-use aura_dsp::{CleanupSettings, apply_cleanup};
+use aura_dsp::{CleanupSettings, apply_cleanup, high_pass};
 use aura_io::Wav;
 
 mod import;
@@ -119,7 +121,19 @@ pub enum Edit {
     /// scale and is a no-op, so no division by zero occurs.
     Normalize { range: Range, target: f32 },
     /// Replace `range` with silence (zero samples), keeping its length.
+    ///
+    /// On a selection long enough to hold a 5 ms raised-cosine ramp the edges
+    /// fade out and back in so the cut never clicks; the interior is exactly
+    /// zero. A take-edge range skips the ramp at that end, and a range shorter
+    /// than two ramp frames is hard-zeroed.
     Silence { range: Range },
+    /// Fill `range` with a tiled room tone taken from the quietest part of the
+    /// take, crossfaded into the surrounding audio (Slice 9).
+    ///
+    /// The seed is the quietest non-silent 0.5 s window in the take, mirrored
+    /// (ping-pong) so loop boundaries never click. A take with no non-silent
+    /// window falls back to [`Edit::Silence`] behaviour.
+    RoomTone { range: Range },
     /// Run one cleanup operation over the whole take (CLN-03..CLN-11).
     ///
     /// Cleanup has no range. [`Project::set_cleanup`] keeps at most one such
@@ -592,13 +606,8 @@ fn apply(
         Edit::Normalize { range, target } => {
             normalize(samples, channels, range, frames, target);
         }
-        Edit::Silence { range } => {
-            let r = clamp(range, frames);
-            for frame in r.start..r.end {
-                let base = frame * channels;
-                samples[base..base + channels].fill(0.0);
-            }
-        }
+        Edit::Silence { range } => fill_silence(samples, channels, range, frames, sample_rate),
+        Edit::RoomTone { range } => fill_room_tone(samples, channels, range, frames, sample_rate),
         Edit::Cleanup { settings } => cleanup(
             samples,
             channels,
@@ -615,6 +624,183 @@ fn apply(
 
 /// Duration of the automatic splice crossfade on interior ripple deletes, in ms.
 const SPLICE_CROSSFADE_MS: usize = 5;
+
+/// The raised-cosine fade length for a range of `len` frames: the 5 ms splice
+/// window, never more than half the range.
+fn edge_fade_frames(sample_rate: u32, len: usize) -> usize {
+    let fade = (sample_rate as usize).saturating_mul(SPLICE_CROSSFADE_MS) / 1_000;
+    fade.min(len / 2)
+}
+
+/// Raised-cosine ramp from `1.0` down to `0.0` (`0.5 · (1 + cos)`, sample `offset`).
+fn ramp_down(offset: usize, fade: usize) -> f32 {
+    let phase = std::f64::consts::PI * (offset + 1) as f64 / (fade + 1) as f64;
+    (0.5 * (1.0 + phase.cos())) as f32
+}
+
+/// Raised-cosine ramp from `0.0` up to `1.0` (`0.5 · (1 − cos)`, sample `offset`).
+fn ramp_up(offset: usize, fade: usize) -> f32 {
+    let phase = std::f64::consts::PI * (offset + 1) as f64 / (fade + 1) as f64;
+    (0.5 * (1.0 - phase.cos())) as f32
+}
+
+/// Zero `range` with 5 ms raised-cosine edges so the transition never clicks.
+///
+/// The interior is exactly zero. A range that starts at frame 0 (or ends at the
+/// last frame) has nothing outside it to fade into, so that edge is skipped, and
+/// a range shorter than two ramp frames is hard-zeroed exactly as before, which
+/// keeps tiny buffers and short selections byte-identical to the old behaviour.
+fn fill_silence(
+    samples: &mut [f32],
+    channels: usize,
+    range: Range,
+    frames: usize,
+    sample_rate: u32,
+) {
+    let r = clamp(range, frames);
+    if r.is_empty() {
+        return;
+    }
+    let fade = edge_fade_frames(sample_rate, r.len());
+    if fade < 2 {
+        for frame in r.start..r.end {
+            let base = frame * channels;
+            samples[base..base + channels].fill(0.0);
+        }
+        return;
+    }
+
+    let fade_out = r.start > 0;
+    let fade_in = r.end < frames;
+    let zero_start = if fade_out { r.start + fade } else { r.start };
+    let zero_end = if fade_in { r.end - fade } else { r.end };
+    for frame in zero_start..zero_end {
+        let base = frame * channels;
+        samples[base..base + channels].fill(0.0);
+    }
+    if fade_out {
+        for offset in 0..fade {
+            let gain = ramp_down(offset, fade);
+            let base = (r.start + offset) * channels;
+            for sample in &mut samples[base..base + channels] {
+                *sample *= gain;
+            }
+        }
+    }
+    if fade_in {
+        for offset in 0..fade {
+            let gain = ramp_up(offset, fade);
+            let base = (r.end - fade + offset) * channels;
+            for sample in &mut samples[base..base + channels] {
+                *sample *= gain;
+            }
+        }
+    }
+}
+
+/// Fill `range` with a room tone borrowed from the take's quietest window.
+///
+/// The seed is the quietest 0.5 s window whose RMS is above `1e-6` (digital
+/// silence is never borrowed), scanned in 50 ms steps. It is tiled with a
+/// ping-pong mirror so every loop boundary continues the same waveform, and both
+/// edges get a 5 ms raised-cosine crossfade into the surrounding audio. A take
+/// with no non-silent window falls back to [`fill_silence`]'s behaviour.
+fn fill_room_tone(
+    samples: &mut [f32],
+    channels: usize,
+    range: Range,
+    frames: usize,
+    sample_rate: u32,
+) {
+    let r = clamp(range, frames);
+    if r.is_empty() || frames == 0 {
+        return;
+    }
+    let seed_len = ((sample_rate as usize) / 2).clamp(1, frames);
+    let step = ((sample_rate as usize) / 20).max(1);
+    let Some(seed_start) = quietest_window(samples, channels, frames, seed_len, step) else {
+        fill_silence(samples, channels, r, frames, sample_rate);
+        return;
+    };
+
+    let fade = edge_fade_frames(sample_rate, r.len());
+    let period = seed_len.saturating_mul(2).max(1);
+    // Every channel reads the seed before any sample of the range is written, so
+    // a seed window inside the selection still yields the same source audio.
+    let seeds: Vec<Vec<f32>> = (0..channels)
+        .map(|channel| {
+            (0..seed_len)
+                .map(|offset| samples[(seed_start + offset) * channels + channel])
+                .collect()
+        })
+        .collect();
+
+    for (channel, seed) in seeds.iter().enumerate() {
+        for offset in 0..r.len() {
+            let wrapped = offset % period;
+            let mirrored = if wrapped < seed_len {
+                seed[wrapped]
+            } else {
+                seed[period - 1 - wrapped]
+            };
+            let weight = fill_weight(offset, r, frames, fade);
+            let index = (r.start + offset) * channels + channel;
+            let original = samples[index];
+            samples[index] = original * (1.0 - weight) + mirrored * weight;
+        }
+    }
+}
+
+/// How much room tone to mix in at `offset`: ramp up at an interior start, full
+/// level in the middle, ramp back down at an interior end.
+fn fill_weight(offset: usize, r: Range, frames: usize, fade: usize) -> f32 {
+    if fade < 2 {
+        return 1.0;
+    }
+    if r.start > 0 && offset < fade {
+        return ramp_up(offset, fade);
+    }
+    let len = r.len();
+    if r.end < frames && offset + fade >= len {
+        return ramp_down(offset - (len - fade), fade);
+    }
+    1.0
+}
+
+/// The quietest `seed_len`-frame window above digital silence, scanned in `step`
+/// frames. Returns its first frame, or `None` when every window is silent.
+fn quietest_window(
+    samples: &[f32],
+    channels: usize,
+    frames: usize,
+    seed_len: usize,
+    step: usize,
+) -> Option<usize> {
+    if seed_len == 0 || seed_len > frames || channels == 0 {
+        return None;
+    }
+    let mut best: Option<(f64, usize)> = None;
+    let mut start = 0;
+    while start + seed_len <= frames {
+        let base = start * channels;
+        let end = base + seed_len * channels;
+        let mut energy = 0.0_f64;
+        for &sample in &samples[base..end] {
+            let value = if sample.is_finite() {
+                f64::from(sample)
+            } else {
+                0.0
+            };
+            energy += value * value;
+        }
+        let rms = (energy / (seed_len * channels) as f64).sqrt();
+        if rms > 1e-6 && best.is_none_or(|(lowest, _)| rms < lowest) {
+            best = Some((rms, start));
+        }
+        start += step;
+    }
+    best.map(|(_, start)| start)
+}
 
 /// Remove `range` and ripple, applying a 5 ms raised-cosine crossfade across
 /// interior splice boundaries so cuts never pop.
@@ -686,6 +872,11 @@ fn cleanup(
             .step_by(channels)
             .copied()
             .collect();
+        // Slice 9: the rumble filter runs before the denoiser, so the model never
+        // has to model low-frequency thumps as noise.
+        if let Some(cutoff_hz) = settings.high_pass_hz {
+            channel = high_pass(&channel, sample_rate, cutoff_hz);
+        }
         // The app's noise path is the registry's default backend; a failed
         // external backend falls back to the embedded model here. aura-dsp stays
         // the DSP-only fallback and runs with noise removal disabled.
@@ -700,6 +891,7 @@ fn cleanup(
         }
         let rest = CleanupSettings {
             noise_removal: None,
+            high_pass_hz: None,
             ..*settings
         };
         let cleaned = apply_cleanup(&channel, sample_rate, &rest);
@@ -902,6 +1094,76 @@ mod tests {
             range: Range::new(1, 3),
         });
         assert_eq!(rendered(&project), [1.0, 0.0, 0.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn silence_ramps_edges_on_long_selection_to_prevent_clicks() {
+        // 48 kHz mono, 0.1 s of a constant 0.8, silenced across 1000..3800.
+        let source = vec![0.8_f32; 4_800];
+        let mut project = mono(&source);
+        project.push(Edit::Silence {
+            range: Range::new(1_000, 3_800),
+        });
+        let out = rendered(&project);
+        assert_eq!(out.len(), source.len(), "length is preserved");
+
+        // 5 ms at 48 kHz is 240 frames, so the interior past both ramps is exactly zero.
+        assert!(
+            out[1_240..3_560].iter().all(|sample| *sample == 0.0),
+            "the interior of the silenced range is exactly zero"
+        );
+        // Outside the selection the take is untouched.
+        assert!(out[..1_000].iter().all(|sample| *sample == 0.8));
+        assert!(out[3_800..].iter().all(|sample| *sample == 0.8));
+
+        // Both seams ramp over the 5 ms window, so no adjacent pair jumps.
+        let max_step = out
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_step < 0.03,
+            "both silence edges should be click-free (< 0.03), got {max_step}"
+        );
+    }
+
+    #[test]
+    fn room_tone_fills_selection_with_quiet_ambient_floor() {
+        // 1 s at 48 kHz: 0.5 s of quiet room tone, then 0.5 s of a loud 0.5 tone.
+        let mut source: Vec<f32> = noise_signal(24_000, 3)
+            .into_iter()
+            .map(|sample| sample * 0.002)
+            .collect();
+        source.extend(vec![0.5_f32; 24_000]);
+        let mut project = mono(&source);
+        project.push(Edit::RoomTone {
+            range: Range::new(30_000, 40_000),
+        });
+        let out = rendered(&project);
+        assert_eq!(out.len(), source.len(), "length is preserved");
+
+        // Past the 5 ms crossfades the selection holds quiet room tone, not the loud tone.
+        let filled = &out[30_240..39_760];
+        assert!(
+            filled.iter().all(|sample| sample.abs() < 0.05),
+            "the filled range should sit at the quiet ambient floor"
+        );
+        assert!(
+            filled.iter().any(|sample| *sample != 0.0),
+            "the filled range must carry room tone, not digital silence"
+        );
+        // Outside the selection the take is untouched.
+        assert_eq!(out[29_999], 0.5);
+        assert_eq!(out[40_000], 0.5);
+        // The crossfades into the loud neighbours keep both seams click-free.
+        let max_step = out[29_990..40_010]
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_step < 0.03,
+            "both room-tone edges should be click-free (< 0.03), got {max_step}"
+        );
     }
 
     #[test]
