@@ -28,7 +28,10 @@ use aura_ai::download::DownloadError;
 use aura_ai::models::ModelDownload;
 use aura_audio::{Output, Player};
 use aura_doc::{Edit, Project, Range};
-use aura_dsp::{CleanupSettings, DeEssSettings, DeHumSettings, HumTarget};
+use aura_dsp::{
+    CleanupSettings, DEFAULT_LEVELER_AMOUNT, DeEssSettings, DeHumSettings, HumTarget,
+    LevelerSettings, LoudnessMeasurement, LoudnessTarget, measure_loudness, normalize_loudness,
+};
 use aura_io::{ExportFormat, ExportReport, Wav, WavFormat, export, read_wav};
 use aura_wave::{Peaks, Timeline};
 use rune::color::Color;
@@ -84,7 +87,7 @@ pub const GAIN_MIN_DB: f32 = -24.0;
 pub const GAIN_MAX_DB: f32 = 12.0;
 /// Clip gain's wheel and keyboard nudge, in dB (EDT-19).
 pub const GAIN_STEP_DB: f32 = 0.5;
-/// Normalize's default peak target, −1.0 dBFS (EDT-14).
+/// Normalize's default peak target, -1.0 dBFS (EDT-14).
 const NORMALIZE_TARGET_DB: f32 = -1.0;
 /// The Cleanup sheet's width (CLN-01, design contract § Components).
 pub const CLEANUP_SHEET_WIDTH: f32 = 360.0;
@@ -218,6 +221,8 @@ struct Loaded {
     /// The current render of the edit list, shared with Export so its worker only encodes and
     /// never blocks on a cleanup render (EXP-09). One copy, held behind an `Arc`.
     rendered: Arc<Wav>,
+    /// Integrated loudness and true peak measured off the UI thread (CLN-07, D-18).
+    loudness: Option<LoudnessMeasurement>,
     playback: Playback,
     /// The real device error from the last open attempt, shown inline.
     device_error: Option<String>,
@@ -331,6 +336,8 @@ pub struct State {
     export_flac: bool,
     /// The WAV encoding the sheet will write (EXP-04: the two formats the writer supports).
     export_wav_format: WavFormat,
+    /// Export loudness target, mirrored with Cleanup (EXP-05, D-06).
+    export_loudness: Option<LoudnessTarget>,
     /// The file stem field, without an extension; the extension follows the format.
     export_name: TextEdit,
     /// Where the exported file goes: `Documents\Aura Recordings`, or `AURA_EXPORT_DIR`.
@@ -350,6 +357,8 @@ pub enum CleanupPass {
     Noise,
     Hum,
     DeEss,
+    Leveler,
+    Loudness,
 }
 
 /// The sheet's pending values, including each pass's off switch. Keeping the parameters while a
@@ -366,6 +375,10 @@ pub struct CleanupDraft {
     pub deess_on: bool,
     pub deess_center_hz: f32,
     pub deess_amount: f32,
+    pub leveler_on: bool,
+    pub leveler_amount: f32,
+    pub loudness_on: bool,
+    pub loudness_target: LoudnessTarget,
 }
 
 impl Default for CleanupDraft {
@@ -380,6 +393,10 @@ impl Default for CleanupDraft {
             deess_on: false,
             deess_center_hz: CLEANUP_DEESS_DEFAULT_HZ,
             deess_amount: CLEANUP_DEESS_DEFAULT_AMOUNT,
+            leveler_on: false,
+            leveler_amount: DEFAULT_LEVELER_AMOUNT,
+            loudness_on: false,
+            loudness_target: LoudnessTarget::default(),
         }
     }
 }
@@ -397,6 +414,9 @@ impl CleanupDraft {
             center_hz: defaults.deess_center_hz,
             amount: defaults.deess_amount,
         });
+        let leveler = settings.leveler.unwrap_or(LevelerSettings {
+            amount: defaults.leveler_amount,
+        });
         Self {
             noise_on: settings.noise_removal.is_some(),
             noise_db: settings.noise_removal.unwrap_or(defaults.noise_db),
@@ -407,6 +427,10 @@ impl CleanupDraft {
             deess_on: settings.de_ess.is_some(),
             deess_center_hz: deess.center_hz,
             deess_amount: deess.amount,
+            leveler_on: settings.leveler.is_some(),
+            leveler_amount: leveler.amount.clamp(0.0, 100.0),
+            loudness_on: settings.loudness.is_some(),
+            loudness_target: settings.loudness.unwrap_or(defaults.loudness_target),
         }
     }
 
@@ -428,12 +452,16 @@ impl CleanupDraft {
                     .clamp(CLEANUP_DEESS_MIN_HZ, CLEANUP_DEESS_MAX_HZ),
                 amount: self.deess_amount.clamp(0.0, 100.0),
             }),
+            leveler: self.leveler_on.then_some(LevelerSettings {
+                amount: self.leveler_amount.clamp(0.0, 100.0),
+            }),
+            loudness: self.loudness_on.then_some(self.loudness_target),
         }
     }
 
     /// Whether at least one pass is on.
     pub fn any_on(self) -> bool {
-        self.noise_on || self.hum_on || self.deess_on
+        self.noise_on || self.hum_on || self.deess_on || self.leveler_on || self.loudness_on
     }
 
     /// Whether `pass` is on.
@@ -442,6 +470,8 @@ impl CleanupDraft {
             CleanupPass::Noise => self.noise_on,
             CleanupPass::Hum => self.hum_on,
             CleanupPass::DeEss => self.deess_on,
+            CleanupPass::Leveler => self.leveler_on,
+            CleanupPass::Loudness => self.loudness_on,
         }
     }
 
@@ -451,6 +481,8 @@ impl CleanupDraft {
             CleanupPass::Noise => self.noise_on = on,
             CleanupPass::Hum => self.hum_on = on,
             CleanupPass::DeEss => self.deess_on = on,
+            CleanupPass::Leveler => self.leveler_on = on,
+            CleanupPass::Loudness => self.loudness_on = on,
         }
     }
 }
@@ -502,6 +534,8 @@ struct CleanupPreviewKey {
     noise: Option<u32>,
     hum: Option<(u8, u8, u32)>,
     deess: Option<(u32, u32)>,
+    leveler: Option<u32>,
+    loudness: Option<LoudnessTarget>,
     /// The backend's stable token, so a switch is a different preview.
     backend: &'static str,
     /// Whether that backend is installed, so a just-downloaded model re-renders.
@@ -526,6 +560,8 @@ impl CleanupPreviewKey {
             deess: settings
                 .de_ess
                 .map(|deess| (deess.center_hz.to_bits(), deess.amount.to_bits())),
+            leveler: settings.leveler.map(|leveler| leveler.amount.to_bits()),
+            loudness: settings.loudness,
             backend: backend.key(),
             ready: aura_ai::backend_ready(backend),
             window,
@@ -558,6 +594,9 @@ struct CleanupPreview {
     /// Original then Cleaned, back to back, for the A/B audition.
     audition: Arc<Wav>,
     half_frames: usize,
+    /// Measured loudness of the Original and Cleaned 7 s sample, for the Loudness row readout.
+    original_loudness: Option<LoudnessMeasurement>,
+    cleaned_loudness: Option<LoudnessMeasurement>,
 }
 
 /// A preview worker's result: the sample's peaks and its audition buffer.
@@ -566,6 +605,8 @@ struct CleanupPreviewData {
     cleaned_peaks: Peaks,
     audition: Wav,
     half_frames: usize,
+    original_loudness: Option<LoudnessMeasurement>,
+    cleaned_loudness: Option<LoudnessMeasurement>,
 }
 
 /// The dedicated output that plays the audition buffer, so the main transport and
@@ -862,6 +903,7 @@ impl RenderShared {
 struct RenderedTake {
     peaks: Peaks,
     rendered: Arc<Wav>,
+    loudness: Option<LoudnessMeasurement>,
     sample_rate: u32,
     channels: u16,
     duration_secs: f64,
@@ -1294,6 +1336,7 @@ impl State {
             monitor_muted: false,
             export_flac: false,
             export_wav_format: WavFormat::Pcm16,
+            export_loudness: None,
             export_name: TextEdit::new(String::new()),
             export_dir: export_dir(),
             export_phase: ExportPhase::Idle,
@@ -1330,6 +1373,7 @@ impl State {
         let RenderedTake {
             peaks,
             rendered,
+            loudness,
             sample_rate,
             channels,
             duration_secs,
@@ -1346,9 +1390,11 @@ impl State {
             peaks,
             project,
             rendered,
+            loudness,
             playback: Playback::Silent(player),
             device_error: None,
         });
+        state.export_loudness = state.applied_cleanup().loudness;
         state.gain_db = state.current_gain_db();
         state
     }
@@ -1722,7 +1768,7 @@ impl State {
                     target: db_to_linear(NORMALIZE_TARGET_DB),
                 },
                 KEEP_VIEW,
-                "Normalized to −1.0 dBFS".to_owned(),
+                "Normalized to -1.0 dBFS".to_owned(),
             ),
             EditAction::Delete => (
                 Edit::Delete { range },
@@ -1815,6 +1861,7 @@ impl State {
         let RenderedTake {
             peaks,
             rendered,
+            loudness,
             sample_rate,
             channels,
             duration_secs,
@@ -1827,6 +1874,7 @@ impl State {
         self.take_version = self.take_version.wrapping_add(1);
         if let Ok(loaded) = &mut self.loaded {
             loaded.peaks = peaks;
+            loaded.loudness = loudness;
             // Hand the same render to playback and to Export: both share one `Arc`, no re-render.
             let Loaded {
                 project,
@@ -1919,6 +1967,8 @@ impl State {
                         }
                         self.install_rendered(take);
                         self.edit_version = self.edit_version.wrapping_add(1);
+                        // D-06: Cleanup and Export share one loudness target.
+                        self.export_loudness = settings.loudness;
                         self.cleanup_preview.borrow_mut().take();
                         self.preview_failed = None;
                         self.cleanup_preview_due = None;
@@ -1950,6 +2000,8 @@ impl State {
                         cleaned_peaks,
                         audition,
                         half_frames,
+                        original_loudness,
+                        cleaned_loudness,
                     } = data;
                     *self.cleanup_preview.borrow_mut() = Some(CleanupPreview {
                         key,
@@ -1957,6 +2009,8 @@ impl State {
                         cleaned_peaks: Rc::new(cleaned_peaks),
                         audition: Arc::new(audition),
                         half_frames,
+                        original_loudness,
+                        cleaned_loudness,
                     });
                     self.preview_failed = None;
                 }
@@ -2477,6 +2531,11 @@ impl State {
         self.preview_failed = None;
         self.menu_open = false;
         self.cleanup_draft = CleanupDraft::from_settings(self.applied_cleanup());
+        // D-06: reflect a loudness target chosen in Export.
+        if let Some(target) = self.export_loudness {
+            self.cleanup_draft.loudness_on = true;
+            self.cleanup_draft.loudness_target = target;
+        }
         self.cleanup_expanded = Some(CleanupPass::Noise);
         self.cleanup_preview.borrow_mut().take();
         self.cleanup_window = self.cleanup_sample_window();
@@ -2501,6 +2560,9 @@ impl State {
     /// Toggle one pass, keeping its parameters for the next toggle-on (CLN-03).
     fn set_cleanup_pass(&mut self, pass: CleanupPass, on: bool) {
         self.cleanup_draft.set_pass(pass, on);
+        if pass == CleanupPass::Loudness {
+            self.export_loudness = on.then_some(self.cleanup_draft.loudness_target);
+        }
     }
 
     /// Expand one pass row, or collapse it when it is already open (CLN-03: one at a time).
@@ -2526,6 +2588,26 @@ impl State {
                 Rc::clone(&cached.cleaned_peaks),
             )
         })
+    }
+
+    /// Measured loudness of the cached 7 s preview sample (Original, Cleaned).
+    fn cleanup_preview_loudness(
+        &self,
+    ) -> Option<(Option<LoudnessMeasurement>, Option<LoudnessMeasurement>)> {
+        let settings = self.cleanup_draft.to_settings();
+        let window = self.cleanup_window?;
+        if settings.is_empty() {
+            return None;
+        }
+        let key = CleanupPreviewKey::new(settings, self.take_version, window);
+        let cached = self.cleanup_preview.borrow();
+        let cached = cached.as_ref()?;
+        (cached.key == key).then_some((cached.original_loudness, cached.cleaned_loudness))
+    }
+
+    /// Integrated loudness of the current rendered take, computed off the UI thread.
+    fn take_loudness(&self) -> Option<LoudnessMeasurement> {
+        self.loaded.as_ref().ok().and_then(|loaded| loaded.loudness)
     }
 
     /// Whether a preview render is running for the open sheet, so the lane can show `Processing…`.
@@ -2601,6 +2683,7 @@ impl State {
             return;
         }
         let remaining = self.cleanup_pass_count();
+        self.export_loudness = self.applied_cleanup().loudness;
         self.cleanup_preview.borrow_mut().take();
         self.cleanup_draft = CleanupDraft::default();
         self.cleanup_open = false;
@@ -2713,12 +2796,31 @@ impl State {
         self.export_open_error = None;
         self.export_flac = false;
         self.export_wav_format = WavFormat::Pcm16;
+        // EXP-05 / D-06: Export mirrors Cleanup's loudness target.
+        if self.export_loudness.is_none() {
+            self.export_loudness = self.applied_cleanup().loudness;
+        }
         let mut name = TextEdit::new(default_export_stem(&self.name));
         // Selected on open (EXP-03). Focus is deferred one poll: grabbing it in the same
         // keystroke that opened the sheet lets that keystroke edit the fresh field.
         name.set_selection(0, name.text.len());
         self.export_name = name;
         self.export_focus_pending = true;
+    }
+
+    /// Change the shared loudness target from the Export sheet (EXP-05, D-06): updates Export
+    /// and mirrors into Cleanup's draft so both sheets stay in sync.
+    fn set_export_loudness(&mut self, target: Option<LoudnessTarget>) {
+        self.export_loudness = target;
+        match target {
+            Some(target) => {
+                self.cleanup_draft.loudness_on = true;
+                self.cleanup_draft.loudness_target = target;
+            }
+            None => {
+                self.cleanup_draft.loudness_on = false;
+            }
+        }
     }
 
     /// Point later exports at the folder the native picker returned (EXP-06). The choice lasts
@@ -2769,10 +2871,18 @@ impl State {
             Ok(loaded) => Arc::clone(&loaded.rendered),
             Err(_) => return,
         };
+        let export_loudness = self
+            .export_loudness
+            .filter(|&target| self.applied_cleanup().loudness != Some(target));
         let path = unique_export_path(&self.export_dir, &file_name);
         self.stop_playback();
         self.export_open_error = None;
-        let shared = spawn_export(rendered, path.clone(), self.export_format());
+        let shared = spawn_export(
+            rendered,
+            path.clone(),
+            self.export_format(),
+            export_loudness,
+        );
         self.export_phase = ExportPhase::Running(ExportRun {
             shared,
             path,
@@ -3549,15 +3659,29 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
         return el();
     };
     let theme = Theme::of(dark.unwrap_or(cx.system_dark()));
+    let mut leading = vec![
+        take_title_element(&state.name, &theme),
+        chip(&theme, ChipTone::Neutral, &state.format_label(), false),
+    ];
+    if let Some(loudness) = state.take_loudness() {
+        let tone = if state.applied_cleanup().loudness.is_some() {
+            ChipTone::Ready
+        } else {
+            ChipTone::Neutral
+        };
+        leading.push(chip(
+            &theme,
+            tone,
+            &format_lufs(loudness.integrated_lufs),
+            false,
+        ));
+    }
+    leading.push(chip(&theme, ChipTone::Ready, "On device", true));
+    leading.push(autosave_status(&state.autosave, &theme));
     let bar = title_bar_with::<S>(
         &theme,
         cx.is_maximized(),
-        vec![
-            take_title_element(&state.name, &theme),
-            chip(&theme, ChipTone::Neutral, &state.format_label(), false),
-            chip(&theme, ChipTone::Ready, "On device", true),
-            autosave_status(&state.autosave, &theme),
-        ],
+        leading,
         vec![overflow_button::<S>(&theme)],
         true,
     );
@@ -4782,6 +4906,47 @@ fn export_form<S: Host>(state: &State, t: &Theme) -> El {
                 .color(t.text_muted),
         );
 
+    let loudness_index = match state.export_loudness {
+        None => 0,
+        Some(LoudnessTarget::Lufs14) => 1,
+        Some(LoudnessTarget::Lufs16) => 2,
+        Some(LoudnessTarget::Lufs23) => 3,
+    };
+    let loudness_row = col()
+        .w_full()
+        .gap(space::SM)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(control_label(t, "Loudness"))
+                .child(el().grow(1.0))
+                .child(
+                    text("Matches Cleanup")
+                        .nowrap()
+                        .font(t.ui(12.0, 500.0))
+                        .color(t.text_muted),
+                ),
+        )
+        .child(segmented::<S>(
+            t,
+            &["Off", "-14", "-16 LUFS", "-23"],
+            loudness_index,
+            "Export loudness",
+            false,
+            |s: &mut S, index| {
+                if let Some(state) = s.edit_state_mut() {
+                    let target = match index {
+                        1 => Some(LoudnessTarget::Lufs14),
+                        2 => Some(LoudnessTarget::Lufs16),
+                        3 => Some(LoudnessTarget::Lufs23),
+                        _ => None,
+                    };
+                    state.set_export_loudness(target);
+                }
+            },
+        ));
+
     let raw = state.export_name.text.as_str();
     let sanitized = sanitize_file_stem(raw);
     let mut body = col()
@@ -4796,6 +4961,7 @@ fn export_form<S: Host>(state: &State, t: &Theme) -> El {
                 .color(t.text_muted),
         )
         .child(second)
+        .child(loudness_row)
         .child(control_label(t, "File name"))
         .child(name_row);
     if sanitized.is_empty() && !raw.is_empty() {
@@ -5113,6 +5279,24 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
             "Softens sharp sibilance",
             &deess_value(state.cleanup_draft),
             cleanup_deess_controls::<S>(t, state),
+        ))
+        .child(cleanup_row::<S>(
+            t,
+            state,
+            CleanupPass::Leveler,
+            "Voice leveler",
+            "Evens out quiet & loud phrases",
+            &leveler_value(state.cleanup_draft),
+            cleanup_leveler_controls::<S>(t, state),
+        ))
+        .child(cleanup_row::<S>(
+            t,
+            state,
+            CleanupPass::Loudness,
+            "Loudness",
+            "Matches Export · -1.0 dBTP ceiling",
+            &loudness_value(state.cleanup_draft),
+            cleanup_loudness_controls::<S>(t, state),
         ));
 
     let mut footer = col().w_full().gap(space::SM);
@@ -5674,6 +5858,119 @@ fn cleanup_deess_controls<S: Host>(t: &Theme, state: &State) -> El {
         ))
 }
 
+fn cleanup_leveler_controls<S: Host>(t: &Theme, state: &State) -> El {
+    let draft = state.cleanup_draft;
+    let amount = format!("{:.0}%", draft.leveler_amount);
+    col()
+        .w_full()
+        .gap(space::SM)
+        .child(control_label(t, "Amount"))
+        .child(slider(
+            t,
+            draft.leveler_amount,
+            SliderSpec {
+                min: 0.0,
+                max: 100.0,
+                step: 1.0,
+                display: &amount,
+                label: "Voice leveler amount",
+                disabled: !draft.leveler_on,
+            },
+            |s: &mut S, value| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.cleanup_draft.leveler_amount = value;
+                }
+            },
+        ))
+}
+
+fn cleanup_loudness_controls<S: Host>(t: &Theme, state: &State) -> El {
+    let draft = state.cleanup_draft;
+    let selected = match draft.loudness_target {
+        LoudnessTarget::Lufs14 => 0,
+        LoudnessTarget::Lufs16 => 1,
+        LoudnessTarget::Lufs23 => 2,
+    };
+    let mut body = col()
+        .w_full()
+        .gap(space::SM)
+        .child(control_label(t, "Target loudness"))
+        .child(segmented(
+            t,
+            &["-14", "-16", "-23"],
+            selected,
+            "Loudness target",
+            !draft.loudness_on,
+            |s: &mut S, index| {
+                if let Some(state) = s.edit_state_mut() {
+                    let target = match index {
+                        0 => LoudnessTarget::Lufs14,
+                        2 => LoudnessTarget::Lufs23,
+                        _ => LoudnessTarget::Lufs16,
+                    };
+                    state.cleanup_draft.loudness_target = target;
+                    if state.cleanup_draft.loudness_on {
+                        state.export_loudness = Some(target);
+                    }
+                }
+            },
+        ))
+        .child(
+            row()
+                .w_full()
+                .child(
+                    text("Streaming")
+                        .grow(1.0)
+                        .nowrap()
+                        .font(t.ui(11.0, 500.0))
+                        .color(t.text_muted),
+                )
+                .child(
+                    text("Podcasts")
+                        .grow(1.0)
+                        .align(Align::Center)
+                        .nowrap()
+                        .font(t.ui(11.0, 500.0))
+                        .color(t.text_muted),
+                )
+                .child(
+                    text("Broadcast")
+                        .grow(1.0)
+                        .align(Align::End)
+                        .nowrap()
+                        .font(t.ui(11.0, 500.0))
+                        .color(t.text_muted),
+                ),
+        );
+
+    if let Some((Some(before), Some(after))) = state.cleanup_preview_loudness() {
+        let delta = after.integrated_lufs - before.integrated_lufs;
+        let sign = if delta >= 0.0 { "+" } else { "-" };
+        let readout = format!(
+            "Sample: {} → {} ({sign}{:.1} dB, peak {:.1} dBTP)",
+            format_lufs(before.integrated_lufs),
+            format_lufs(after.integrated_lufs),
+            delta.abs(),
+            after.true_peak_dbtp,
+        );
+        body = body.child(
+            row()
+                .w_full()
+                .px(space::SM)
+                .py(space::XS + 2.0)
+                .radius(radius::SM)
+                .fill(t.canvas)
+                .child(
+                    text(readout)
+                        .wrap()
+                        .font(t.mono(11.0, 500.0))
+                        .color(t.text_muted),
+                ),
+        );
+    }
+    body
+}
+
 fn control_label(t: &Theme, label: &str) -> El {
     text(label)
         .nowrap()
@@ -5959,12 +6256,12 @@ fn cleanup_preview<S: Host>(state: &State, t: &Theme) -> El {
     )
 }
 
-/// `−18 dB` with the typographic minus, or `Off`.
+/// `-18 dB` with the typographic minus, or `Off`.
 fn noise_value(draft: CleanupDraft) -> String {
     if !draft.noise_on {
         return "Off".to_owned();
     }
-    format!("−{:.0} dB", draft.noise_db.abs())
+    format!("-{:.0} dB", draft.noise_db.abs())
 }
 
 /// The noise row's second line (D-20): it says when the take fell back to the embedded model,
@@ -6003,6 +6300,29 @@ fn deess_value(draft: CleanupDraft) -> String {
         draft.deess_center_hz / 1000.0,
         draft.deess_amount
     )
+}
+
+fn leveler_value(draft: CleanupDraft) -> String {
+    if !draft.leveler_on {
+        return "Off".to_owned();
+    }
+    format!("{:.0}%", draft.leveler_amount)
+}
+
+fn loudness_value(draft: CleanupDraft) -> String {
+    if !draft.loudness_on {
+        return "Off".to_owned();
+    }
+    draft.loudness_target.label().to_owned()
+}
+
+/// Format an integrated loudness value with the design's typographic minus (`−16.0 LUFS`).
+fn format_lufs(lufs: f64) -> String {
+    if lufs < 0.0 {
+        format!("\u{2212}{:.1} LUFS", lufs.abs())
+    } else {
+        format!("{lufs:.1} LUFS")
+    }
 }
 
 /// The quiet autosave state beside the take name (MOD-04): `Saving…`, `Saved`, or a red
@@ -6169,7 +6489,7 @@ fn transport_bar<S: Host>(state: &State, t: &Theme) -> El {
     if state.sheet_open() { bar.inert() } else { bar }
 }
 
-/// The clip-gain control (EDT-19): a 120 pt rail from −24 to +12 dB, a mono readout and a
+/// The clip-gain control (EDT-19): a 120 pt rail from -24 to +12 dB, a mono readout and a
 /// tooltip. Dragging commits once on release; the wheel nudges 0.5 dB; double-click resets to
 /// 0 dB. Every commit is one undo step.
 fn gain_control<S: Host>(state: &State, t: &Theme) -> El {
@@ -6546,16 +6866,7 @@ fn render_project(project: Project) -> Result<(RenderedTake, Project), String> {
         // `render_reporting` keeps the audio and names any backend that failed and
         // was replaced by the embedded model (D-20).
         let report = project.render_reporting();
-        let rendered = report.wav;
-        let mono = mono_samples(&rendered);
-        let take = RenderedTake {
-            peaks: Peaks::build(mono.as_ref(), rendered.sample_rate),
-            sample_rate: rendered.sample_rate,
-            channels: rendered.channels,
-            duration_secs: rendered.duration_secs(),
-            rendered: Arc::new(rendered),
-            fallbacks: report.failures,
-        };
+        let take = rendered_take(report.wav, report.failures);
         (take, project)
     }));
     result.map_err(|payload| format!("Render worker panicked: {}", panic_payload_text(payload)))
@@ -6564,8 +6875,10 @@ fn render_project(project: Project) -> Result<(RenderedTake, Project), String> {
 /// Build a [`RenderedTake`] from a finished whole-take buffer.
 fn rendered_take(rendered: Wav, fallbacks: Vec<(&'static str, String)>) -> RenderedTake {
     let mono = mono_samples(&rendered);
+    let loudness = measure_loudness(mono.as_ref(), rendered.sample_rate);
     RenderedTake {
         peaks: Peaks::build(mono.as_ref(), rendered.sample_rate),
+        loudness,
         sample_rate: rendered.sample_rate,
         channels: rendered.channels,
         duration_secs: rendered.duration_secs(),
@@ -6626,6 +6939,8 @@ fn spawn_cleanup_preview(
         let half_frames = original.frames();
         let original_mono = mono_samples(&original);
         let cleaned_mono = mono_samples(&cleaned);
+        let original_loudness = measure_loudness(original_mono.as_ref(), original.sample_rate);
+        let cleaned_loudness = measure_loudness(cleaned_mono.as_ref(), cleaned.sample_rate);
         let mut samples = Vec::with_capacity(original.samples.len() + cleaned.samples.len());
         samples.extend_from_slice(&original.samples);
         samples.extend_from_slice(&cleaned.samples);
@@ -6638,6 +6953,8 @@ fn spawn_cleanup_preview(
                 samples,
             },
             half_frames,
+            original_loudness,
+            cleaned_loudness,
         }))
     })
 }
@@ -6959,13 +7276,27 @@ fn spawn_model_download(model: &'static ModelDownload) -> Arc<ModelDownloadShare
 ///
 /// The body is caught with `catch_unwind`, so a panic still records an error outcome and the
 /// sheet cannot stay stuck in `Running`. A panic hook prints the payload to stderr as usual.
-fn spawn_export(rendered: Arc<Wav>, path: PathBuf, format: ExportFormat) -> Arc<ExportShared> {
+fn spawn_export(
+    rendered: Arc<Wav>,
+    path: PathBuf,
+    format: ExportFormat,
+    loudness: Option<LoudnessTarget>,
+) -> Arc<ExportShared> {
     let shared = Arc::new(ExportShared::new());
     let worker = Arc::clone(&shared);
     std::thread::spawn(move || {
         let result = caught_outcome(|| {
+            let wav: Cow<'_, Wav> = match loudness {
+                Some(target) => {
+                    if worker.cancel.load(Ordering::Relaxed) {
+                        return Err(aura_io::IoError::Cancelled);
+                    }
+                    Cow::Owned(normalize_wav_loudness(&rendered, target))
+                }
+                None => Cow::Borrowed(&rendered),
+            };
             let mut progress = |fraction: f32| worker.set_progress(fraction);
-            export(&path, &rendered, format, &mut progress, &worker.cancel)
+            export(&path, &wav, format, &mut progress, &worker.cancel)
         });
         *worker
             .outcome
@@ -6974,6 +7305,39 @@ fn spawn_export(rendered: Arc<Wav>, path: PathBuf, format: ExportFormat) -> Arc<
         worker.finished.store(true, Ordering::Release);
     });
     shared
+}
+
+/// Apply loudness normalization per channel for an Export loudness override (EXP-05, D-06).
+fn normalize_wav_loudness(wav: &Wav, target: LoudnessTarget) -> Wav {
+    let channels = usize::from(wav.channels);
+    if channels == 0 || wav.samples.is_empty() {
+        return wav.clone();
+    }
+    if channels == 1 {
+        return Wav {
+            sample_rate: wav.sample_rate,
+            channels: 1,
+            samples: normalize_loudness(&wav.samples, wav.sample_rate, target),
+        };
+    }
+    let frames = wav.frames();
+    let mut out = vec![0.0_f32; wav.samples.len()];
+    let mut channel_buf = Vec::with_capacity(frames);
+    for ch in 0..channels {
+        channel_buf.clear();
+        for frame in 0..frames {
+            channel_buf.push(wav.samples[frame * channels + ch]);
+        }
+        let leveled = normalize_loudness(&channel_buf, wav.sample_rate, target);
+        for (frame, sample) in leveled.into_iter().take(frames).enumerate() {
+            out[frame * channels + ch] = sample;
+        }
+    }
+    Wav {
+        sample_rate: wav.sample_rate,
+        channels: wav.channels,
+        samples: out,
+    }
 }
 
 /// Map the encoder's result or a caught panic to the sheet's outcome. Keeping this separate
@@ -7290,7 +7654,7 @@ pub fn nudge_gain_db(current: f32, notches: f32) -> f32 {
     clamp_gain_db(clamp_gain_db(current) + notches * GAIN_STEP_DB)
 }
 
-/// `0.0 dB`, `+3.0 dB` or `−6.5 dB` for the clip-gain readout.
+/// `0.0 dB`, `+3.0 dB` or `-6.5 dB` for the clip-gain readout.
 pub fn format_gain_db(db: f32) -> String {
     let db = clamp_gain_db(db);
     if db.abs() < 0.05 {
@@ -7318,7 +7682,7 @@ pub fn gain_from_fraction(fraction: f32) -> f32 {
     clamp_gain_db(GAIN_MIN_DB + fraction * (GAIN_MAX_DB - GAIN_MIN_DB))
 }
 
-/// dBFS to linear amplitude, e.g. −1.0 dBFS → 0.891.
+/// dBFS to linear amplitude, e.g. -1.0 dBFS → 0.891.
 fn db_to_linear(db: f32) -> f32 {
     10.0_f32.powf(db / 20.0)
 }
@@ -7976,6 +8340,7 @@ mod tests {
             Arc::new(wav),
             path.clone(),
             ExportFormat::Wav(WavFormat::Pcm16),
+            None,
         );
 
         let mut waited = 0;
@@ -8070,7 +8435,7 @@ mod tests {
             channels: 1,
             samples: vec![0.2; 480_000],
         };
-        let shared = spawn_export(Arc::new(wav), path.clone(), ExportFormat::Flac);
+        let shared = spawn_export(Arc::new(wav), path.clone(), ExportFormat::Flac, None);
 
         let mut cancelled = false;
         for _ in 0..5_000 {
@@ -9228,7 +9593,7 @@ mod tests {
         assert_eq!(gain_fraction(GAIN_MAX_DB), 1.0);
         assert_eq!(gain_from_fraction(0.0), GAIN_MIN_DB);
         assert_eq!(gain_from_fraction(1.0), GAIN_MAX_DB);
-        assert_eq!(gain_from_fraction(0.5), -6.0, "the middle is −6 dB");
+        assert_eq!(gain_from_fraction(0.5), -6.0, "the middle is -6 dB");
     }
 
     #[test]
@@ -9534,6 +9899,10 @@ mod tests {
             deess_on: true,
             deess_center_hz: 6_500.0,
             deess_amount: 55.0,
+            leveler_on: true,
+            leveler_amount: 60.0,
+            loudness_on: true,
+            loudness_target: LoudnessTarget::Lufs14,
         };
         let settings = draft.to_settings();
         assert_eq!(settings.noise_removal, Some(-22.0));
@@ -9552,11 +9921,15 @@ mod tests {
                 amount: 55.0,
             })
         );
+        assert_eq!(settings.leveler, Some(LevelerSettings { amount: 60.0 }));
+        assert_eq!(settings.loudness, Some(LoudnessTarget::Lufs14));
 
         let all_off = CleanupDraft {
             noise_on: false,
             hum_on: false,
             deess_on: false,
+            leveler_on: false,
+            loudness_on: false,
             ..draft
         };
         assert!(all_off.to_settings().is_empty());
@@ -9574,8 +9947,39 @@ mod tests {
             deess_on: true,
             deess_center_hz: 7_000.0,
             deess_amount: 30.0,
+            leveler_on: true,
+            leveler_amount: 55.0,
+            loudness_on: true,
+            loudness_target: LoudnessTarget::Lufs23,
         };
         assert_eq!(CleanupDraft::from_settings(draft.to_settings()), draft);
+    }
+
+    #[test]
+    fn export_and_cleanup_share_the_loudness_target() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000], 8_000, "loudness-mirror");
+        assert_eq!(state.export_loudness, None);
+        assert!(!state.cleanup_draft.loudness_on);
+
+        state.set_export_loudness(Some(LoudnessTarget::Lufs14));
+        assert_eq!(state.export_loudness, Some(LoudnessTarget::Lufs14));
+        assert!(state.cleanup_draft.loudness_on);
+        assert_eq!(state.cleanup_draft.loudness_target, LoudnessTarget::Lufs14);
+
+        state.open_cleanup();
+        assert!(
+            state.cleanup_draft.loudness_on,
+            "opening Cleanup keeps the loudness target chosen in Export"
+        );
+        assert_eq!(state.cleanup_draft.loudness_target, LoudnessTarget::Lufs14);
+
+        state.set_cleanup_pass(CleanupPass::Loudness, false);
+        assert_eq!(state.export_loudness, None);
+
+        assert_eq!(format_lufs(-16.0), "−16.0 LUFS");
+        assert_eq!(format_lufs(0.0), "0.0 LUFS");
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

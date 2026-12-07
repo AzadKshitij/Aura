@@ -4,8 +4,8 @@
 //! the tests are reproducible on any machine.
 
 use aura_dsp::{
-    CleanupSettings, DeEssSettings, DeHumSettings, HumTarget, apply_cleanup, de_ess, de_hum,
-    noise_removal,
+    CleanupSettings, DeEssSettings, DeHumSettings, HumTarget, LevelerSettings, LoudnessTarget,
+    apply_cleanup, de_ess, de_hum, noise_removal, normalize_loudness, voice_leveler,
 };
 
 const SR: u32 = 48_000;
@@ -350,6 +350,8 @@ fn processors_are_deterministic() {
         noise_removal: Some(-18.0),
         de_hum: Some(DeHumSettings::default()),
         de_ess: Some(DeEssSettings::default()),
+        leveler: Some(LevelerSettings::default()),
+        loudness: Some(LoudnessTarget::Lufs16),
     };
 
     let first = apply_cleanup(&input, SR, &settings);
@@ -376,6 +378,8 @@ fn extreme_finite_input_produces_finite_output() {
             center_hz: 9000.0,
             amount: 100.0,
         }),
+        leveler: Some(LevelerSettings { amount: 100.0 }),
+        loudness: Some(LoudnessTarget::Lufs14),
     };
 
     let output = apply_cleanup(&input, SR, &settings);
@@ -403,6 +407,16 @@ fn extreme_finite_input_produces_finite_output() {
             .iter()
             .all(|s| s.is_finite())
     );
+    assert!(
+        voice_leveler(&alternating, SR, LevelerSettings::default())
+            .iter()
+            .all(|s| s.is_finite())
+    );
+    assert!(
+        normalize_loudness(&alternating, SR, LoudnessTarget::Lufs16)
+            .iter()
+            .all(|s| s.is_finite())
+    );
 }
 
 #[test]
@@ -410,6 +424,8 @@ fn empty_input_is_handled_everywhere() {
     assert!(noise_removal(&[], SR, -18.0).is_empty());
     assert!(de_hum(&[], SR, DeHumSettings::default()).is_empty());
     assert!(de_ess(&[], SR, DeEssSettings::default()).is_empty());
+    assert!(voice_leveler(&[], SR, LevelerSettings::default()).is_empty());
+    assert!(normalize_loudness(&[], SR, LoudnessTarget::Lufs16).is_empty());
     assert!(apply_cleanup(&[], SR, &CleanupSettings::default()).is_empty());
 }
 
@@ -434,6 +450,7 @@ fn nan_parameters_do_not_panic_and_stay_finite() {
                 amount: f32::NAN,
             },
         ),
+        voice_leveler(&input, SR, LevelerSettings { amount: f32::NAN }),
         apply_cleanup(
             &input,
             SR,
@@ -447,6 +464,8 @@ fn nan_parameters_do_not_panic_and_stay_finite() {
                     center_hz: f32::NAN,
                     amount: f32::NAN,
                 }),
+                leveler: Some(LevelerSettings { amount: f32::NAN }),
+                loudness: Some(LoudnessTarget::Lufs16),
             },
         ),
     ];
@@ -469,6 +488,8 @@ fn f32_max_and_non_finite_input_stay_finite() {
         noise_removal(&input, SR, -18.0),
         de_hum(&input, SR, DeHumSettings::default()),
         de_ess(&input, SR, DeEssSettings::default()),
+        voice_leveler(&input, SR, LevelerSettings::default()),
+        normalize_loudness(&input, SR, LoudnessTarget::Lufs16),
         apply_cleanup(
             &input,
             SR,
@@ -476,6 +497,8 @@ fn f32_max_and_non_finite_input_stay_finite() {
                 noise_removal: Some(-24.0),
                 de_hum: Some(DeHumSettings::default()),
                 de_ess: Some(DeEssSettings::default()),
+                leveler: Some(LevelerSettings::default()),
+                loudness: Some(LoudnessTarget::Lufs16),
             },
         ),
     ];

@@ -61,7 +61,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use aura_dsp::{CleanupSettings, DeEssSettings, DeHumSettings, HumTarget};
+use aura_dsp::{
+    CleanupSettings, DeEssSettings, DeHumSettings, HumTarget, LevelerSettings, LoudnessTarget,
+};
 use aura_io::{IoError, read_wav};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -231,6 +233,34 @@ struct CleanupRecord {
     noise_removal: Option<f32>,
     de_hum: Option<DeHumRecord>,
     de_ess: Option<DeEssRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    leveler: Option<LevelerRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loudness: Option<LoudnessTargetRecord>,
+}
+
+/// Serializable mirror of [`LevelerSettings`].
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct LevelerRecord {
+    amount: f32,
+}
+
+impl Default for LevelerRecord {
+    fn default() -> Self {
+        Self {
+            amount: LevelerSettings::default().amount,
+        }
+    }
+}
+
+/// Serializable mirror of [`LoudnessTarget`].
+#[derive(Serialize, Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum LoudnessTargetRecord {
+    Lufs14,
+    Lufs16,
+    Lufs23,
 }
 
 /// Serializable mirror of [`DeHumSettings`].
@@ -315,6 +345,26 @@ impl From<HumTargetRecord> for HumTarget {
     }
 }
 
+impl From<LoudnessTarget> for LoudnessTargetRecord {
+    fn from(target: LoudnessTarget) -> Self {
+        match target {
+            LoudnessTarget::Lufs14 => LoudnessTargetRecord::Lufs14,
+            LoudnessTarget::Lufs16 => LoudnessTargetRecord::Lufs16,
+            LoudnessTarget::Lufs23 => LoudnessTargetRecord::Lufs23,
+        }
+    }
+}
+
+impl From<LoudnessTargetRecord> for LoudnessTarget {
+    fn from(target: LoudnessTargetRecord) -> Self {
+        match target {
+            LoudnessTargetRecord::Lufs14 => LoudnessTarget::Lufs14,
+            LoudnessTargetRecord::Lufs16 => LoudnessTarget::Lufs16,
+            LoudnessTargetRecord::Lufs23 => LoudnessTarget::Lufs23,
+        }
+    }
+}
+
 impl From<&CleanupSettings> for CleanupRecord {
     fn from(settings: &CleanupSettings) -> Self {
         Self {
@@ -328,6 +378,10 @@ impl From<&CleanupSettings> for CleanupRecord {
                 center_hz: ess.center_hz,
                 amount: ess.amount,
             }),
+            leveler: settings.leveler.map(|leveler| LevelerRecord {
+                amount: leveler.amount,
+            }),
+            loudness: settings.loudness.map(LoudnessTargetRecord::from),
         }
     }
 }
@@ -345,6 +399,10 @@ impl From<CleanupRecord> for CleanupSettings {
                 center_hz: ess.center_hz,
                 amount: ess.amount,
             }),
+            leveler: record.leveler.map(|leveler| LevelerSettings {
+                amount: leveler.amount,
+            }),
+            loudness: record.loudness.map(LoudnessTarget::from),
         }
     }
 }
@@ -642,6 +700,9 @@ fn check_finite(edit: &Edit) -> Result<(), ProjectError> {
                 require(ess.center_hz, "cleanup de_ess center_hz")?;
                 require(ess.amount, "cleanup de_ess amount")?;
             }
+            if let Some(leveler) = settings.leveler {
+                require(leveler.amount, "cleanup leveler amount")?;
+            }
             Ok(())
         }
         Edit::FadeIn { .. } | Edit::FadeOut { .. } | Edit::Silence { .. } | Edit::Delete { .. } => {
@@ -724,6 +785,8 @@ mod tests {
                 center_hz: 6200.0,
                 amount: 35.0,
             }),
+            leveler: Some(LevelerSettings { amount: 45.0 }),
+            loudness: Some(LoudnessTarget::Lufs16),
         }
     }
 
@@ -1029,6 +1092,7 @@ mod tests {
                 center_hz: 5200.0,
                 amount: 65.0,
             }),
+            ..CleanupSettings::default()
         }
     }
 

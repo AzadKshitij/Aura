@@ -1407,13 +1407,13 @@ fn meter_fraction(peak: f32) -> f32 {
     peak.clamp(0.0, 1.0).sqrt()
 }
 
-/// Peak in dBFS, with the design's minus sign, or `−∞ dB` for silence.
+/// Peak in dBFS, with the design's minus sign, or `-∞ dB` for silence.
 fn format_level_db(peak: f32) -> String {
     if !peak.is_finite() || peak <= 1e-6 {
-        return "−∞ dB".to_owned();
+        return "-∞ dB".to_owned();
     }
     let db = 20.0 * peak.log10();
-    format!("{db:.0} dB").replace('-', "−")
+    format!("{db:.0} dB").replace('-', "-")
 }
 
 /// `take-0001.wav`.
@@ -1679,8 +1679,8 @@ mod tests {
 
     #[test]
     fn level_db_reads_silence_quiet_and_full_scale() {
-        assert_eq!(format_level_db(0.0), "−∞ dB");
-        assert_eq!(format_level_db(0.5), "−6 dB");
+        assert_eq!(format_level_db(0.0), "-∞ dB");
+        assert_eq!(format_level_db(0.5), "-6 dB");
         assert_eq!(format_level_db(1.0), "0 dB");
     }
 

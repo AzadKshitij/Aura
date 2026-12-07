@@ -1,100 +1,124 @@
-<!DOCTYPE html><html lang="en"><head>
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Aura — Record</title>
   <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
   <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
-globalThis.tailwind = globalThis.tailwind || {};
-globalThis.tailwind.config = {
-  darkMode: 'class',
-  theme: {
-    extend: {
-      colors: {
-        'canvas': '#F6F4EF',
-        'surface': '#FFFFFF',
-        'surface-subtle': '#EFECE4',
-        'ink': '#171614',
-        'secondary-text': '#6F6A61',
-        'hairline': '#E3DED4',
-        'signal': '#FF4D2E',
-        'on-signal': '#171614',
-        'signal-hover': '#E63E20',
-        'selection-tint': '#FBE9E3',
-        'ready': '#4F7A5B',
-        'on-ready': '#FFFFFF',
-        'ready-tint': '#EAF1EC',
-        'waveform': '#24211D',
-        'waveform-ghost': '#C4BEB4',
-        'neutral-90': '#E6E2DE',
-        'neutral-95': '#F5F0EC',
+    globalThis.tailwind = globalThis.tailwind || {}
+    globalThis.tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            'canvas': '#F6F4EF',
+            'surface': '#FFFFFF',
+            'surface-subtle': '#EFECE4',
+            'ink': '#171614',
+            'secondary-text': '#6F6A61',
+            'hairline': '#E3DED4',
+            'signal': '#FF4D2E',
+            'on-signal': '#171614',
+            'signal-hover': '#E63E20',
+            'selection-tint': '#FBE9E3',
+            'ready': '#4F7A5B',
+            'on-ready': '#FFFFFF',
+            'ready-tint': '#EAF1EC',
+            'waveform': '#24211D',
+            'waveform-ghost': '#C4BEB4',
+            'neutral-90': '#E6E2DE',
+            'neutral-95': '#F5F0EC',
+          },
+          borderRadius: {
+            'sm': '6px',
+            'DEFAULT': '8px',
+            'md': '12px',
+            'lg': '16px',
+            'full': '9999px',
+          },
+          spacing: {
+            'gutter-xs': '4px',
+            'gutter-sm': '8px',
+            'gutter-md': '16px',
+            'gutter-lg': '24px',
+            'gutter-xl': '32px',
+            'section': '48px',
+            'page-margin': '24px',
+          },
+          fontFamily: {
+            'display': ['"JetBrains Mono"', 'sans-serif'],
+            'timecode': ['"JetBrains Mono"', 'sans-serif'],
+            'headline': ['"Instrument Sans"', 'sans-serif'],
+            'title': ['"Instrument Sans"', 'sans-serif'],
+            'body': ['"Instrument Sans"', 'sans-serif'],
+            'label': ['"Instrument Sans"', 'sans-serif'],
+            'meta': ['"Instrument Sans"', 'sans-serif'],
+            'mono': ['"JetBrains Mono"', 'monospace'],
+          },
+          fontSize: {
+            'timecode-display': ['64px', { lineHeight: '72px', letterSpacing: '-1.5px', fontWeight: '500' }],
+            'timecode-display-mobile': ['32px', { lineHeight: '40px', letterSpacing: '-0.5px', fontWeight: '500' }],
+            'timecode-lg': ['22px', { lineHeight: '28px', letterSpacing: '-0.4px', fontWeight: '500' }],
+            'headline-lg': ['22px', { lineHeight: '28px', letterSpacing: '-0.4px', fontWeight: '600' }],
+            'title-md': ['16px', { lineHeight: '22px', letterSpacing: '-0.2px', fontWeight: '600' }],
+            'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+            'label-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '500' }],
+            'meta-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '500' }],
+            'mono-sm': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '500' }],
+            'mono-meta': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+          },
+          transitionDuration: {
+            'state-change': '120ms',
+            'surface-enter': '220ms',
+            'surface-exit': '150ms',
+          },
+          transitionDelay: {
+            'state-change': '0ms',
+            'surface-enter': '0ms',
+            'surface-exit': '0ms',
+          },
+          transitionTimingFunction: {
+            'state-change': 'ease-out',
+            'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+            'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+          },
+        },
       },
-      borderRadius: {
-        'sm': '6px',
-        'DEFAULT': '8px',
-        'md': '12px',
-        'lg': '16px',
-        'full': '9999px',
-      },
-      spacing: {
-        'gutter-xs': '4px',
-        'gutter-sm': '8px',
-        'gutter-md': '16px',
-        'gutter-lg': '24px',
-        'gutter-xl': '32px',
-        'section': '48px',
-        'page-margin': '24px',
-      },
-      fontFamily: {
-        'display': ['"JetBrains Mono"', 'sans-serif'],
-        'timecode': ['"JetBrains Mono"', 'sans-serif'],
-        'headline': ['"Instrument Sans"', 'sans-serif'],
-        'title': ['"Instrument Sans"', 'sans-serif'],
-        'body': ['"Instrument Sans"', 'sans-serif'],
-        'label': ['"Instrument Sans"', 'sans-serif'],
-        'meta': ['"Instrument Sans"', 'sans-serif'],
-        'mono': ['"JetBrains Mono"', 'monospace'],
-      },
-      fontSize: {
-        'timecode-display': ['64px', { lineHeight: '72px', letterSpacing: '-1.5px', fontWeight: '500' }],
-        'timecode-display-mobile': ['32px', { lineHeight: '40px', letterSpacing: '-0.5px', fontWeight: '500' }],
-        'timecode-lg': ['22px', { lineHeight: '28px', letterSpacing: '-0.4px', fontWeight: '500' }],
-        'headline-lg': ['22px', { lineHeight: '28px', letterSpacing: '-0.4px', fontWeight: '600' }],
-        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '-0.2px', fontWeight: '600' }],
-        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
-        'label-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '500' }],
-        'meta-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '500' }],
-        'mono-sm': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '500' }],
-        'mono-meta': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
-      },
-      transitionDuration: {
-        'state-change': '120ms',
-        'surface-enter': '220ms',
-        'surface-exit': '150ms',
-      },
-      transitionDelay: {
-        'state-change': '0ms',
-        'surface-enter': '0ms',
-        'surface-exit': '0ms',
-      },
-      transitionTimingFunction: {
-        'state-change': 'ease-out',
-        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
-        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
-      },
-    },
-  },
-};
-if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
-</script>
-  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
-  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
-  <style>.material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+    }
+    if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+  </script>
+  <link
+    href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap"
+    rel="stylesheet">
+  <link
+    href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block"
+    rel="stylesheet">
+  <style>
+    .material-symbols-outlined,
+    .material-symbols-rounded,
+    .material-symbols-sharp,
+    .material-icons {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+  </style>
 </head>
+
 <body class="bg-canvas text-ink font-body antialiased selection:bg-selection-tint selection:text-ink overflow-x-hidden">
   <div class="min-h-[1024px] flex flex-col bg-canvas" data-stitch-vh="min-h-[1024px]===min-h-screen">
 
     <!-- 1. Native Windows Title Bar (40px, edge-to-edge) -->
-    <header class="h-10 pl-3 pr-0 border-b border-hairline flex items-center justify-between shrink-0 bg-canvas select-none">
+    <header
+      class="h-10 pl-3 pr-0 border-b border-hairline flex items-center justify-between shrink-0 bg-canvas select-none">
       <div class="flex items-center gap-2.5">
         <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
           <circle cx="10" cy="10" r="8.5" stroke="#171614" stroke-width="1.5"></circle>
@@ -102,11 +126,13 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
         </svg>
         <span class="font-headline text-label-md text-ink tracking-tight" data-design-text-token="label-md">Aura</span>
         <span class="text-secondary-text font-body text-body-md" data-design-text-token="body-md">—</span>
-        <span class="font-body text-body-md text-secondary-text" data-design-text-token="body-md">Untitled recording</span>
+        <span class="font-body text-body-md text-secondary-text" data-design-text-token="body-md">Untitled
+          recording</span>
       </div>
 
       <div class="flex items-center gap-3 h-full">
-        <div class="hidden sm:flex items-center gap-2 px-2.5 py-0.5 rounded-sm bg-surface-subtle border border-hairline font-mono text-mono-meta text-ink tabular-nums">
+        <div
+          class="hidden sm:flex items-center gap-2 px-2.5 py-0.5 rounded-sm bg-surface-subtle border border-hairline font-mono text-mono-meta text-ink tabular-nums">
           <span data-design-text-token="mono-meta">48 kHz</span>
           <span class="text-secondary-text">·</span>
           <span data-design-text-token="mono-meta">Mono</span>
@@ -114,23 +140,28 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
           <span data-design-text-token="mono-meta">24-bit</span>
         </div>
 
-        <div class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-sm bg-surface border border-hairline font-label text-meta-sm text-ink">
+        <div
+          class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-sm bg-surface border border-hairline font-label text-meta-sm text-ink">
           <span class="w-2 h-2 rounded-full bg-ready" aria-hidden="true"></span>
           <span data-design-text-token="meta-sm">On device</span>
         </div>
 
-        <button type="button" aria-label="Application menu" class="inline-flex items-center justify-center w-8 h-8 rounded-sm text-ink hover:bg-surface-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
+        <button type="button" aria-label="Application menu"
+          class="inline-flex items-center justify-center w-8 h-8 rounded-sm text-ink hover:bg-surface-subtle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
           <span class="material-symbols-outlined text-title-md" aria-hidden="true">more_horiz</span>
         </button>
 
         <div class="flex items-center h-full border-l border-hairline" aria-label="Window controls">
-          <button type="button" aria-label="Minimize" class="inline-flex items-center justify-center w-11 h-full text-ink hover:bg-surface-subtle">
+          <button type="button" aria-label="Minimize"
+            class="inline-flex items-center justify-center w-11 h-full text-ink hover:bg-surface-subtle">
             <span class="material-symbols-outlined text-body-md" aria-hidden="true">remove</span>
           </button>
-          <button type="button" aria-label="Maximize" class="inline-flex items-center justify-center w-11 h-full text-ink hover:bg-surface-subtle">
+          <button type="button" aria-label="Maximize"
+            class="inline-flex items-center justify-center w-11 h-full text-ink hover:bg-surface-subtle">
             <span class="material-symbols-outlined text-body-md" aria-hidden="true">crop_square</span>
           </button>
-          <button type="button" aria-label="Close" class="inline-flex items-center justify-center w-11 h-full text-ink hover:bg-signal hover:text-on-signal">
+          <button type="button" aria-label="Close"
+            class="inline-flex items-center justify-center w-11 h-full text-ink hover:bg-signal hover:text-on-signal">
             <span class="material-symbols-outlined text-body-md" aria-hidden="true">close</span>
           </button>
         </div>
@@ -141,18 +172,24 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
     <div class="h-11 px-3 border-b border-hairline flex items-center justify-between shrink-0 bg-surface-subtle">
       <div class="flex items-center gap-2">
         <!-- Input Pill -->
-        <button data-component-id="chip-with-icon" data-component-type="chip" data-component-variant="with-icon" type="button" class="inline-flex items-center gap-2 px-3 py-1 rounded-sm bg-surface border border-hairline text-ink font-label text-label-md hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
+        <button data-component-id="chip-with-icon" data-component-type="chip" data-component-variant="with-icon"
+          type="button"
+          class="inline-flex items-center gap-2 px-3 py-1 rounded-sm bg-surface border border-hairline text-ink font-label text-label-md hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
           <span class="material-symbols-outlined text-title-md text-secondary-text" aria-hidden="true">mic</span>
           <span data-design-text-token="label-md">Shure MV7 · USB</span>
-          <span class="material-symbols-outlined text-title-md text-secondary-text" aria-hidden="true">expand_more</span>
+          <span class="material-symbols-outlined text-title-md text-secondary-text"
+            aria-hidden="true">expand_more</span>
         </button>
 
         <!-- Mic / System Toggle -->
-        <div class="inline-flex items-center p-0.5 rounded-sm bg-canvas border border-hairline" role="group" aria-label="Audio source">
-          <button type="button" aria-pressed="true" class="px-2.5 py-0.5 rounded-sm bg-ink text-surface font-label text-label-md">
+        <div class="inline-flex items-center p-0.5 rounded-sm bg-canvas border border-hairline" role="group"
+          aria-label="Audio source">
+          <button type="button" aria-pressed="true"
+            class="px-2.5 py-0.5 rounded-sm bg-ink text-surface font-label text-label-md">
             <span data-design-text-token="label-md">Mic</span>
           </button>
-          <button type="button" aria-pressed="false" class="px-2.5 py-0.5 rounded-sm text-secondary-text hover:text-ink font-label text-label-md">
+          <button type="button" aria-pressed="false"
+            class="px-2.5 py-0.5 rounded-sm text-secondary-text hover:text-ink font-label text-label-md">
             <span data-design-text-token="label-md">System</span>
           </button>
         </div>
@@ -165,24 +202,27 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
           <div class="w-[46%] h-full bg-ready"></div>
           <div class="absolute top-0 bottom-0 left-[64%] w-0.5 bg-signal"></div>
         </div>
-        <span class="font-mono text-mono-meta text-ink tabular-nums" data-design-text-token="mono-meta">−18 dB</span>
+        <span class="font-mono text-mono-meta text-ink tabular-nums" data-design-text-token="mono-meta">-18 dB</span>
       </div>
     </div>
 
     <!-- 3. Full-Bleed Empty Capture Canvas -->
     <main class="flex-1 min-h-[420px] flex bg-surface">
       <!-- Left Docked Armed Track Panel (224px) -->
-      <aside class="w-56 border-r border-hairline bg-canvas p-3 flex flex-col justify-between shrink-0" aria-label="Armed track">
+      <aside class="w-56 border-r border-hairline bg-canvas p-3 flex flex-col justify-between shrink-0"
+        aria-label="Armed track">
         <div class="flex flex-col gap-3">
           <div class="flex items-center justify-between">
             <div class="flex items-center gap-2">
               <span class="w-2.5 h-2.5 rounded-full bg-signal" aria-hidden="true"></span>
               <span class="font-label text-label-md text-ink" data-design-text-token="label-md">Audio 1</span>
             </div>
-            <span class="px-1.5 py-0.5 rounded-sm bg-signal font-mono text-mono-meta text-on-signal" data-design-text-token="mono-meta">ARMED</span>
+            <span class="px-1.5 py-0.5 rounded-sm bg-signal font-mono text-mono-meta text-on-signal"
+              data-design-text-token="mono-meta">ARMED</span>
           </div>
           <div class="px-2.5 py-1.5 rounded-sm bg-surface border border-hairline flex items-center justify-between">
-            <span class="font-body text-meta-sm text-secondary-text" data-design-text-token="meta-sm">Shure MV7 · USB</span>
+            <span class="font-body text-meta-sm text-secondary-text" data-design-text-token="meta-sm">Shure MV7 ·
+              USB</span>
             <span class="font-mono text-mono-meta text-ink" data-design-text-token="mono-meta">Mono</span>
           </div>
         </div>
@@ -198,28 +238,34 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
 
         <div class="relative z-10 bg-surface px-8 py-6 flex flex-col items-center text-center gap-5">
           <div class="flex flex-col items-center gap-1">
-            <span class="font-label text-label-md tracking-wider text-secondary-text uppercase" data-design-text-token="label-md">NEW RECORDING</span>
-            <h1 class="font-mono text-timecode-display text-ink tabular-nums" data-design-text-token="timecode-display">00:00:00.0</h1>
+            <span class="font-label text-label-md tracking-wider text-secondary-text uppercase"
+              data-design-text-token="label-md">NEW RECORDING</span>
+            <h1 class="font-mono text-timecode-display text-ink tabular-nums" data-design-text-token="timecode-display">
+              00:00:00.0</h1>
           </div>
 
           <!-- Oversized Circular Record Button (80px) -->
           <div class="flex flex-col items-center gap-3">
-            <button type="button" aria-label="Start recording" class="w-20 h-20 rounded-full bg-signal text-on-signal flex items-center justify-center ring-8 ring-selection-tint hover:bg-signal-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-4 focus-visible:ring-offset-surface transition-colors duration-state-change ease-state-change">
+            <button type="button" aria-label="Start recording"
+              class="w-20 h-20 rounded-full bg-signal text-on-signal flex items-center justify-center ring-8 ring-selection-tint hover:bg-signal-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-4 focus-visible:ring-offset-surface transition-colors duration-state-change ease-state-change">
               <span class="w-5 h-5 rounded-full bg-surface" aria-hidden="true"></span>
             </button>
-            <span class="font-body text-body-md text-secondary-text" data-design-text-token="body-md">Space to record</span>
+            <span class="font-body text-body-md text-secondary-text" data-design-text-token="body-md">Space to
+              record</span>
           </div>
 
-          <p class="font-body text-body-md text-secondary-text" data-design-text-token="body-md">Your take will appear here.</p>
+          <p class="font-body text-body-md text-secondary-text" data-design-text-token="body-md">Your take will appear
+            here.</p>
         </div>
       </section>
 
       <!-- Right Vertical dB Scale (40px) -->
-      <div class="w-10 border-l border-hairline bg-canvas py-4 flex flex-col items-center justify-between font-mono text-mono-meta text-secondary-text tabular-nums select-none shrink-0">
+      <div
+        class="w-10 border-l border-hairline bg-canvas py-4 flex flex-col items-center justify-between font-mono text-mono-meta text-secondary-text tabular-nums select-none shrink-0">
         <span data-design-text-token="mono-meta">0</span>
-        <span data-design-text-token="mono-meta">−6</span>
-        <span data-design-text-token="mono-meta">−∞</span>
-        <span data-design-text-token="mono-meta">−6</span>
+        <span data-design-text-token="mono-meta">-6</span>
+        <span data-design-text-token="mono-meta">-∞</span>
+        <span data-design-text-token="mono-meta">-6</span>
         <span data-design-text-token="mono-meta">0</span>
       </div>
     </main>
@@ -227,21 +273,26 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
     <!-- 4. Docked Bottom Transport Bar (64px, quiet in empty state) -->
     <footer class="h-16 px-4 border-t border-hairline flex items-center justify-between shrink-0 bg-canvas">
       <div class="flex items-center gap-3 w-64">
-        <span class="font-mono text-timecode-lg text-secondary-text tabular-nums" data-design-text-token="timecode-lg">00:00:00.0</span>
+        <span class="font-mono text-timecode-lg text-secondary-text tabular-nums"
+          data-design-text-token="timecode-lg">00:00:00.0</span>
         <span class="font-meta text-meta-sm text-secondary-text" data-design-text-token="meta-sm">Idle</span>
       </div>
 
       <div class="flex items-center gap-1.5">
-        <button type="button" disabled aria-label="Back to start" class="inline-flex items-center justify-center w-9 h-9 rounded-sm bg-surface text-ink border border-hairline opacity-40 pointer-events-none">
+        <button type="button" disabled aria-label="Back to start"
+          class="inline-flex items-center justify-center w-9 h-9 rounded-sm bg-surface text-ink border border-hairline opacity-40 pointer-events-none">
           <span class="material-symbols-outlined text-title-md" aria-hidden="true">skip_previous</span>
         </button>
-        <button type="button" disabled aria-label="Play" class="inline-flex items-center justify-center w-10 h-9 rounded-sm bg-surface text-ink border border-hairline opacity-40 pointer-events-none">
+        <button type="button" disabled aria-label="Play"
+          class="inline-flex items-center justify-center w-10 h-9 rounded-sm bg-surface text-ink border border-hairline opacity-40 pointer-events-none">
           <span class="material-symbols-outlined text-title-md" aria-hidden="true">play_arrow</span>
         </button>
-        <button type="button" disabled aria-label="Stop" class="inline-flex items-center justify-center w-9 h-9 rounded-sm bg-surface text-ink border border-hairline opacity-40 pointer-events-none">
+        <button type="button" disabled aria-label="Stop"
+          class="inline-flex items-center justify-center w-9 h-9 rounded-sm bg-surface text-ink border border-hairline opacity-40 pointer-events-none">
           <span class="material-symbols-outlined text-title-md" aria-hidden="true">stop</span>
         </button>
-        <button type="button" aria-label="Record" class="inline-flex items-center justify-center w-9 h-9 rounded-sm bg-surface text-signal border border-hairline hover:bg-selection-tint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
+        <button type="button" aria-label="Record"
+          class="inline-flex items-center justify-center w-9 h-9 rounded-sm bg-surface text-signal border border-hairline hover:bg-selection-tint focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink">
           <span class="w-3 h-3 rounded-full bg-signal" aria-hidden="true"></span>
         </button>
       </div>
@@ -250,9 +301,9 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
         <div class="flex flex-col gap-0.5 w-44">
           <div class="w-full h-2 bg-hairline rounded-sm opacity-40"></div>
           <div class="flex justify-between font-mono text-mono-meta text-secondary-text tabular-nums">
-            <span data-design-text-token="mono-meta">−48</span>
-            <span data-design-text-token="mono-meta">−24</span>
-            <span data-design-text-token="mono-meta">−12</span>
+            <span data-design-text-token="mono-meta">-48</span>
+            <span data-design-text-token="mono-meta">-24</span>
+            <span data-design-text-token="mono-meta">-12</span>
             <span data-design-text-token="mono-meta">0</span>
           </div>
         </div>
@@ -260,11 +311,14 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
         <span class="h-6 w-px bg-hairline" aria-hidden="true"></span>
 
         <div class="flex items-center gap-1">
-          <button type="button" disabled aria-label="Zoom out" class="inline-flex items-center justify-center w-7 h-7 rounded-sm bg-surface border border-hairline text-secondary-text opacity-40 pointer-events-none">
+          <button type="button" disabled aria-label="Zoom out"
+            class="inline-flex items-center justify-center w-7 h-7 rounded-sm bg-surface border border-hairline text-secondary-text opacity-40 pointer-events-none">
             <span class="material-symbols-outlined text-body-md" aria-hidden="true">remove</span>
           </button>
-          <span class="font-mono text-mono-meta text-secondary-text px-1.5 tabular-nums" data-design-text-token="mono-meta">100%</span>
-          <button type="button" disabled aria-label="Zoom in" class="inline-flex items-center justify-center w-7 h-7 rounded-sm bg-surface border border-hairline text-secondary-text opacity-40 pointer-events-none">
+          <span class="font-mono text-mono-meta text-secondary-text px-1.5 tabular-nums"
+            data-design-text-token="mono-meta">100%</span>
+          <button type="button" disabled aria-label="Zoom in"
+            class="inline-flex items-center justify-center w-7 h-7 rounded-sm bg-surface border border-hairline text-secondary-text opacity-40 pointer-events-none">
             <span class="material-symbols-outlined text-body-md" aria-hidden="true">add</span>
           </button>
         </div>
@@ -274,4 +328,6 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
   </div>
 
 
-</body></html>
+</body>
+
+</html>

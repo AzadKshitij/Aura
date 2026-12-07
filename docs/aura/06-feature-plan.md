@@ -49,8 +49,8 @@ Interactive HTML mockups using the exact Quiet Instrument design tokens (`crates
 **Goal:** Make voice takes sound publish-ready with one toggle (`CLN-07`, `EDT-14`, `EXP-05`, D-06).
 
 - **UI changes (`aura-ui/src/edit.rs`):**
-  - Add **Voice leveler** row (toggle + `Amount` slider 0–100%, default 40%) and **Loudness** row (toggle + `−14 / −16 / −23 LUFS` segmented control, `−1.0 dBTP` ceiling, live sample measurement) to `cleanup_sheet`.
-  - Mirror Loudness (`Off / −14 / −16 / −23`) in Export (`EXP-05`, D-06).
+  - Add **Voice leveler** row (toggle + `Amount` slider 0–100%, default 40%) and **Loudness** row (toggle + `-14 / -16 / -23 LUFS` segmented control, `-1.0 dBTP` ceiling, live sample measurement) to `cleanup_sheet`.
+  - Mirror Loudness (`Off / -14 / -16 / -23`) in Export (`EXP-05`, D-06).
   - Add integrated loudness readout in Edit toolbar/title bar.
 - **Reuse existing code:**
   - `cleanup_row`, `slider`, `segmented`, `CleanupDraft`, `cleanup_wav`, 7 s worker preview, `sanitize_sample`, `sanitize_amount`, `apply_cleanup`.

@@ -154,7 +154,7 @@ motion:
 
 ## Voice & Content Strategy
 
-Copy is calm, plain-spoken, and technical without jargon. Use sentence case for headings, buttons, and labels. Actions name their outcome (`Clean up audio →`, `Apply cleanup`, `Export audio`), never generic labels (`OK`, `Submit`). Status copy reassures local privacy (`On device`, `Nothing is uploaded.`). Timecodes always use `HH:MM:SS.d` or `M:SS.d` with `tabular-nums`, and audio measurements use exact units (`−18 dB`, `4.5 kHz`, `−16 LUFS`, `18.4 MB`).
+Copy is calm, plain-spoken, and technical without jargon. Use sentence case for headings, buttons, and labels. Actions name their outcome (`Clean up audio →`, `Apply cleanup`, `Export audio`), never generic labels (`OK`, `Submit`). Status copy reassures local privacy (`On device`, `Nothing is uploaded.`). Timecodes always use `HH:MM:SS.d` or `M:SS.d` with `tabular-nums`, and audio measurements use exact units (`-18 dB`, `4.5 kHz`, `-16 LUFS`, `18.4 MB`).
 
 ## Components
 

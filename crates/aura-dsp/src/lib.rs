@@ -9,6 +9,9 @@
 //! * [`noise_removal`] — CLN-04/CLN-05 broadband reduction (`-6..=-30 dB`).
 //! * [`de_hum`] — CLN-05 mains hum and harmonics, 50/60 Hz or auto.
 //! * [`de_ess`] — CLN-06 sibilance reduction, 4–9 kHz split.
+//! * [`voice_leveler`] — gentle RMS leveler that evens out quiet and loud phrases.
+//! * [`normalize_loudness`] / [`measure_loudness`] — CLN-07 integrated loudness
+//!   (`-14 / -16 / -23 LUFS`) with a `-1.0 dBTP` true-peak lookahead limiter.
 //! * [`apply_cleanup`] with [`CleanupSettings`] — run the enabled passes in the
 //!   order the sheet lists them.
 //! * [`resample`] — the app's single resampler: [`resample::resample_to`] and
@@ -29,8 +32,8 @@
 //! let input = vec![0.0f32; 1000];
 //! let settings = CleanupSettings {
 //!     noise_removal: Some(-18.0),
-//!     de_hum: None,
 //!     de_ess: Some(DeEssSettings::default()),
+//!     ..CleanupSettings::default()
 //! };
 //! let cleaned = apply_cleanup(&input, 48_000, &settings);
 //! assert_eq!(cleaned.len(), input.len());
@@ -41,18 +44,25 @@
 mod biquad;
 mod deess;
 mod dehum;
+mod leveler;
+mod loudness;
 mod noise;
 pub mod resample;
 mod util;
 
 pub use deess::{DeEssSettings, de_ess};
 pub use dehum::{DeHumSettings, HumTarget, de_hum, resolve_hum_target};
+pub use leveler::{DEFAULT_LEVELER_AMOUNT, LevelerSettings, voice_leveler};
+pub use loudness::{
+    LoudnessMeasurement, LoudnessTarget, TRUE_PEAK_CEILING_DBTP, measure_loudness,
+    normalize_loudness,
+};
 pub use noise::noise_removal;
 
 /// Default noise-removal amount from CLN-04.
 pub const DEFAULT_NOISE_REDUCTION_DB: f32 = -18.0;
 
-/// Settings for one cleanup operation (CLN-03..CLN-06).
+/// Settings for one cleanup operation (CLN-03..CLN-07).
 ///
 /// `None` means the row is off. `Some` carries the row's parameters; they are
 /// clamped when the pass runs.
@@ -64,16 +74,25 @@ pub struct CleanupSettings {
     pub de_hum: Option<DeHumSettings>,
     /// De-ess settings, CLN-06.
     pub de_ess: Option<DeEssSettings>,
+    /// Voice leveler settings (gentle RMS phrase leveling).
+    pub leveler: Option<LevelerSettings>,
+    /// Integrated loudness normalization target, CLN-07 (`-14 / -16 / -23 LUFS`, `-1.0 dBTP`).
+    pub loudness: Option<LoudnessTarget>,
 }
 
 impl CleanupSettings {
     /// True when no pass is enabled.
     pub fn is_empty(&self) -> bool {
-        self.noise_removal.is_none() && self.de_hum.is_none() && self.de_ess.is_none()
+        self.noise_removal.is_none()
+            && self.de_hum.is_none()
+            && self.de_ess.is_none()
+            && self.leveler.is_none()
+            && self.loudness.is_none()
     }
 }
 
-/// Run the enabled cleanup passes in sheet order: noise removal, de-hum, de-ess.
+/// Run the enabled cleanup passes in sheet order: noise removal, de-hum,
+/// de-ess, voice leveler, loudness.
 ///
 /// The input is never mutated. An empty buffer returns an empty buffer.
 pub fn apply_cleanup(input: &[f32], sample_rate: u32, settings: &CleanupSettings) -> Vec<f32> {
@@ -87,6 +106,12 @@ pub fn apply_cleanup(input: &[f32], sample_rate: u32, settings: &CleanupSettings
     }
     if let Some(ess) = settings.de_ess {
         current = de_ess(&current, sample_rate, ess);
+    }
+    if let Some(leveler) = settings.leveler {
+        current = voice_leveler(&current, sample_rate, leveler);
+    }
+    if let Some(target) = settings.loudness {
+        current = normalize_loudness(&current, sample_rate, target);
     }
 
     current

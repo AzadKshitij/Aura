@@ -7,5 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 audioadapter-buffers = "5.2"
+ebur128 = "0.1"
 realfft = "3.5"
 rubato = "5.1"

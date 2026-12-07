@@ -387,7 +387,7 @@ fn controls_section(t: &Theme, s: &State) -> El {
         ],
     );
 
-    let live_display = format!("{:.0} dB", s.slider).replace('-', "−");
+    let live_display = format!("{:.0} dB", s.slider).replace('-', "-");
     let live_slider = slider::<State>(t, s.slider, noise_range(&live_display, false), |s, v| {
         s.slider = v
     });
@@ -396,20 +396,20 @@ fn controls_section(t: &Theme, s: &State) -> El {
         specimen(
             t,
             "Disabled",
-            slider::<State>(t, -20.0, noise_range("−20 dB", true), |_, _| {}),
+            slider::<State>(t, -20.0, noise_range("-20 dB", true), |_, _| {}),
         ),
         specimen(
             t,
             "Focus",
             focus(
                 t,
-                slider::<State>(t, -20.0, noise_range("−20 dB", false), |_, _| {}),
+                slider::<State>(t, -20.0, noise_range("-20 dB", false), |_, _| {}),
             ),
         ),
         specimen(
             t,
             "Active",
-            slider::<State>(t, -6.0, noise_range("−6 dB", false), |_, _| {}),
+            slider::<State>(t, -6.0, noise_range("-6 dB", false), |_, _| {}),
         ),
     ]);
 
