@@ -22,6 +22,8 @@ pub struct Transport {
     /// Optional end for this play run, used by the Cleanup audition to stop at the
     /// end of the Original or Cleaned half without ending the whole buffer.
     stop_at: Option<usize>,
+    /// Optional `start..end` range played on a seamless loop (Slice 7, `L`).
+    loop_range: Option<(usize, usize)>,
 }
 
 impl Transport {
@@ -34,6 +36,7 @@ impl Transport {
             playing: false,
             resume_frame: None,
             stop_at: None,
+            loop_range: None,
         }
     }
 
@@ -137,6 +140,24 @@ impl Transport {
         self.stop_at = frame.map(|frame| frame.min(self.frames));
     }
 
+    /// Loop playback continuously between `start..end` (clamped to `0..=frames`).
+    ///
+    /// Pass `None`, or a range that is empty once clamped, to disable looping. The
+    /// wrap happens inside [`Self::pull_from`], so it is sample-accurate and
+    /// gapless (Slice 7, `L`).
+    pub fn set_loop_range(&mut self, range: Option<(usize, usize)>) {
+        self.loop_range = range.and_then(|(start, end)| {
+            let start = start.min(self.frames);
+            let end = end.min(self.frames);
+            (end > start).then_some((start, end))
+        });
+    }
+
+    /// The loop range in effect, if any (Slice 7).
+    pub fn loop_range(&self) -> Option<(usize, usize)> {
+        self.loop_range
+    }
+
     /// Seek to `secs`, clamped to the take. Keeps the play state.
     ///
     /// Seconds are rounded to the nearest frame, so a stereo seek always lands
@@ -164,6 +185,8 @@ impl Transport {
     ///   channel count, the trailing partial frame is zero-filled and not
     ///   counted, so a stereo position never lands mid-frame.
     /// - Past the end, the remainder of `out` is zero-filled and playback stops.
+    /// - With a loop range set ([`Self::set_loop_range`]) the copy wraps back to the
+    ///   range's start instead of stopping, so a selection loops gaplessly.
     ///
     /// Allocates nothing, so it is safe to call from a device callback.
     pub fn pull_from(&mut self, samples: &[f32], out: &mut [f32]) -> usize {
@@ -176,25 +199,39 @@ impl Transport {
 
         let available_frames = samples.len() / channels;
         let limit = self.stop_at.unwrap_or(self.frames).min(self.frames);
-        let frames = whole_frames
-            .min(limit.saturating_sub(self.position_frames))
-            .min(available_frames.saturating_sub(self.position_frames));
-        if frames == 0 {
-            self.playing = false;
-            out.fill(0.0);
-            return 0;
+        let mut written = 0;
+        while written < whole_frames * channels {
+            let remaining_frames = whole_frames - written / channels;
+            let mut frames_end = limit;
+            if let Some((loop_start, loop_end)) = self.loop_range {
+                if self.position_frames >= loop_end {
+                    self.position_frames = loop_start;
+                }
+                // A chunk never crosses the loop's out point, even while the playhead is
+                // still before the in point: the next iteration wraps it.
+                frames_end = frames_end.min(loop_end);
+            }
+            let frames = remaining_frames
+                .min(frames_end.saturating_sub(self.position_frames))
+                .min(available_frames.saturating_sub(self.position_frames));
+            if frames == 0 {
+                // The take (or the loop's material) ran out: playback pauses, as it
+                // always does at the end of a non-looping run.
+                self.playing = false;
+                break;
+            }
+            let start = self.position_frames * channels;
+            let chunk = frames * channels;
+            out[written..written + chunk].copy_from_slice(&samples[start..start + chunk]);
+            written += chunk;
+            self.position_frames += frames;
+            if self.loop_range.is_none() && self.position_frames >= limit {
+                self.position_frames = self.position_frames.min(self.frames);
+                self.playing = false;
+                break;
+            }
         }
-
-        let start = self.position_frames * channels;
-        let written = frames * channels;
-        out[..written].copy_from_slice(&samples[start..start + written]);
         out[written..].fill(0.0);
-
-        self.position_frames += frames;
-        if self.position_frames >= limit {
-            self.position_frames = self.position_frames.min(self.frames);
-            self.playing = false;
-        }
         written
     }
 }
@@ -468,6 +505,80 @@ mod tests {
         assert_eq!(out, [0.0]);
         assert_eq!(t.position_frames(), 1);
         assert!(t.is_playing());
+    }
+
+    #[test]
+    fn loop_range_wraps_seamlessly_across_pulls() {
+        let samples = ramp(10, 1);
+        let mut t = transport(10);
+
+        t.set_loop_range(Some((2, 5)));
+        assert_eq!(t.loop_range(), Some((2, 5)));
+
+        t.seek_frames(3);
+        t.play();
+        let mut out = [0.0; 4];
+        assert_eq!(t.pull_from(&samples, &mut out), 4);
+        assert_eq!(
+            out,
+            [3.0, 4.0, 2.0, 3.0],
+            "the copy wraps from the out point back to the in point"
+        );
+        assert_eq!(t.position_frames(), 4);
+        assert!(t.is_playing(), "looping never pauses at the out point");
+
+        let mut out = [0.0; 3];
+        assert_eq!(t.pull_from(&samples, &mut out), 3);
+        assert_eq!(out, [4.0, 2.0, 3.0], "the next pull lands inside the loop");
+        assert_eq!(t.position_frames(), 4);
+        assert!(t.is_playing());
+        assert!(!t.is_finished());
+
+        // A pull that starts before the in point still stops at the out point and wraps,
+        // so one callback can never play past `loop_end`.
+        let mut early = transport(10);
+        early.set_loop_range(Some((4, 6)));
+        early.seek_frames(2);
+        early.play();
+        let mut out = [0.0; 8];
+        assert_eq!(early.pull_from(&samples, &mut out), 8);
+        assert_eq!(
+            out,
+            [2.0, 3.0, 4.0, 5.0, 4.0, 5.0, 4.0, 5.0],
+            "frames before the in point play once, then the loop wraps at the out point"
+        );
+        assert_eq!(early.position_frames(), 6);
+        assert!(early.is_playing());
+
+        t.set_loop_range(Some((7, 99)));
+        assert_eq!(
+            t.loop_range(),
+            Some((7, 10)),
+            "the range clamps to the take"
+        );
+        assert_eq!(
+            t.frames(),
+            10,
+            "a loop never lengthens or shortens the take"
+        );
+
+        t.set_loop_range(Some((6, 6)));
+        assert_eq!(t.loop_range(), None, "an empty range disables looping");
+        t.set_loop_range(Some((8, 3)));
+        assert_eq!(t.loop_range(), None, "an inverted range disables looping");
+        t.set_loop_range(None);
+        assert_eq!(t.loop_range(), None);
+
+        // With looping off again the take ends where it always did.
+        let mut t = transport(6);
+        t.set_loop_range(Some((1, 3)));
+        t.set_loop_range(None);
+        t.play();
+        let mut out = [0.0; 8];
+        assert_eq!(t.pull_from(&samples, &mut out), 6);
+        assert_eq!(out, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 0.0, 0.0]);
+        assert!(t.is_finished());
+        assert!(!t.is_playing());
     }
 
     #[test]

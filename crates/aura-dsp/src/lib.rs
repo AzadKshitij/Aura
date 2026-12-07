@@ -16,6 +16,7 @@
 //!   order the sheet lists them.
 //! * [`resample`] — the app's single resampler: [`resample::resample_to`] and
 //!   [`resample::scaled_len`], deterministic and exact-length.
+//! * [`time_scale_speech`] — natural-pitch playback speed ([`PLAYBACK_RATES`]).
 //!
 //! Every processor preserves length, is deterministic, keeps pure silence at
 //! pure silence, and produces finite output for any input. Parameters are
@@ -49,6 +50,7 @@ mod loudness;
 mod noise;
 pub mod resample;
 mod silence;
+mod timescale;
 mod util;
 
 pub use deess::{DeEssSettings, de_ess};
@@ -64,6 +66,7 @@ pub use silence::{
     KEEP_SILENCE_MAX_SECS, KEEP_SILENCE_MIN_SECS, MIN_SILENCE_MAX_SECS, MIN_SILENCE_MIN_SECS,
     SILENCE_THRESHOLD_MAX_DB, SILENCE_THRESHOLD_MIN_DB, SilenceSettings, find_removable_silences,
 };
+pub use timescale::{PLAYBACK_RATES, time_scale_speech};
 
 /// Default noise-removal amount from CLN-04.
 pub const DEFAULT_NOISE_REDUCTION_DB: f32 = -18.0;

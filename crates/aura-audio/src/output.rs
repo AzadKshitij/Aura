@@ -52,7 +52,9 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use aura_doc::Project;
+use aura_dsp::PLAYBACK_RATES;
 use aura_dsp::resample::{resample_to, scaled_len};
+use aura_dsp::time_scale_speech;
 use aura_io::Wav;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize};
@@ -75,6 +77,12 @@ pub const MONITOR_UNITY: f32 = 1.0;
 /// ramp is deliberately out of scope, so a mute may pop on the device.
 pub const MONITOR_MUTED: f32 = 0.0;
 
+/// Slowest playback speed: real time, the first rung of the Slice 7 ladder (`1×`).
+pub const MIN_PLAYBACK_RATE: f32 = PLAYBACK_RATES[0];
+
+/// Fastest playback speed: double time, the last rung of the Slice 7 ladder (`2×`).
+pub const MAX_PLAYBACK_RATE: f32 = PLAYBACK_RATES[PLAYBACK_RATES.len() - 1];
+
 /// The gain a muted/unmuted monitor applies to the samples it writes.
 fn monitor_gain(muted: bool) -> f32 {
     if muted { MONITOR_MUTED } else { MONITOR_UNITY }
@@ -87,25 +95,26 @@ enum Command {
     Pause,
     Toggle,
     Stop,
-    SeekSecs(f64),
     SeekFrames(usize),
     StopAt(Option<usize>),
+    /// A loop range in device frames (Slice 7).
+    SetLoopRange(Option<(usize, usize)>),
 }
 
 /// Apply one UI command to the player's transport.
 ///
 /// Split out from [`Output`] so command handling can be tested without opening
 /// a device.
-fn apply_command(player: &mut Player, command: Command, sample_rate: u32) {
+fn apply_command(player: &mut Player, command: Command) {
     let transport = player.transport_mut();
     match command {
         Command::Play => transport.play(),
         Command::Pause => transport.pause(),
         Command::Toggle => transport.toggle(),
         Command::Stop => transport.stop(),
-        Command::SeekSecs(secs) => transport.seek_secs(secs, sample_rate),
         Command::SeekFrames(frame) => transport.seek_frames(frame),
         Command::StopAt(frame) => transport.set_stop_at(frame),
+        Command::SetLoopRange(range) => transport.set_loop_range(range),
     }
 }
 
@@ -284,6 +293,93 @@ fn scale_frame(frame: usize, from_rate: u32, to_rate: u32) -> usize {
     } else {
         scaled_len(frame, from_rate, to_rate)
     }
+}
+
+/// A take frame as a frame of the playback buffer: the take frame is divided by the
+/// playback speed, then mapped from the take's rate to the device's (Slice 7).
+fn take_to_device_frame(
+    frame: usize,
+    take_rate: u32,
+    device_rate: u32,
+    playback_rate: f32,
+) -> usize {
+    let scaled = (frame as f64 / f64::from(playback_rate)).round() as usize;
+    scale_frame(scaled, take_rate, device_rate)
+}
+
+/// The inverse of [`take_to_device_frame`], so callers only ever see take frames however
+/// the buffer was prepared (Slice 7).
+fn device_to_take_frame(
+    frame: usize,
+    take_rate: u32,
+    device_rate: u32,
+    playback_rate: f32,
+) -> usize {
+    let scaled = scale_frame(frame, device_rate, take_rate);
+    (scaled as f64 * f64::from(playback_rate)).round() as usize
+}
+
+/// Take seconds as a take frame index, rounded and clamped the way
+/// [`Transport::seek_secs`](crate::Transport::seek_secs) clamps (Slice 7).
+fn take_frame_for_secs(secs: f64, take_rate: u32) -> usize {
+    if secs.is_nan() {
+        0
+    } else {
+        // Saturating float-to-int cast: +inf and huge values become `usize::MAX` and
+        // are clamped by the transport's seek.
+        (secs.max(0.0) * f64::from(take_rate)).round() as usize
+    }
+}
+
+/// Build the buffer playback actually reads: `source` time-scaled to `playback_rate`
+/// (natural pitch, Slice 7) and then resampled to the device's rate.
+///
+/// At `1×` and a matching device rate this is a zero-copy clone of `source`, so the
+/// default path does no work at all.
+fn prepare_playback_wav(source: &Arc<Wav>, device_rate: u32, playback_rate: f32) -> Arc<Wav> {
+    let stretched = if playback_rate > 1.01 {
+        stretch_wav(source, playback_rate)
+    } else {
+        Arc::clone(source)
+    };
+    resample_wav(&stretched, device_rate)
+}
+
+/// Time-scale every channel of `wav` by `rate` with the speech stretcher (Slice 7).
+///
+/// Aura is mono-first (D-10), but a multi-channel WAV is stretched channel by
+/// channel so the channel layout and duration stay aligned.
+fn stretch_wav(wav: &Arc<Wav>, rate: f32) -> Arc<Wav> {
+    let channels = usize::from(wav.channels);
+    if channels == 0 || wav.samples.is_empty() {
+        return Arc::new(Wav {
+            sample_rate: wav.sample_rate,
+            channels: wav.channels,
+            samples: Vec::new(),
+        });
+    }
+    let frames = wav.frames();
+    let mut stretched: Vec<Vec<f32>> = Vec::with_capacity(channels);
+    let mut channel_buf = Vec::with_capacity(frames);
+    for channel in 0..channels {
+        channel_buf.clear();
+        for frame in 0..frames {
+            channel_buf.push(wav.samples[frame * channels + channel]);
+        }
+        stretched.push(time_scale_speech(&channel_buf, wav.sample_rate, rate));
+    }
+    let target = stretched.iter().map(Vec::len).min().unwrap_or(0);
+    let mut samples = vec![0.0_f32; target * channels];
+    for (channel, scaled) in stretched.into_iter().enumerate() {
+        for (frame, sample) in scaled.into_iter().take(target).enumerate() {
+            samples[frame * channels + channel] = sample;
+        }
+    }
+    Arc::new(Wav {
+        sample_rate: wav.sample_rate,
+        channels: wav.channels,
+        samples,
+    })
 }
 
 /// Request a 10 ms fixed buffer when the device's range allows it, otherwise
@@ -512,6 +608,9 @@ pub struct Output {
     channels: u16,
     buffer_size: Option<u32>,
     buffer_fixed: bool,
+    /// Playback speed multiplier (`1.0..=2.0`, Slice 7). Playback-only view state: the
+    /// take, its frames, its edit list and export never see it.
+    playback_rate: f32,
 }
 
 impl Output {
@@ -612,6 +711,7 @@ impl Output {
             channels: negotiated.channels,
             buffer_size,
             buffer_fixed,
+            playback_rate: MIN_PLAYBACK_RATE,
         })
     }
 
@@ -648,7 +748,7 @@ impl Output {
     /// paused transport at a clamped position. Returns whether a re-render
     /// happened.
     pub fn sync(&self, project: &Project) -> bool {
-        sync_player(&self.player, project, self.sample_rate)
+        sync_player(&self.player, project, self.sample_rate, self.playback_rate)
     }
 
     /// Adopt an already-rendered take into the shared player without rendering (D-18).
@@ -656,7 +756,13 @@ impl Output {
     /// When the device's sample rate differs from the take's rate, resampling runs
     /// before taking the player lock so the audio callback is not blocked.
     pub fn adopt(&self, project: &Project, rendered: Arc<Wav>) -> bool {
-        adopt_player(&self.player, project, rendered, self.sample_rate)
+        adopt_player(
+            &self.player,
+            project,
+            rendered,
+            self.sample_rate,
+            self.playback_rate,
+        )
     }
 
     /// Start playback from the current position (EDT-21).
@@ -680,20 +786,84 @@ impl Output {
     }
 
     /// Seek to `secs`, clamped to the take. Keeps the play state.
+    ///
+    /// Seconds are of the take, so the seek goes through [`Self::seek_frames`] and lands
+    /// correctly at every playback speed (Slice 7).
     pub fn seek_secs(&self, secs: f64) {
-        self.run(Command::SeekSecs(secs));
+        let frame = take_frame_for_secs(secs, self.take_rate);
+        self.seek_frames(frame);
     }
 
     /// Seek to `frame` (in take frames), clamped to the take. Keeps the play state.
     pub fn seek_frames(&self, frame: usize) {
-        let device_frame = scale_frame(frame, self.take_rate, self.sample_rate);
+        let device_frame = self.take_to_device_frame(frame);
         self.run(Command::SeekFrames(device_frame));
     }
 
     /// Stop this play run at `frame` (in take frames), or clear the limit with `None`.
     pub fn set_stop_at(&self, frame: Option<usize>) {
-        let device_frame = frame.map(|frame| scale_frame(frame, self.take_rate, self.sample_rate));
+        let device_frame = frame.map(|frame| self.take_to_device_frame(frame));
         self.run(Command::StopAt(device_frame));
+    }
+
+    /// Loop `start..end` (in take frames, clamped to the take) until cleared (Slice 7).
+    ///
+    /// Pass `None` or an empty range to stop looping.
+    pub fn set_loop_range(&self, range: Option<(usize, usize)>) {
+        let device_range = range.map(|(start, end)| {
+            (
+                self.take_to_device_frame(start),
+                self.take_to_device_frame(end),
+            )
+        });
+        self.run(Command::SetLoopRange(device_range));
+    }
+
+    /// Change the playback speed (`1×`–`2×`, natural pitch, Slice 7).
+    ///
+    /// The playback buffer is rebuilt from the take-rate render off the audio
+    /// thread, keeping the current take-frame position, the play state and the loop
+    /// range. The take, its length, its edit list and export are untouched.
+    pub fn set_playback_rate(&mut self, rate: f32) {
+        let rate = if rate.is_finite() {
+            rate.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE)
+        } else {
+            MIN_PLAYBACK_RATE
+        };
+        if (rate - self.playback_rate).abs() < f32::EPSILON {
+            return;
+        }
+
+        let take_position = self.position_frames();
+        let playing = self.is_playing();
+        let loop_range = self.lock_player().transport().loop_range();
+        let loop_take = loop_range.map(|(start, end)| {
+            (
+                self.device_to_take_frame(start),
+                self.device_to_take_frame(end),
+            )
+        });
+        let source = {
+            let player = self.lock_player();
+            Arc::clone(player.source_wav())
+        };
+
+        self.playback_rate = rate;
+        let playback_wav = prepare_playback_wav(&source, self.sample_rate, rate);
+        let device_position = self.take_to_device_frame(take_position);
+        let device_loop = loop_take.map(|(start, end)| {
+            (
+                self.take_to_device_frame(start),
+                self.take_to_device_frame(end),
+            )
+        });
+        self.lock_player()
+            .replace_playback(playback_wav, device_position, playing, device_loop);
+    }
+
+    /// The playback speed the transport is running at (Slice 7).
+    pub fn playback_rate(&self) -> f32 {
+        self.playback_rate
     }
 
     /// Whether playback is currently running.
@@ -724,19 +894,33 @@ impl Output {
     /// Current position, in take frames.
     pub fn position_frames(&self) -> usize {
         let device_frame = self.lock_player().transport().position_frames();
-        scale_frame(device_frame, self.sample_rate, self.take_rate)
+        self.device_to_take_frame(device_frame)
     }
 
-    /// Current position, in seconds.
+    /// Current position, in seconds of the take.
     pub fn position_secs(&self) -> f64 {
-        self.lock_player()
-            .transport()
-            .position_secs(self.sample_rate)
+        if self.take_rate == 0 {
+            0.0
+        } else {
+            self.position_frames() as f64 / f64::from(self.take_rate)
+        }
+    }
+
+    /// A take frame as a frame of the playback buffer: the take frame is divided by
+    /// the playback speed, then mapped from the take's rate to the device's (Slice 7).
+    fn take_to_device_frame(&self, frame: usize) -> usize {
+        take_to_device_frame(frame, self.take_rate, self.sample_rate, self.playback_rate)
+    }
+
+    /// The inverse of [`Self::take_to_device_frame`], so callers only ever see take
+    /// frames however the buffer was prepared (Slice 7).
+    fn device_to_take_frame(&self, frame: usize) -> usize {
+        device_to_take_frame(frame, self.take_rate, self.sample_rate, self.playback_rate)
     }
 
     fn run(&self, command: Command) {
         let mut player = self.lock_player();
-        apply_command(&mut player, command, self.sample_rate);
+        apply_command(&mut player, command);
     }
 
     /// Lock the shared player, recovering from a poisoned mutex so a panic on
@@ -753,14 +937,18 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Refresh the shared player from `project` at `device_rate` (see [`Output::sync`]),
 /// testable without a device.
-fn sync_player(shared: &Mutex<Player>, project: &Project, device_rate: u32) -> bool {
+fn sync_player(
+    shared: &Mutex<Player>,
+    project: &Project,
+    device_rate: u32,
+    playback_rate: f32,
+) -> bool {
     if !lock_recover(shared).preview().is_stale(project) {
         return false;
     }
     let rendered = Arc::new(project.render());
-    let source_ptr = Arc::as_ptr(&rendered) as usize;
-    let playback_wav = resample_wav(&rendered, device_rate);
-    lock_recover(shared).adopt_resampled(project, source_ptr, playback_wav)
+    let playback_wav = prepare_playback_wav(&rendered, device_rate, playback_rate);
+    lock_recover(shared).adopt_resampled(project, rendered, playback_wav)
 }
 
 /// Adopt a pre-rendered take into the shared player at `device_rate` (see [`Output::adopt`]),
@@ -770,6 +958,7 @@ fn adopt_player(
     project: &Project,
     rendered: Arc<Wav>,
     device_rate: u32,
+    playback_rate: f32,
 ) -> bool {
     let source_ptr = Arc::as_ptr(&rendered) as usize;
     {
@@ -778,8 +967,8 @@ fn adopt_player(
             return false;
         }
     }
-    let playback_wav = resample_wav(&rendered, device_rate);
-    lock_recover(shared).adopt_resampled(project, source_ptr, playback_wav)
+    let playback_wav = prepare_playback_wav(&rendered, device_rate, playback_rate);
+    lock_recover(shared).adopt_resampled(project, rendered, playback_wav)
 }
 
 impl Drop for Output {
@@ -981,42 +1170,42 @@ mod tests {
     fn commands_reach_the_transport() {
         let mut player = player(&[0.1; 96_000], 1);
 
-        apply_command(&mut player, Command::Play, RATE);
+        apply_command(&mut player, Command::Play);
         assert!(player.transport().is_playing(), "play starts the transport");
 
         let mut out = [0.0; 2];
         player.pull(&mut out);
         assert_eq!(player.transport().position_frames(), 2);
 
-        apply_command(&mut player, Command::Pause, RATE);
+        apply_command(&mut player, Command::Pause);
         assert!(
             !player.transport().is_playing(),
             "pause stops without moving"
         );
         assert_eq!(player.transport().position_frames(), 2);
 
-        apply_command(&mut player, Command::Toggle, RATE);
+        apply_command(&mut player, Command::Toggle);
         assert!(player.transport().is_playing(), "toggle resumes");
-        apply_command(&mut player, Command::Toggle, RATE);
+        apply_command(&mut player, Command::Toggle);
         assert!(!player.transport().is_playing(), "toggle pauses");
 
-        apply_command(&mut player, Command::SeekSecs(1.0), RATE);
+        apply_command(&mut player, Command::SeekFrames(RATE as usize));
         assert_eq!(
             player.transport().position_frames(),
             48_000,
             "seek lands one second in"
         );
 
-        apply_command(&mut player, Command::Play, RATE);
+        apply_command(&mut player, Command::Play);
         player.pull(&mut out);
-        apply_command(&mut player, Command::Stop, RATE);
+        apply_command(&mut player, Command::Stop);
         assert_eq!(
             player.transport().position_frames(),
             48_000,
             "the first stop returns to the point play started"
         );
         assert!(!player.transport().is_playing());
-        apply_command(&mut player, Command::Stop, RATE);
+        apply_command(&mut player, Command::Stop);
         assert_eq!(
             player.transport().position_frames(),
             0,
@@ -1148,7 +1337,7 @@ mod tests {
         let shared = Mutex::new(player);
 
         assert!(
-            !sync_player(&shared, &project, RATE),
+            !sync_player(&shared, &project, RATE, MIN_PLAYBACK_RATE),
             "an unchanged project settles"
         );
 
@@ -1156,7 +1345,7 @@ mod tests {
             range: Range::new(0, 2),
         });
         assert!(
-            sync_player(&shared, &project, RATE),
+            sync_player(&shared, &project, RATE, MIN_PLAYBACK_RATE),
             "an edit refreshes the cache"
         );
         {
@@ -1193,7 +1382,7 @@ mod tests {
 
         let same = Arc::clone(shared.lock().unwrap().preview().wav());
         assert!(
-            !adopt_player(&shared, &project, same, RATE),
+            !adopt_player(&shared, &project, same, RATE, MIN_PLAYBACK_RATE),
             "adopting the same render settles"
         );
 
@@ -1207,7 +1396,7 @@ mod tests {
             samples: vec![7.0, 8.0],
         });
         assert!(
-            adopt_player(&shared, &project, marked, RATE),
+            adopt_player(&shared, &project, marked, RATE, MIN_PLAYBACK_RATE),
             "a different render refreshes the cache"
         );
         {
@@ -1259,6 +1448,56 @@ mod tests {
     }
 
     #[test]
+    fn seek_secs_maps_through_the_playback_rate() {
+        // One second of take is `take_rate` take frames whatever the speed, and negative
+        // or NaN seconds clamp to the start like `Transport::seek_secs`.
+        assert_eq!(take_frame_for_secs(1.0, RATE), RATE as usize);
+        assert_eq!(take_frame_for_secs(-5.0, RATE), 0);
+        assert_eq!(take_frame_for_secs(f64::NAN, RATE), 0);
+        assert_eq!(take_frame_for_secs(f64::INFINITY, RATE), usize::MAX);
+
+        // At 2× the playback buffer is half as long, so 1 s of take is half the buffer
+        // index, and the mapping back is the take's own 1 s again.
+        let take_frame = take_frame_for_secs(1.0, RATE);
+        let device_frame = take_to_device_frame(take_frame, RATE, RATE, 2.0);
+        assert_eq!(
+            device_frame,
+            RATE as usize / 2,
+            "1 s of take is half the buffer index at 2×"
+        );
+        assert_eq!(
+            device_to_take_frame(device_frame, RATE, RATE, 2.0),
+            RATE as usize,
+            "and maps back to the take's own 1 s"
+        );
+
+        // The same mapping across a device rate change (48 kHz take on 44.1 kHz output).
+        assert_eq!(
+            take_to_device_frame(RATE as usize, RATE, 44_100, 2.0),
+            22_050
+        );
+        assert_eq!(
+            device_to_take_frame(22_050, RATE, 44_100, 2.0),
+            RATE as usize
+        );
+
+        // Through the shared player: the transport holds the buffer frame, and the take
+        // frame the UI reads is unchanged by the speed.
+        let mut player = player(&[0.25; RATE as usize * 2], 1);
+        apply_command(&mut player, Command::SeekFrames(device_frame));
+        assert_eq!(
+            player.transport().position_frames(),
+            RATE as usize / 2,
+            "the seek moves the transport to the buffer frame for 1 s"
+        );
+        assert_eq!(
+            device_to_take_frame(player.transport().position_frames(), RATE, RATE, 2.0),
+            RATE as usize,
+            "a 1 s seek lands on take frame 48 000 at 2×"
+        );
+    }
+
+    #[test]
     fn resampled_sync_and_adopt_keep_cache_settled_and_frame_mapping_roundtrips() {
         let device_rate = 44_100;
         let project = Project::new(Wav {
@@ -1272,7 +1511,7 @@ mod tests {
         let shared = Mutex::new(player);
 
         assert!(
-            !sync_player(&shared, &project, device_rate),
+            !sync_player(&shared, &project, device_rate, MIN_PLAYBACK_RATE),
             "cache key tracks the project rate, not the resampled playback rate"
         );
         assert_eq!(shared.lock().unwrap().preview().frames(), 4_410);
@@ -1282,10 +1521,11 @@ mod tests {
             &shared,
             &project,
             Arc::clone(&rendered),
-            device_rate
+            device_rate,
+            MIN_PLAYBACK_RATE
         ));
         assert!(
-            !adopt_player(&shared, &project, rendered, device_rate),
+            !adopt_player(&shared, &project, rendered, device_rate, MIN_PLAYBACK_RATE),
             "re-adopting the same unresampled Arc is a no-op"
         );
 

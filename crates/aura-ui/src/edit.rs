@@ -31,9 +31,9 @@ use aura_doc::{Edit, Marker, Project, Range};
 use aura_dsp::{
     CleanupSettings, DEFAULT_LEVELER_AMOUNT, DeEssSettings, DeHumSettings, HumTarget,
     KEEP_SILENCE_MAX_SECS, KEEP_SILENCE_MIN_SECS, LevelerSettings, LoudnessMeasurement,
-    LoudnessTarget, MIN_SILENCE_MAX_SECS, MIN_SILENCE_MIN_SECS, SILENCE_THRESHOLD_MAX_DB,
-    SILENCE_THRESHOLD_MIN_DB, SilenceSettings, find_removable_silences, measure_loudness,
-    normalize_loudness,
+    LoudnessTarget, MIN_SILENCE_MAX_SECS, MIN_SILENCE_MIN_SECS, PLAYBACK_RATES,
+    SILENCE_THRESHOLD_MAX_DB, SILENCE_THRESHOLD_MIN_DB, SilenceSettings, find_removable_silences,
+    measure_loudness, normalize_loudness,
 };
 use aura_io::{ExportFormat, ExportReport, Wav, WavFormat, export, read_wav};
 use aura_wave::{Peaks, Timeline, snap_zero_crossing_interleaved};
@@ -186,6 +186,8 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
         title: "Transport",
         rows: &[
             ("Space", "Play / pause"),
+            ("Shift+Space", "Play with 1 s pre-roll"),
+            ("L", "Loop selection"),
             ("Home / End", "Start / end (clears selection)"),
             ("← / →", "Nudge 10 ms"),
             ("Shift+← / Shift+→", "Nudge 1 s"),
@@ -365,6 +367,12 @@ pub struct State {
     /// Monitor mute (EDT-17). View state: never saved, never in the edit list, never
     /// applied to export. The device callback's gain is the only consumer.
     monitor_muted: bool,
+    /// Loop the selection instead of stopping at its out point (`L`, Slice 7). View
+    /// state: never saved.
+    loop_enabled: bool,
+    /// Playback speed multiplier (`1.0`, `1.25`, `1.5`, `2.0`, Slice 7). Playback-only
+    /// view state: never saved, never in the edit list, never applied to export.
+    playback_rate: f32,
     /// The sheet's chosen container: `false` is WAV, `true` is FLAC (EXP-04).
     export_flac: bool,
     /// The WAV encoding the sheet will write (EXP-04: the two formats the writer supports).
@@ -1395,6 +1403,8 @@ impl State {
             // Monitor mute is per-take view state (EDT-17): a new take starts audible, so a mute
             // from the previous take never carries over into a fresh screen.
             monitor_muted: false,
+            loop_enabled: false,
+            playback_rate: PLAYBACK_RATES[0],
             export_flac: false,
             export_wav_format: WavFormat::Pcm16,
             export_loudness: None,
@@ -1684,6 +1694,7 @@ impl State {
         self.drag_max_travel = 0.0;
         self.selection = None;
         self.sync_gain_readout();
+        self.sync_loop_range();
     }
 
     /// Record pointer travel so a drag that comes back near its start still counts as a drag.
@@ -1713,6 +1724,7 @@ impl State {
             self.snap_indicator_until = None;
             self.seek_frames(click_frame);
             self.sync_gain_readout();
+            self.sync_loop_range();
             return false;
         }
         if anchor.is_none() {
@@ -1725,6 +1737,7 @@ impl State {
         self.snap_indicator_until = snapped.then_some(now + SNAP_INDICATOR_SECS);
         self.selection = (!selection.is_empty()).then_some(selection);
         self.sync_gain_readout();
+        self.sync_loop_range();
         snapped
     }
 
@@ -1811,6 +1824,7 @@ impl State {
         self.selection = (!snapped_selection.is_empty()).then_some(snapped_selection);
         self.snap_indicator_until = snapped.then_some(now + SNAP_INDICATOR_SECS);
         self.sync_gain_readout();
+        self.sync_loop_range();
         snapped
     }
 
@@ -1819,6 +1833,7 @@ impl State {
         self.selection = None;
         self.snap_indicator_until = None;
         self.sync_gain_readout();
+        self.sync_loop_range();
     }
 
     /// `Ctrl+A` (03 § Keyboard): the whole take as an active selection. An empty take has
@@ -1826,6 +1841,7 @@ impl State {
     fn select_whole_take(&mut self) {
         self.selection = select_all(self.take_frames());
         self.sync_gain_readout();
+        self.sync_loop_range();
     }
 
     /// `Home`: the playhead to the start of the take. The spec's "Start" clears the
@@ -1834,6 +1850,7 @@ impl State {
         self.selection = None;
         self.seek_frames(0);
         self.sync_gain_readout();
+        self.sync_loop_range();
     }
 
     /// `End`: the playhead to the end of the take, clearing the selection like `Home`.
@@ -1841,6 +1858,7 @@ impl State {
         self.selection = None;
         self.seek_frames(self.take_frames());
         self.sync_gain_readout();
+        self.sync_loop_range();
     }
 
     /// `←` / `→` nudge the playhead 10 ms, or 1 s with `Shift`. Clamped to the take; the
@@ -1863,6 +1881,7 @@ impl State {
         let at = self.position_frames();
         self.selection = Some(selection_with_in(self.selection, at, self.take_frames()));
         self.sync_gain_readout();
+        self.sync_loop_range();
     }
 
     /// `O`: set the selection's out point at the playhead, keeping the in point when it is
@@ -1874,6 +1893,7 @@ impl State {
         let at = self.position_frames();
         self.selection = Some(selection_with_out(self.selection, at, self.take_frames()));
         self.sync_gain_readout();
+        self.sync_loop_range();
     }
 
     /// `M` or the speaker button: mute the monitor only (EDT-17). Export and the project are
@@ -1890,6 +1910,74 @@ impl State {
     /// Whether the monitor is muted (EDT-17).
     fn monitor_muted(&self) -> bool {
         self.monitor_muted
+    }
+
+    /// `L` or the `↻ Loop` button: loop the selection instead of stopping at its out
+    /// point (Slice 7). View state only: never saved, never in the edit list.
+    pub fn toggle_loop(&mut self) {
+        self.loop_enabled = !self.loop_enabled;
+        self.sync_loop_range();
+    }
+
+    /// Push the current loop range, in take frames, to whichever transport is playing.
+    ///
+    /// Runs whenever the selection or the take changes, so a loop always follows the
+    /// selection the user sees, and clears itself when there is nothing to loop.
+    fn sync_loop_range(&mut self) {
+        let range = if self.loop_enabled {
+            self.selection
+                .filter(|selection| !selection.is_empty())
+                .map(|selection| (selection.start, selection.end))
+        } else {
+            None
+        };
+        let Ok(loaded) = &mut self.loaded else {
+            return;
+        };
+        match &mut loaded.playback {
+            Playback::Device(output) => output.set_loop_range(range),
+            Playback::Silent(player) => player.transport_mut().set_loop_range(range),
+            Playback::Unavailable => {}
+        }
+    }
+
+    /// `1×` / `1.25×` / `1.5×` / `2×`: natural-pitch playback speed (Slice 7).
+    ///
+    /// Playback-only view state: the take, its length, its duration and the edit list
+    /// are untouched, so nothing here ever bumps [`State::edit_version`].
+    pub fn set_playback_rate(&mut self, rate: f32) {
+        let rate = if rate.is_finite() {
+            rate.clamp(PLAYBACK_RATES[0], PLAYBACK_RATES[PLAYBACK_RATES.len() - 1])
+        } else {
+            PLAYBACK_RATES[0]
+        };
+        if (rate - self.playback_rate).abs() < f32::EPSILON {
+            return;
+        }
+        self.playback_rate = rate;
+        let Ok(loaded) = &mut self.loaded else {
+            return;
+        };
+        // The silent player advances by hand, so its speed is read in `advance`.
+        if let Playback::Device(output) = &mut loaded.playback {
+            output.set_playback_rate(rate);
+        }
+        self.last_poll = None;
+    }
+
+    /// `Shift+Space`: start one second before the selection's in point, or before the
+    /// playhead when nothing is selected, so a splice can be heard with its lead-in
+    /// (Slice 7).
+    pub fn play_preroll(&mut self) {
+        let anchor = self
+            .selection
+            .filter(|selection| !selection.is_empty())
+            .map_or_else(|| self.position_frames(), |selection| selection.start);
+        let start = anchor.saturating_sub(self.sample_rate as usize);
+        self.seek_frames(start);
+        if !self.is_playing() {
+            self.start_playback();
+        }
     }
 
     /// `?`: open the keyboard map sheet (03 § Keyboard). Pending popovers close first so the
@@ -2026,6 +2114,7 @@ impl State {
         }
         if after.clears_selection() {
             self.selection = None;
+            self.sync_loop_range();
         }
         self.schedule_refresh(after);
     }
@@ -2098,6 +2187,8 @@ impl State {
             }
         }
         self.last_poll = None;
+        // A re-render changes the take's length, so the loop range is re-applied (Slice 7).
+        self.sync_loop_range();
         if self
             .editing_marker
             .is_some_and(|index| index >= self.markers().len())
@@ -2127,6 +2218,9 @@ impl State {
                 if self.position_frames() > total {
                     self.seek_frames(total);
                 }
+                // The take and the selection may both have changed; keep the loop on what
+                // is shown now rather than on the pre-history range (Slice 7).
+                self.sync_loop_range();
             }
         }
         self.gain_db = self.current_gain_db();
@@ -3490,7 +3584,13 @@ impl State {
     }
 
     /// Stop at the selection's out point (EDT-21). Returns whether playback was stopped.
+    ///
+    /// A looped selection never stops there: its transport wraps back to the in point
+    /// instead (Slice 7, `L`).
     fn stop_at_selection_end(&mut self) -> bool {
+        if self.loop_enabled {
+            return false;
+        }
         let Some(selection) = self.selection else {
             return false;
         };
@@ -3638,17 +3738,24 @@ impl State {
     }
 
     /// Space or the play button: toggle playback.
-    ///
-    /// A window opens the output device on the first Play and routes every later command through
-    /// it. When the device cannot open, the playhead stays stopped at the same position and the
-    /// real error is shown inline.
     fn toggle(&mut self) {
-        if !self.is_playing() {
+        if self.is_playing() {
+            self.pause_playback();
+        } else {
             let start = play_start_frame(self.position_frames(), self.selection);
             if start != self.position_frames() {
                 self.seek_frames(start);
             }
+            self.start_playback();
         }
+    }
+
+    /// Start playback from the current position.
+    ///
+    /// A window opens the output device on the first Play and routes every later command through
+    /// it. When the device cannot open, the playhead stays stopped at the same position and the
+    /// real error is shown inline.
+    fn start_playback(&mut self) {
         let Ok(loaded) = &mut self.loaded else {
             return;
         };
@@ -3661,53 +3768,83 @@ impl State {
         } = loaded;
         match playback {
             Playback::Device(output) => {
-                output.toggle();
+                output.play();
                 *device_error = None;
             }
             Playback::Silent(player) => {
                 if self.silent {
-                    player.transport_mut().toggle();
+                    player.transport_mut().play();
                     self.last_poll = None;
-                    return;
-                }
-
-                // Open the device lazily. Move the silent player out so `playback` stays valid.
-                let position = player.transport().position_frames();
-                let Playback::Silent(player) = std::mem::replace(playback, Playback::Unavailable)
-                else {
-                    return;
-                };
-                match Output::new(player) {
-                    Ok(output) => {
-                        // Carry the current monitor state onto the fresh stream (EDT-17). A
-                        // retry after a failed open comes through here too, so a muted monitor
-                        // stays muted across the error.
-                        attach_monitor(self.monitor_muted, &output);
-                        output.play();
-                        *playback = Playback::Device(Box::new(output));
-                        *device_error = None;
+                } else {
+                    // Open the device lazily. Move the silent player out so `playback` stays valid.
+                    let position = player.transport().position_frames();
+                    let Playback::Silent(player) =
+                        std::mem::replace(playback, Playback::Unavailable)
+                    else {
+                        return;
+                    };
+                    match Output::new(player) {
+                        Ok(mut output) => {
+                            // Carry the current monitor state onto the fresh stream (EDT-17). A
+                            // retry after a failed open comes through here too, so a muted
+                            // monitor stays muted across the error.
+                            attach_monitor(self.monitor_muted, &output);
+                            // Carry the playback speed too, before the first buffer is pulled,
+                            // so the playhead never maps through a stale rate (Slice 7).
+                            output.set_playback_rate(self.playback_rate);
+                            output.play();
+                            *playback = Playback::Device(Box::new(output));
+                            *device_error = None;
+                        }
+                        Err(error) => {
+                            // Reuse the render we already hold instead of rendering again (D-18).
+                            // The playhead stays stopped where it was and the real error shows.
+                            let mut player = Player::from_rendered(project, Arc::clone(rendered));
+                            player.transport_mut().seek_frames(position);
+                            *playback = Playback::Silent(player);
+                            *device_error = Some(error.to_string());
+                        }
                     }
-                    Err(error) => {
-                        // Reuse the render we already hold instead of rendering the project again (D-18).
-                        let mut player = Player::from_rendered(project, Arc::clone(rendered));
-                        player.transport_mut().seek_frames(position);
-                        *playback = Playback::Silent(player);
-                        *device_error = Some(error.to_string());
-                    }
+                    self.last_poll = None;
                 }
-                self.last_poll = None;
             }
             Playback::Unavailable => {}
+        }
+        // A freshly opened stream (or the silent transport) needs the current loop range.
+        self.sync_loop_range();
+    }
+
+    /// Pause playback, keeping the position.
+    fn pause_playback(&mut self) {
+        match self.loaded.as_mut() {
+            Ok(Loaded {
+                playback: Playback::Device(output),
+                ..
+            }) => output.pause(),
+            Ok(Loaded {
+                playback: Playback::Silent(player),
+                ..
+            }) => {
+                player.transport_mut().pause();
+                self.last_poll = None;
+            }
+            _ => {}
         }
     }
 
     /// Advance silent playback by `elapsed` seconds. Device playback advances in the output
     /// callback instead, so this is a no-op once a device is open.
+    ///
+    /// The speed multiplier stretches the frames one wall-clock second is worth (Slice 7);
+    /// with the loop on, the silent transport wraps at the selection's out point instead of
+    /// stopping there.
     fn advance(&mut self, elapsed: f64) {
         let State {
             loaded,
             scratch,
             sample_rate,
+            playback_rate,
+            loop_enabled,
             selection,
             ..
         } = self;
@@ -3722,14 +3859,17 @@ impl State {
             return;
         }
         let channels = usize::from(player.transport().channels()).max(1);
-        let mut frames = (elapsed * f64::from(*sample_rate)).round() as usize;
-        if let Some(selection) = *selection {
+        let mut frames =
+            (elapsed * f64::from(*sample_rate) * f64::from(*playback_rate)).round() as usize;
+        if let Some(selection) = (*selection).filter(|selection| !selection.is_empty()) {
             let position = player.transport().position_frames();
-            frames = if position < selection.end {
-                frames.min(selection.end - position)
-            } else {
-                0
-            };
+            if !*loop_enabled {
+                frames = if position < selection.end {
+                    frames.min(selection.end - position)
+                } else {
+                    0
+                };
+            }
         }
         if frames == 0 {
             return;
@@ -3992,6 +4132,18 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(typed) if typed == " " && bare => {
             if !tx.key_repeat() {
                 state.toggle();
+            }
+            true
+        }
+        Key::Text(typed) if typed == " " && event.mods.shift && no_command => {
+            if !tx.key_repeat() {
+                state.play_preroll();
+            }
+            true
+        }
+        Key::Text(typed) if typed.eq_ignore_ascii_case("l") && bare => {
+            if !tx.key_repeat() {
+                state.toggle_loop();
             }
             true
         }
@@ -7602,6 +7754,11 @@ fn transport_bar<S: Host>(state: &State, t: &Theme) -> El {
                 .font(t.mono(22.0, 500.0))
                 .color(t.text),
         );
+    // Slice 7: loop the selection (`L`) and the natural-pitch speed ladder.
+    bar = bar
+        .child(el().w(1.0).h(20.0).fill(t.hairline))
+        .child(loop_button::<S>(state, t))
+        .child(speed_control::<S>(state, t));
     if !state.markers().is_empty() {
         bar = bar.child(marker_jump_controls::<S>(state, t));
     }
@@ -7613,6 +7770,69 @@ fn transport_bar<S: Host>(state: &State, t: &Theme) -> El {
     // passes presses through, which makes the play, gain and speaker controls obey the same rule
     // as Space, M and the arrow keys while a sheet is open.
     if state.sheet_open() { bar.inert() } else { bar }
+}
+
+/// The `↻ Loop` toggle in the transport bar (`L`): tinted with the selection tint and
+/// signal ink while a looped selection is playing back (Slice 7).
+fn loop_button<S: Host>(state: &State, t: &Theme) -> El {
+    let on = state.loop_enabled;
+    let fill = if on { t.selection_tint } else { t.surface };
+    let border = if on { t.signal } else { t.hairline };
+    let ink = if on { t.signal } else { t.text };
+    row()
+        .h(30.0)
+        .px(space::SM + 2.0)
+        .gap(space::XS + 2.0)
+        .center()
+        .radius(radius::SM)
+        .fill(fill)
+        .border(1.0, border)
+        .role("button")
+        .label("Loop selection")
+        .key("transport-loop")
+        .help("Loop selection")
+        .help_keys(["L"])
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.text)
+        .hover_fill(t.surface_subtle)
+        .press_fill(t.neutral_90)
+        .on_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.toggle_loop();
+            }
+        })
+        .child(text("↻ Loop").nowrap().font(t.ui(12.0, 500.0)).color(ink))
+        .child(
+            text("L")
+                .nowrap()
+                .font(t.mono(11.0, 500.0))
+                .color(ink.alpha(0.75)),
+        )
+}
+
+/// The compact `1× / 1.25× / 1.5× / 2×` speed switch in the transport bar. It changes
+/// playback speed only: the take, its length and the edit list never change (Slice 7).
+fn speed_control<S: Host>(state: &State, t: &Theme) -> El {
+    const LABELS: [&str; 4] = ["1×", "1.25×", "1.5×", "2×"];
+    let selected = PLAYBACK_RATES
+        .iter()
+        .position(|rate| (*rate - state.playback_rate).abs() < 0.01)
+        .unwrap_or(0);
+    row()
+        .key("transport-speed")
+        .items_center()
+        .child(segmented::<S>(
+            t,
+            &LABELS,
+            selected,
+            "Playback speed",
+            !state.has_take(),
+            |s, index| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.set_playback_rate(PLAYBACK_RATES[index]);
+                }
+            },
+        ))
 }
 
 /// Compact `‹ ⚑ i / N ›` marker navigator in the transport bar (`[` / `]`).
@@ -12525,6 +12745,134 @@ mod tests {
         assert!(state.shortcuts_shown());
         state.close_shortcuts();
         assert!(!state.shortcuts_shown());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn l_toggles_loop_and_shift_space_starts_one_second_preroll() {
+        let (mut state, path) = edit_state(vec![0.1; 32_000], 8_000, "loop-preroll");
+        let mut tx = Tx::default();
+        let selection = Selection::new(12_000, 20_000, 32_000);
+        state.selection = Some(selection);
+
+        assert!(on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Text("l".into()),
+                mods: Default::default()
+            },
+            &mut tx
+        ));
+        assert!(state.loop_enabled, "L turns the loop on");
+        {
+            let Ok(loaded) = &state.loaded else {
+                panic!("the take loads")
+            };
+            let Playback::Silent(player) = &loaded.playback else {
+                panic!("a headless screen plays silently")
+            };
+            assert_eq!(
+                player.transport().loop_range(),
+                Some((selection.start, selection.end)),
+                "the selection becomes the loop range"
+            );
+        }
+
+        assert!(on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Text("L".into()),
+                mods: Default::default()
+            },
+            &mut tx
+        ));
+        assert!(!state.loop_enabled, "L again turns the loop off");
+        {
+            let Ok(loaded) = &state.loaded else {
+                panic!("the take loads")
+            };
+            let Playback::Silent(player) = &loaded.playback else {
+                panic!("a headless screen plays silently")
+            };
+            assert_eq!(
+                player.transport().loop_range(),
+                None,
+                "turning the loop off clears the range"
+            );
+        }
+
+        // The pre-roll starts one second (8 000 frames at 8 kHz) before the in point.
+        state.seek_frames(28_000);
+        assert!(on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Text(" ".into()),
+                mods: rune::Mods {
+                    shift: true,
+                    ..Default::default()
+                }
+            },
+            &mut tx
+        ));
+        assert_eq!(
+            state.position_frames(),
+            selection.start - 8_000,
+            "Shift+Space rewinds 1 s ahead of the selection in point"
+        );
+        assert!(state.is_playing(), "Shift+Space starts playback");
+
+        // With no selection the playhead is the anchor, and it never goes below zero.
+        state.selection = None;
+        state.seek_frames(500);
+        state.play_preroll();
+        assert_eq!(
+            state.position_frames(),
+            0,
+            "the pre-roll saturates at the start"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn speed_selector_sets_playback_rate_without_editing_project() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000], 8_000, "speed");
+        let edit_version = state.edit_version;
+        let edits = state.project_edits_len();
+        let duration = state.duration_secs;
+        let take_frames = state.take_frames();
+
+        assert_eq!(state.playback_rate, 1.0, "playback starts at real time");
+        state.set_playback_rate(PLAYBACK_RATES[2]);
+        assert_eq!(state.playback_rate, 1.5);
+        assert_eq!(
+            state.edit_version, edit_version,
+            "speed never bumps a version"
+        );
+        assert_eq!(
+            state.project_edits_len(),
+            edits,
+            "speed never edits the take"
+        );
+        assert_eq!(
+            state.duration_secs, duration,
+            "the take's duration is untouched"
+        );
+        assert_eq!(state.take_frames(), take_frames);
+        {
+            let Ok(loaded) = &state.loaded else {
+                panic!("the take loads")
+            };
+            assert!(
+                loaded.project.edits().is_empty(),
+                "the project's edit list stays empty"
+            );
+        }
+
+        state.set_playback_rate(9.0);
+        assert_eq!(state.playback_rate, 2.0, "the speed clamps to 2×");
+        state.set_playback_rate(f32::NAN);
+        assert_eq!(state.playback_rate, 1.0, "a non-finite speed is real time");
+        assert_eq!(state.edit_version, edit_version, "still no version bump");
         let _ = std::fs::remove_file(&path);
     }
 

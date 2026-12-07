@@ -17,31 +17,48 @@ use crate::transport::Transport;
 pub struct Player {
     transport: Transport,
     preview: Preview,
+    /// The take-rate render the playback buffer was prepared from, before any
+    /// resampling or playback-speed stretch (Slice 7). A speed change rebuilds
+    /// the playback buffer from this and nothing else.
+    source: Arc<Wav>,
 }
 
 impl Player {
     /// Render `project` and build a paused player over it.
     pub fn new(project: &Project) -> Self {
         let preview = Preview::new(project);
+        let source = Arc::clone(preview.wav());
         let transport = Transport::new(preview.frames(), preview.channels());
-        Self { transport, preview }
+        Self {
+            transport,
+            preview,
+            source,
+        }
     }
 
     /// Build a paused player over an already-rendered take (D-18). The caller guarantees
     /// `rendered` is `project`'s render; nothing is rendered here.
     pub fn from_rendered(project: &Project, rendered: Arc<Wav>) -> Self {
         let mut preview = Preview::empty();
-        preview.adopt(project, rendered);
+        preview.adopt(project, Arc::clone(&rendered));
         let transport = Transport::new(preview.frames(), preview.channels());
-        Self { transport, preview }
+        Self {
+            transport,
+            preview,
+            source: rendered,
+        }
     }
 
     /// Build a paused player over a standalone buffer, for a short audition that
     /// has no project or edit list behind it. Nothing is rendered or copied.
     pub fn from_buffer(wav: Arc<Wav>) -> Self {
-        let preview = Preview::from_wav(wav);
+        let preview = Preview::from_wav(Arc::clone(&wav));
         let transport = Transport::new(preview.frames(), preview.channels());
-        Self { transport, preview }
+        Self {
+            transport,
+            preview,
+            source: wav,
+        }
     }
 
     /// The transport, for playhead reads.
@@ -59,6 +76,11 @@ impl Player {
         &self.preview
     }
 
+    /// The take-rate render the playback buffer was prepared from (Slice 7).
+    pub(crate) fn source_wav(&self) -> &Arc<Wav> {
+        &self.source
+    }
+
     /// Re-render if the edit list changed. Returns whether a render happened.
     ///
     /// The new transport starts paused at the old position, clamped to the new
@@ -70,9 +92,12 @@ impl Player {
             return false;
         }
         self.preview.refresh(project);
+        self.source = Arc::clone(self.preview.wav());
+        let loop_range = self.transport.loop_range();
         let position = self.transport.position_frames();
         let mut transport = Transport::new(self.preview.frames(), self.preview.channels());
         transport.seek_frames(position);
+        transport.set_loop_range(loop_range);
         self.transport = transport;
         true
     }
@@ -92,16 +117,19 @@ impl Player {
         if self.preview.matches_source_arc(&rendered) && !self.preview.is_stale(project) {
             return false;
         }
-        self.preview.adopt(project, rendered);
+        self.preview.adopt(project, Arc::clone(&rendered));
+        self.source = rendered;
+        let loop_range = self.transport.loop_range();
         let position = self.transport.position_frames();
         let mut transport = Transport::new(self.preview.frames(), self.preview.channels());
         transport.seek_frames(position);
+        transport.set_loop_range(loop_range);
         self.transport = transport;
         true
     }
 
     /// Replace the cached buffer with a device-rate resampled buffer, scaling the
-    /// current transport position from `from_rate` to `to_rate`.
+    /// current transport position and loop range from `from_rate` to `to_rate`.
     pub(crate) fn install_resampled(
         &mut self,
         playback_wav: Arc<Wav>,
@@ -109,35 +137,75 @@ impl Player {
         to_rate: u32,
     ) {
         let old_pos = self.transport.position_frames();
-        let scaled_pos = if from_rate == 0 || to_rate == 0 || from_rate == to_rate {
-            old_pos
-        } else {
-            aura_dsp::resample::scaled_len(old_pos, from_rate, to_rate)
-        };
+        let scaled_pos = scale_position(old_pos, from_rate, to_rate);
+        let loop_range = self.transport.loop_range().map(|(start, end)| {
+            (
+                scale_position(start, from_rate, to_rate),
+                scale_position(end, from_rate, to_rate),
+            )
+        });
         self.preview.replace_playback_wav(playback_wav);
         let mut transport = Transport::new(self.preview.frames(), self.preview.channels());
         transport.seek_frames(scaled_pos);
+        transport.set_loop_range(loop_range);
+        self.transport = transport;
+    }
+
+    /// Replace the cached playback buffer (already at the device rate) and put the
+    /// transport at `position`, restoring the play state and loop range. Used by a
+    /// playback-speed change, which rebuilds the buffer off the UI thread (Slice 7).
+    pub(crate) fn replace_playback(
+        &mut self,
+        playback_wav: Arc<Wav>,
+        position: usize,
+        playing: bool,
+        loop_range: Option<(usize, usize)>,
+    ) {
+        self.preview.replace_playback_wav(playback_wav);
+        let mut transport = Transport::new(self.preview.frames(), self.preview.channels());
+        transport.seek_frames(position);
+        transport.set_loop_range(loop_range);
+        if playing {
+            transport.play();
+        }
         self.transport = transport;
     }
 
     /// Adopt a playback-rate buffer rendered from `project`, preserving the device-rate
-    /// transport position clamped to the new length.
+    /// transport position and loop range, clamped to the new length.
     pub(crate) fn adopt_resampled(
         &mut self,
         project: &Project,
-        source_ptr: usize,
+        source: Arc<Wav>,
         playback_wav: Arc<Wav>,
     ) -> bool {
-        if self.preview.source_ptr_matches(source_ptr) && !self.preview.is_stale(project) {
+        if self
+            .preview
+            .source_ptr_matches(Arc::as_ptr(&source) as usize)
+            && !self.preview.is_stale(project)
+        {
             return false;
         }
         self.preview
-            .adopt_with_source(project, source_ptr, playback_wav);
+            .adopt_with_source(project, Arc::as_ptr(&source) as usize, playback_wav);
+        self.source = source;
+        let loop_range = self.transport.loop_range();
         let position = self.transport.position_frames();
         let mut transport = Transport::new(self.preview.frames(), self.preview.channels());
         transport.seek_frames(position);
+        transport.set_loop_range(loop_range);
         self.transport = transport;
         true
+    }
+}
+
+/// Convert a frame index between sample rates; unchanged when either rate is zero
+/// or they match.
+fn scale_position(frame: usize, from_rate: u32, to_rate: u32) -> usize {
+    if from_rate == 0 || to_rate == 0 || from_rate == to_rate {
+        frame
+    } else {
+        aura_dsp::resample::scaled_len(frame, from_rate, to_rate)
     }
 }
 
