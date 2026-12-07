@@ -449,6 +449,10 @@ fn map_channels(src: &[f32], src_channels: usize, dst: &mut [f32], dst_channels:
 /// `gain` is the monitor gain (EDT-17): `1.0` plays, `0.0` mutes. It is applied to
 /// the written samples only, after the pull, so muting never pauses the transport and
 /// never touches the rendered take, export or the project.
+///
+/// `peak` receives the loudest absolute sample of each block as `f32` bits through
+/// `fetch_max` (Slice 8), which [`Output::take_peak`] swaps back to zero. Like the
+/// gain, the meter sees only what the device wrote.
 fn render_into(
     shared: &Mutex<Player>,
     scratch: &mut [f32],
@@ -456,6 +460,7 @@ fn render_into(
     take_channels: usize,
     device_channels: usize,
     gain: f32,
+    peak: &AtomicU32,
 ) {
     dst.fill(0.0);
     if take_channels == 0 || device_channels == 0 {
@@ -493,6 +498,13 @@ fn render_into(
                 *sample *= gain;
             }
         }
+        // Slice 8: publish the loudest written sample for Edit's output meter. The
+        // fetch_max is the only extra work, so the callback still allocates nothing.
+        let mut block_peak = 0.0_f32;
+        for &sample in dst_chunk.iter() {
+            block_peak = block_peak.max(sample.abs());
+        }
+        peak.fetch_max(block_peak.to_bits(), Ordering::Relaxed);
         done += frames;
     }
 }
@@ -539,13 +551,15 @@ impl DeviceSample for u16 {
 /// channels onto the device's, applies the monitor gain and writes. It allocates
 /// nothing and never blocks (it uses `try_lock`); see [`render_into`]. The monitor
 /// gain is read once per callback from an atomic, so the UI never locks the audio
-/// thread to mute.
+/// thread to mute, and the loudest written sample is folded into `peak` for Edit's
+/// output meter (Slice 8).
 fn build_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
     player: Arc<Mutex<Player>>,
     take_channels: usize,
     monitor: Arc<AtomicU32>,
+    peak: Arc<AtomicU32>,
 ) -> Result<cpal::Stream, OutputError>
 where
     T: DeviceSample,
@@ -575,6 +589,7 @@ where
                         take_channels,
                         device_channels,
                         gain,
+                        &peak,
                     );
                     for (slot, sample) in data[offset..offset + len].iter_mut().zip(chunk.iter()) {
                         *slot = T::from_unit(*sample);
@@ -600,6 +615,10 @@ pub struct Output {
     /// The monitor gain the callback reads, as `f32` bits (EDT-17). Shared with the
     /// device callback so a mute is one relaxed store and never locks the audio thread.
     monitor: Arc<AtomicU32>,
+    /// The loudest written sample since the last [`Output::take_peak`], as `f32` bits
+    /// (Slice 8). Shared with the device callback like `monitor`, so Edit's meter
+    /// never locks the audio thread.
+    peak: Arc<AtomicU32>,
     device_name: String,
     /// Sample rate of the take (project) frames exposed to callers.
     take_rate: u32,
@@ -666,6 +685,7 @@ impl Output {
 
         let shared = Arc::new(Mutex::new(player));
         let monitor = Arc::new(AtomicU32::new(MONITOR_UNITY.to_bits()));
+        let peak = Arc::new(AtomicU32::new(0));
         let stream = match negotiated.sample_format {
             SampleFormat::F32 => build_stream::<f32>(
                 &device,
@@ -673,6 +693,7 @@ impl Output {
                 Arc::clone(&shared),
                 take_channels,
                 Arc::clone(&monitor),
+                Arc::clone(&peak),
             )?,
             SampleFormat::I16 => build_stream::<i16>(
                 &device,
@@ -680,6 +701,7 @@ impl Output {
                 Arc::clone(&shared),
                 take_channels,
                 Arc::clone(&monitor),
+                Arc::clone(&peak),
             )?,
             SampleFormat::U16 => build_stream::<u16>(
                 &device,
@@ -687,6 +709,7 @@ impl Output {
                 Arc::clone(&shared),
                 take_channels,
                 Arc::clone(&monitor),
+                Arc::clone(&peak),
             )?,
             // select_config only returns writable formats, so this is defensive.
             _ => {
@@ -705,6 +728,7 @@ impl Output {
             stream,
             player: shared,
             monitor,
+            peak,
             device_name,
             take_rate,
             sample_rate: negotiated.sample_rate,
@@ -889,6 +913,14 @@ impl Output {
     /// The monitor gain the callback currently applies: 1.0 playing, 0.0 muted.
     pub fn monitor_gain(&self) -> f32 {
         f32::from_bits(self.monitor.load(Ordering::Relaxed))
+    }
+
+    /// Read and clear the loudest output sample since the previous call (Slice 8).
+    ///
+    /// Edit polls this for its `OUT` meter. The value is what the monitor wrote,
+    /// so a muted monitor reports silence; it never reflects the take or export.
+    pub fn take_peak(&self) -> f32 {
+        f32::from_bits(self.peak.swap(0, Ordering::Relaxed))
     }
 
     /// Current position, in take frames.
@@ -1221,7 +1253,15 @@ mod tests {
         let mut scratch = [0.0; 16];
         let mut dst = [9.0; 4]; // two stereo frames
 
-        render_into(&shared, &mut scratch, &mut dst, 1, 2, MONITOR_UNITY);
+        render_into(
+            &shared,
+            &mut scratch,
+            &mut dst,
+            1,
+            2,
+            MONITOR_UNITY,
+            &AtomicU32::new(0),
+        );
 
         assert_eq!(
             dst,
@@ -1242,7 +1282,15 @@ mod tests {
         let mut scratch = [0.0; 16];
         let mut dst = [9.0; 4];
 
-        render_into(&shared, &mut scratch, &mut dst, 1, 2, MONITOR_UNITY);
+        render_into(
+            &shared,
+            &mut scratch,
+            &mut dst,
+            1,
+            2,
+            MONITOR_UNITY,
+            &AtomicU32::new(0),
+        );
 
         assert_eq!(dst, [0.0; 4], "a paused take renders silence");
         assert_eq!(shared.lock().unwrap().transport().position_frames(), 0);
@@ -1256,7 +1304,15 @@ mod tests {
         let mut scratch = [0.0; 16];
         let mut dst = [9.0; 8]; // four stereo frames, take has three mono
 
-        render_into(&shared, &mut scratch, &mut dst, 1, 2, MONITOR_UNITY);
+        render_into(
+            &shared,
+            &mut scratch,
+            &mut dst,
+            1,
+            2,
+            MONITOR_UNITY,
+            &AtomicU32::new(0),
+        );
 
         assert_eq!(
             dst,
@@ -1291,7 +1347,15 @@ mod tests {
 
         let mut scratch = [0.0; 16];
         let mut dst = [9.0; 4];
-        render_into(&shared, &mut scratch, &mut dst, 1, 2, MONITOR_UNITY);
+        render_into(
+            &shared,
+            &mut scratch,
+            &mut dst,
+            1,
+            2,
+            MONITOR_UNITY,
+            &AtomicU32::new(0),
+        );
 
         assert_eq!(
             dst,
@@ -1308,7 +1372,15 @@ mod tests {
         let mut scratch = [0.0; 16];
         let mut dst = [9.0; 4];
 
-        render_into(&shared, &mut scratch, &mut dst, 1, 2, MONITOR_MUTED);
+        render_into(
+            &shared,
+            &mut scratch,
+            &mut dst,
+            1,
+            2,
+            MONITOR_MUTED,
+            &AtomicU32::new(0),
+        );
 
         assert_eq!(dst, [0.0; 4], "a mute writes silence");
         assert_eq!(
@@ -1323,6 +1395,29 @@ mod tests {
         assert_eq!(monitor_gain(false), MONITOR_UNITY);
         assert_eq!(monitor_gain(true), MONITOR_MUTED);
         assert_eq!(monitor_gain(true).to_bits(), 0.0f32.to_bits());
+    }
+
+    #[test]
+    fn render_publishes_the_block_peak_for_the_output_meter() {
+        let mut player = player(&[0.5, -0.75, 0.25, -0.25], 1);
+        player.transport_mut().play();
+        let shared = Mutex::new(player);
+        let peak = AtomicU32::new(0);
+        let mut scratch = [0.0; 16];
+        let mut dst = [9.0; 4];
+
+        render_into(&shared, &mut scratch, &mut dst, 1, 2, MONITOR_UNITY, &peak);
+
+        assert_eq!(
+            f32::from_bits(peak.swap(0, Ordering::Relaxed)),
+            0.75,
+            "the meter reports the loudest written sample"
+        );
+        assert_eq!(
+            f32::from_bits(peak.swap(0, Ordering::Relaxed)),
+            0.0,
+            "reading the peak clears it, like the input meter"
+        );
     }
 
     #[test]
@@ -1361,7 +1456,15 @@ mod tests {
         let mut scratch = [0.0; 16];
         let mut dst = [0.0; 4];
         shared.lock().unwrap().transport_mut().play();
-        render_into(&shared, &mut scratch, &mut dst, 1, 2, MONITOR_UNITY);
+        render_into(
+            &shared,
+            &mut scratch,
+            &mut dst,
+            1,
+            2,
+            MONITOR_UNITY,
+            &AtomicU32::new(0),
+        );
         assert_eq!(
             dst,
             [3.0, 3.0, 4.0, 4.0],
@@ -1417,7 +1520,15 @@ mod tests {
         let mut scratch = [0.0; 16];
         let mut dst = [0.0; 4];
         shared.lock().unwrap().transport_mut().play();
-        render_into(&shared, &mut scratch, &mut dst, 1, 2, MONITOR_UNITY);
+        render_into(
+            &shared,
+            &mut scratch,
+            &mut dst,
+            1,
+            2,
+            MONITOR_UNITY,
+            &AtomicU32::new(0),
+        );
         assert_eq!(
             dst,
             [7.0, 7.0, 8.0, 8.0],

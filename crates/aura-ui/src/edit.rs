@@ -140,6 +140,10 @@ const MODEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const RENDER_POLL_INTERVAL: Duration = Duration::from_millis(16);
 /// The longest [`State::settle_render`] waits for its workers before it stops blocking a test.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long Edit's `OUT` meter holds its peak before the tick decays (Slice 8).
+const OUTPUT_PEAK_HOLD_SECS: f64 = 1.2;
+/// The `OUT` meter's peak-hold decay per poll once its hold has expired (Slice 8).
+const OUTPUT_PEAK_DECAY: f32 = 0.88;
 
 /// One group of the `?` shortcuts sheet (03 § Keyboard).
 pub struct ShortcutGroup {
@@ -373,6 +377,12 @@ pub struct State {
     /// Playback speed multiplier (`1.0`, `1.25`, `1.5`, `2.0`, Slice 7). Playback-only
     /// view state: never saved, never in the edit list, never applied to export.
     playback_rate: f32,
+    /// The loudest sample the monitor wrote since the previous poll (Slice 8).
+    output_peak: f32,
+    /// The decaying peak-hold tick over [`State::output_peak`] (Slice 8).
+    output_peak_hold: f32,
+    /// Frame clock until which `output_peak_hold` holds before it decays (Slice 8).
+    output_peak_hold_until: f64,
     /// The sheet's chosen container: `false` is WAV, `true` is FLAC (EXP-04).
     export_flac: bool,
     /// The WAV encoding the sheet will write (EXP-04: the two formats the writer supports).
@@ -1405,6 +1415,9 @@ impl State {
             monitor_muted: false,
             loop_enabled: false,
             playback_rate: PLAYBACK_RATES[0],
+            output_peak: 0.0,
+            output_peak_hold: 0.0,
+            output_peak_hold_until: 0.0,
             export_flac: false,
             export_wav_format: WavFormat::Pcm16,
             export_loudness: None,
@@ -3708,6 +3721,32 @@ impl State {
         }
     }
 
+    /// Read the output meter and fold it into the decaying peak hold (Slice 8).
+    ///
+    /// Only a live device publishes levels; a silent player or a paused transport
+    /// reports silence, so the bar drops to zero and its tick decays away. Returns
+    /// whether the bar moved, so one repaint follows the last played frame.
+    fn update_output_meter(&mut self, now: f64) -> bool {
+        let peak = match self.loaded.as_ref() {
+            Ok(Loaded {
+                playback: Playback::Device(output),
+                ..
+            }) if output.is_playing() => output.take_peak(),
+            _ => 0.0,
+        };
+        let mut moved = (peak - self.output_peak).abs() > 1e-4;
+        self.output_peak = peak;
+        if peak >= self.output_peak_hold {
+            self.output_peak_hold = peak;
+            self.output_peak_hold_until = now + OUTPUT_PEAK_HOLD_SECS;
+        } else if now > self.output_peak_hold_until {
+            let decayed = self.output_peak_hold * OUTPUT_PEAK_DECAY;
+            self.output_peak_hold = if decayed < 0.001 { 0.0 } else { decayed };
+            moved = true;
+        }
+        moved
+    }
+
     fn position_frames(&self) -> usize {
         match self.loaded.as_ref() {
             Ok(Loaded {
@@ -4000,12 +4039,20 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     let elapsed = state.last_poll.map_or(0.0, |last| (now - last).max(0.0));
     state.last_poll = Some(now);
+    // Slice 8: the OUT meter reads the device's loudest sample even on the frame that
+    // pauses, so the bar drops as soon as playback stops.
+    if state.update_output_meter(now) {
+        changed = true;
+    }
     if !state.is_playing() {
         return changed;
     }
 
     state.advance(elapsed);
     if state.stop_at_selection_end() {
+        // Slice 8: the stop pauses here and `poll` returns without a follow-up, so drop
+        // the OUT bar to silence now; the hold tick is left to decay as usual.
+        state.output_peak = 0.0;
         return true;
     }
     tx.wake_after(POLL_INTERVAL);
@@ -7764,6 +7811,7 @@ fn transport_bar<S: Host>(state: &State, t: &Theme) -> El {
     }
     let bar = bar
         .child(el().grow(1.0))
+        .child(output_meter(t, state))
         .child(gain_control::<S>(state, t))
         .child(speaker_button::<S>(state, t));
     // GLB-01: a sheet is the top layer, so the transport stays visible but cannot act. `inert`
@@ -7884,6 +7932,27 @@ fn marker_jump_controls<S: Host>(state: &State, t: &Theme) -> El {
                     }
                 }),
         )
+}
+
+/// Edit's `OUT` meter (Slice 8): the same green / amber / red bar Record draws, fed by
+/// [`Output::take_peak`] so it shows what the monitor actually wrote.
+fn output_meter(t: &Theme, state: &State) -> El {
+    row()
+        .items_center()
+        .gap(space::SM)
+        .child(
+            text("OUT")
+                .nowrap()
+                .font(t.mono(11.0, 500.0))
+                .color(t.text_muted),
+        )
+        .child(crate::record::segmented_meter_bar(
+            t,
+            state.output_peak,
+            state.output_peak_hold,
+            84.0,
+            7.0,
+        ))
 }
 
 /// The clip-gain control (EDT-19): a 120 pt rail from -24 to +12 dB, a mono readout and a

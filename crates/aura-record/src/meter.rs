@@ -1,6 +1,6 @@
 //! Peak/RMS level metering shared between the capture callback and the UI.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Current level of the captured signal.
 ///
@@ -43,11 +43,14 @@ impl Level {
 /// The two `AtomicU32`s hold `f32` bits. `peak` uses `fetch_max` as a
 /// peak-hold: the callback raises it, and [`Meter::read`] swaps it back to zero,
 /// so each read reports the loudest sample since the previous read while
-/// `rms` reports the most recent callback block. `Relaxed` ordering is enough:
-/// the meter is advisory display data, not a synchronization point for audio.
+/// `rms` reports the most recent callback block. `clipped` is a separate latch
+/// that stays set until [`Meter::reset_clip`], so a single over-full-scale
+/// sample is never lost between reads. `Relaxed` ordering is enough: the meter
+/// is advisory display data, not a synchronization point for audio.
 pub(crate) struct Meter {
     peak: AtomicU32,
     rms: AtomicU32,
+    clipped: AtomicBool,
 }
 
 impl Meter {
@@ -55,14 +58,20 @@ impl Meter {
         Self {
             peak: AtomicU32::new(0),
             rms: AtomicU32::new(0),
+            clipped: AtomicBool::new(false),
         }
     }
 
-    /// Fold one block's level into the meter. Callback-safe: two atomics.
+    /// Fold one block's level into the meter. Callback-safe: two atomics and a
+    /// latch that is written at most once per clipped block.
     pub(crate) fn observe(&self, level: Level) {
         // A peak is never negative, so its bit pattern orders like the number.
         self.peak.fetch_max(level.peak.to_bits(), Ordering::Relaxed);
         self.rms.store(level.rms.to_bits(), Ordering::Relaxed);
+        // Full scale and anything above it latches until the UI clears it.
+        if level.peak >= 1.0 {
+            self.clipped.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Read the meter, clearing the held peak. Always non-blocking.
@@ -71,6 +80,16 @@ impl Meter {
             peak: f32::from_bits(self.peak.swap(0, Ordering::Relaxed)),
             rms: f32::from_bits(self.rms.load(Ordering::Relaxed)),
         }
+    }
+
+    /// Whether a captured block reached full scale since the last reset.
+    pub(crate) fn is_clipped(&self) -> bool {
+        self.clipped.load(Ordering::Relaxed)
+    }
+
+    /// Clear the clipping latch, leaving the peaks alone.
+    pub(crate) fn reset_clip(&self) {
+        self.clipped.store(false, Ordering::Relaxed);
     }
 }
 
@@ -155,5 +174,48 @@ mod tests {
     #[test]
     fn a_fresh_meter_is_silent() {
         assert_eq!(Meter::new().read(), Level::default());
+    }
+
+    #[test]
+    fn clip_latch_trips_at_full_scale_and_resets_cleanly() {
+        let meter = Meter::new();
+        assert!(!meter.is_clipped(), "a fresh meter has not clipped");
+
+        meter.observe(Level {
+            peak: 0.999,
+            rms: 0.5,
+        });
+        assert!(
+            !meter.is_clipped(),
+            "a peak just below full scale must not trip the latch"
+        );
+
+        meter.observe(Level {
+            peak: 1.0,
+            rms: 0.6,
+        });
+        assert!(meter.is_clipped(), "unity trips the latch");
+        assert!(meter.is_clipped(), "the latch holds across reads");
+        assert_eq!(
+            meter.read().peak,
+            1.0,
+            "reading the peak still reports the loudest sample"
+        );
+        assert!(
+            meter.is_clipped(),
+            "reading the meter never clears the latch on its own"
+        );
+
+        meter.reset_clip();
+        assert!(!meter.is_clipped(), "reset clears the latch");
+
+        meter.observe(Level {
+            peak: 1.5,
+            rms: 0.9,
+        });
+        assert!(
+            meter.is_clipped(),
+            "a peak above full scale trips it too, and is left unclamped"
+        );
     }
 }

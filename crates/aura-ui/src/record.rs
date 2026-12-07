@@ -60,6 +60,14 @@ const LIVE_WAVE_PX_PER_SEC: f64 = 120.0;
 const LIVE_WAVE_HEAD_FRACTION: f64 = 0.70;
 /// Fallback height for the live waveform canvas before the first layout pass.
 const LIVE_WAVE_FALLBACK_HEIGHT: f32 = 340.0;
+/// How long the meter's peak-hold tick stays put before it starts decaying (Slice 8).
+const PEAK_HOLD_SECS: f64 = 1.2;
+/// The peak-hold tick's decay per poll once its hold has expired (Slice 8).
+const PEAK_DECAY: f32 = 0.88;
+/// Where the meter's green zone ends, in dBFS (Slice 8: amber starts at `−12 dB`).
+const METER_GREEN_END_DB: f32 = -12.0;
+/// Where the meter's red zone starts, in dBFS (Slice 8: `−3 dB`).
+const METER_RED_START_DB: f32 = -3.0;
 
 /// Which part of a take's life the screen is showing.
 #[derive(Debug)]
@@ -107,6 +115,14 @@ pub struct State {
     /// An inline, non-modal message from launch (an explicit project that could not be opened).
     notice: Option<String>,
     level: Level,
+    /// The decaying peak-hold value drawn as the meter's tick (Slice 8).
+    peak_hold: f32,
+    /// Frame clock until which `peak_hold` holds before it starts decaying (Slice 8).
+    peak_hold_until: f64,
+    /// Whether the input reached full scale since the last clear (Slice 8).
+    clipped: bool,
+    /// The `Discard & retake` confirmation is up (Slice 8).
+    retake_confirm_open: bool,
     /// Frame clock when `Recorder::is_running` first went false during the active take.
     input_lost_since: Option<f64>,
     /// The input device picker popover is up (REC-01).
@@ -146,6 +162,10 @@ impl State {
             status: Status::Idle,
             notice: None,
             level: Level::default(),
+            peak_hold: 0.0,
+            peak_hold_until: 0.0,
+            clipped: false,
+            retake_confirm_open: false,
             input_lost_since: None,
             device_menu_open: false,
             input_devices: Vec::new(),
@@ -435,6 +455,14 @@ impl State {
                 });
                 self.status = Status::Recording;
                 self.level = Level::default();
+                // A fresh take starts with a clean meter and clip latch (Slice 8): the
+                // previous take's badge must not read as this take clipping.
+                self.peak_hold = 0.0;
+                self.peak_hold_until = 0.0;
+                self.clipped = false;
+                if let Some(recorder) = self.recorder.as_ref() {
+                    recorder.reset_clip();
+                }
                 self.input_lost_since = None;
             }
             Err(error) => {
@@ -449,6 +477,9 @@ impl State {
 
     /// Finish the active take: drain the tail, patch the WAV sizes, then report it.
     fn stop(&mut self) {
+        // Slice 8: ending the take also ends the retake confirmation, so its popover can
+        // never float over the Saved screen.
+        self.retake_confirm_open = false;
         let was_recording = matches!(self.status, Status::Recording);
         let Some(mut take) = self.take.take() else {
             return;
@@ -502,6 +533,62 @@ impl State {
             }
         }
         self.level = Level::default();
+    }
+
+    /// Delete the active take and start a fresh one (Slice 8 `Discard & retake`).
+    ///
+    /// The confirmed twin of `Esc`, which still stops and keeps the take (D-04):
+    /// this drops the writer, removes the partial WAV so the folder stays clean,
+    /// resets the meter and starts a new take. Without an input there is nothing
+    /// to start, so the screen simply returns to Idle.
+    pub fn discard_and_retake(&mut self) {
+        self.retake_confirm_open = false;
+        let Some(take) = self.take.take() else {
+            self.status = Status::Idle;
+            return;
+        };
+        // Windows cannot delete a file the writer still holds open.
+        drop(take.writer);
+        let _ = fs::remove_file(&take.path);
+
+        self.status = Status::Idle;
+        self.level = Level::default();
+        self.peak_hold = 0.0;
+        self.peak_hold_until = 0.0;
+        self.clipped = false;
+        self.input_lost_since = None;
+        if let Some(recorder) = self.recorder.as_ref() {
+            recorder.reset_clip();
+        }
+        if self.recorder.is_some() {
+            self.start();
+        }
+    }
+
+    /// Fold the newest level into the decaying peak-hold tick and the clip latch (Slice 8).
+    ///
+    /// A new loudest peak raises the hold and restarts its 1.2 s window; once that
+    /// window passes without a louder peak the hold decays by 12% per poll. The clip
+    /// latch comes from the recorder, so a block between two reads is never missed.
+    fn update_meter(&mut self, now: f64) {
+        let peak = self.level.peak;
+        if peak >= self.peak_hold {
+            self.peak_hold = peak;
+            self.peak_hold_until = now + PEAK_HOLD_SECS;
+        } else if now > self.peak_hold_until {
+            self.peak_hold *= PEAK_DECAY;
+        }
+        self.clipped |= self.recorder.as_ref().is_some_and(Recorder::is_clipped) || peak >= 1.0;
+    }
+
+    /// Clear the clip latch and its hold, for the clickable `CLIP` pill (Slice 8).
+    pub fn clear_clip(&mut self) {
+        self.clipped = false;
+        self.peak_hold = 0.0;
+        self.peak_hold_until = 0.0;
+        if let Some(recorder) = self.recorder.as_ref() {
+            recorder.reset_clip();
+        }
     }
 
     /// Drop a bookmark at the current recording position (`B` or `Marker` button).
@@ -582,6 +669,8 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             // Drain and discard mic frames while paused so the ring never fills up.
             recorder.poll(&mut |_| {});
         }
+        // Slice 8: the meter keeps moving while paused, so a clip latches here too.
+        state.update_meter(now);
         tx.wake_after(FRAME_INTERVAL);
         return true;
     }
@@ -600,6 +689,18 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         return true;
     }
 
+    // Slice 8: read this frame's level and fold it into the peak-hold and clip latch
+    // before the writer borrow below starts, so a clipped frame is never missed.
+    state.level = if running {
+        state
+            .recorder
+            .as_ref()
+            .map_or(Level::default(), Recorder::level)
+    } else {
+        Level::default()
+    };
+    state.update_meter(now);
+
     let Some(take) = state.take.as_mut() else {
         state.status = Status::Failed("the recording state was lost".to_owned());
         return true;
@@ -607,12 +708,6 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let Some(recorder) = state.recorder.as_mut() else {
         tx.wake_after(FRAME_INTERVAL);
         return true;
-    };
-
-    state.level = if running {
-        recorder.level()
-    } else {
-        Level::default()
     };
 
     let mut write_error = None;
@@ -651,6 +746,15 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(event.key, Key::Escape) && bare && state.overlay_open() {
         if !tx.key_repeat() {
             state.close_overlays();
+        }
+        return true;
+    }
+
+    // Slice 8: Esc dismisses the retake confirmation and keeps the take; only a
+    // second Esc (or the stop button) ends it (D-04).
+    if matches!(event.key, Key::Escape) && bare && state.retake_confirm_open {
+        if !tx.key_repeat() {
+            state.retake_confirm_open = false;
         }
         return true;
     }
@@ -780,7 +884,7 @@ pub fn view<S: Host>(shell: &S, cx: &mut Cx<S>) -> El {
                             .font(theme.mono(64.0, 500.0))
                             .color(theme.text),
                     )
-                    .child(level_meter(&theme, state.level.peak)),
+                    .child(level_meter::<S>(&theme, state)),
             )
             .child(record_button::<S>(&theme, state))
             .child(status_area::<S>(&theme, state))
@@ -792,6 +896,12 @@ pub fn view<S: Host>(shell: &S, cx: &mut Cx<S>) -> El {
         .fill(theme.canvas)
         .child(bar)
         .child(content);
+    // Slice 8: the retake confirmation, over the page and anchored above its button.
+    if state.retake_confirm_open {
+        root = root
+            .child(retake_scrim::<S>(&theme))
+            .child(retake_popover::<S>(state, &theme));
+    }
     // REC-01: the input device picker popover, anchored under the input pill.
     if state.device_menu_open {
         root = root
@@ -1126,6 +1236,89 @@ fn device_menu_scrim<S: Host>(t: &Theme) -> El {
         })
 }
 
+/// A transparent cover that closes the retake confirmation on a press anywhere else (Slice 8).
+fn retake_scrim<S: Host>(t: &Theme) -> El {
+    el().absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(t.canvas.alpha(0.0))
+        .on_background_press(|s: &mut S| {
+            if let Some(state) = s.record_state_mut() {
+                state.retake_confirm_open = false;
+            }
+        })
+}
+
+/// The confirmed `Discard & retake`, anchored above its button (Slice 8): `Keep` leaves the
+/// take alone, so a discarded take is always a second, deliberate press.
+fn retake_popover<S: Host>(state: &State, t: &Theme) -> El {
+    let name = state
+        .take
+        .as_ref()
+        .map_or("this take", |take| take.name.as_str());
+    let keep = button_secondary(t, "Keep", false).on_press(|s: &mut S| {
+        if let Some(state) = s.record_state_mut() {
+            state.retake_confirm_open = false;
+        }
+    });
+    let body = col()
+        .gap(space::XS + 2.0)
+        .child(
+            text("Discard this take?")
+                .nowrap()
+                .font(t.ui(14.0, 600.0))
+                .color(t.text),
+        )
+        .child(
+            text(format!(
+                "Deletes {name} and starts a fresh recording immediately."
+            ))
+            .wrap()
+            .font(t.ui(12.0, 400.0))
+            .color(t.text_muted),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(space::SM)
+                .child(keep)
+                .child(discard_button::<S>(t)),
+        );
+    crate::components::popover(t, body).w(276.0).anchored(
+        "record-retake",
+        Side::Top,
+        Align::End,
+        6.0,
+    )
+}
+
+/// The popover's confirming press: delete the take and start over (Slice 8).
+fn discard_button<S: Host>(t: &Theme) -> El {
+    el().h(32.0)
+        .px(space::SM + 4.0)
+        .center()
+        .radius(radius::SM)
+        .fill(t.error)
+        .role("button")
+        .label("Discard & retake")
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.text)
+        .hover_fill(t.error.alpha(0.9))
+        .press_fill(t.error.alpha(0.8))
+        .on_press(|s: &mut S| {
+            if let Some(state) = s.record_state_mut() {
+                state.discard_and_retake();
+            }
+        })
+        .child(
+            text("Discard & retake")
+                .nowrap()
+                .font(t.ui(13.0, 500.0))
+                .color(t.on_signal),
+        )
+}
+
 /// Anchored WASAPI input device list (REC-01), with a check on the active device and `Refresh`.
 fn device_menu_popover<S: Host>(state: &State, t: &Theme) -> El {
     let active_id = state.recorder.as_ref().and_then(Recorder::device_id);
@@ -1310,9 +1503,8 @@ fn input_pill<S: Host>(t: &Theme, state: &State) -> El {
     }
 }
 
-fn level_meter(t: &Theme, peak: f32) -> El {
-    let filled = METER_WIDTH * meter_fraction(peak);
-    row()
+fn level_meter<S: Host>(t: &Theme, state: &State) -> El {
+    let mut meter = row()
         .items_center()
         .gap(space::MD)
         .child(
@@ -1321,21 +1513,92 @@ fn level_meter(t: &Theme, peak: f32) -> El {
                 .font(t.mono(12.0, 500.0))
                 .color(t.text_muted),
         )
+        .child(segmented_meter_bar(
+            t,
+            state.level.peak,
+            state.peak_hold,
+            METER_WIDTH,
+            8.0,
+        ))
         .child(
-            el().size(METER_WIDTH, 8.0)
-                .radius(radius::FULL)
-                .fill(t.hairline)
-                .clip_rounded(radius::FULL)
-                .child(el().size(filled, 8.0).radius(radius::FULL).fill(t.ready)),
-        )
-        .child(
-            text(format_level_db(peak))
+            text(format_level_db(state.level.peak))
                 .nowrap()
                 .w(64.0)
                 .align(Align::End)
                 .font(t.mono(12.0, 500.0))
                 .color(t.text_muted),
+        );
+    if state.clipped {
+        meter = meter.child(clip_badge::<S>(t));
+    }
+    meter
+}
+
+/// The clickable `CLIP` latch beside a level readout (Slice 8): one press clears it.
+fn clip_badge<S: Host>(t: &Theme) -> El {
+    el().key("record-clip-badge")
+        .h(22.0)
+        .px(space::XS + 3.0)
+        .center()
+        .radius(radius::SM)
+        .fill(t.error)
+        .role("button")
+        .label("Clear clipping")
+        .help("Clear the clip latch")
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.text)
+        .hover_fill(t.error.alpha(0.88))
+        .press_fill(t.error.alpha(0.76))
+        .on_press(|s: &mut S| {
+            if let Some(state) = s.record_state_mut() {
+                state.clear_clip();
+            }
+        })
+        .child(
+            text("CLIP")
+                .nowrap()
+                .font(t.mono(10.0, 700.0))
+                .color(t.on_signal),
         )
+}
+
+/// The segmented green / amber (`−12 dB`) / red (`−3 dB`) meter bar with a peak-hold tick,
+/// shared by Record's input meters and Edit's `OUT` meter (Slice 8).
+///
+/// The zone edges are the real dB thresholds mapped through [`meter_fraction`]'s
+/// perceptual `sqrt` curve, so amber really starts at `−12 dB` and red at `−3 dB`.
+pub(crate) fn segmented_meter_bar(
+    t: &Theme,
+    peak: f32,
+    peak_hold: f32,
+    width: f32,
+    height: f32,
+) -> El {
+    let filled = (meter_fraction(peak) * width).clamp(0.0, width);
+    let green_end = meter_green_end() * width;
+    let red_start = meter_red_start() * width;
+    let zones = [
+        (0.0, green_end, t.ready),
+        (green_end, red_start, t.warning),
+        (red_start, width, t.error),
+    ];
+
+    let mut bar = el()
+        .size(width, height)
+        .radius(radius::FULL)
+        .fill(t.hairline)
+        .clip_rounded(radius::FULL);
+    for (start, end, color) in zones {
+        let segment = (end.min(filled) - start).max(0.0);
+        if segment > 0.0 {
+            bar = bar.child(el().size(segment, height).absolute(start, 0.0).fill(color));
+        }
+    }
+    if peak_hold > 0.001 {
+        let x = meter_fraction(peak_hold) * (width - 2.0);
+        bar = bar.child(el().size(2.0, height).absolute(x, 0.0).fill(t.text));
+    }
+    bar
 }
 
 /// Active recording / paused body (REC-06): compact header strip, scrolling vermilion
@@ -1360,14 +1623,15 @@ fn live_recording_body<S: Host>(t: &Theme, state: &State, take: &Take, cx: &Cx<S
                 .font(t.mono(42.0, 500.0))
                 .color(t.text),
         )
-        .child(compact_level_meter(t, state.level.peak));
+        .child(compact_level_meter::<S>(t, state));
 
     let controls = row()
         .items_center()
         .gap(space::LG)
         .child(pause_button::<S>(t, state.is_paused()))
         .child(record_button::<S>(t, state))
-        .child(marker_button::<S>(t, take.markers.len()));
+        .child(marker_button::<S>(t, take.markers.len()))
+        .child(retake_button::<S>(t));
 
     let mut body = col()
         .w_full()
@@ -1392,10 +1656,8 @@ fn live_recording_body<S: Host>(t: &Theme, state: &State, take: &Take, cx: &Cx<S
 }
 
 /// Compact input meter in the active-recording header strip.
-fn compact_level_meter(t: &Theme, peak: f32) -> El {
-    let track_w = 136.0;
-    let filled = track_w * meter_fraction(peak);
-    row()
+fn compact_level_meter<S: Host>(t: &Theme, state: &State) -> El {
+    let mut meter = row()
         .items_center()
         .gap(space::SM)
         .child(
@@ -1404,21 +1666,25 @@ fn compact_level_meter(t: &Theme, peak: f32) -> El {
                 .font(t.mono(11.0, 500.0))
                 .color(t.text_muted),
         )
+        .child(segmented_meter_bar(
+            t,
+            state.level.peak,
+            state.peak_hold,
+            136.0,
+            8.0,
+        ))
         .child(
-            el().size(track_w, 8.0)
-                .radius(radius::FULL)
-                .fill(t.hairline)
-                .clip_rounded(radius::FULL)
-                .child(el().size(filled, 8.0).radius(radius::FULL).fill(t.ready)),
-        )
-        .child(
-            text(format_level_db(peak))
+            text(format_level_db(state.level.peak))
                 .nowrap()
                 .w(56.0)
                 .align(Align::End)
                 .font(t.mono(12.0, 500.0))
                 .color(t.text_muted),
-        )
+        );
+    if state.clipped {
+        meter = meter.child(clip_badge::<S>(t));
+    }
+    meter
 }
 
 /// Pause / Resume (`P`) button beside the Stop square during an active take.
@@ -1457,6 +1723,38 @@ fn marker_button<S: Host>(t: &Theme, count: usize) -> El {
                 state.drop_marker();
             }
         })
+}
+
+/// The confirmed `Discard & retake` control beside Stop (Slice 8): it only opens the
+/// confirmation, so a press never deletes a take on its own.
+fn retake_button<S: Host>(t: &Theme) -> El {
+    row()
+        .key("record-retake")
+        .h(36.0)
+        .px(space::SM + 4.0)
+        .gap(space::XS + 2.0)
+        .center_y()
+        .radius(radius::SM)
+        .fill(t.error_tint)
+        .border(1.0, t.error.alpha(0.28))
+        .role("button")
+        .label("Discard & retake")
+        .help("Delete this take and start a fresh one")
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.text)
+        .hover_fill(t.error_tint)
+        .press_fill(t.error_tint)
+        .on_press(|s: &mut S| {
+            if let Some(state) = s.record_state_mut() {
+                state.retake_confirm_open = true;
+            }
+        })
+        .child(
+            text("↺ Discard & retake")
+                .nowrap()
+                .font(t.ui(13.0, 500.0))
+                .color(t.error),
+        )
 }
 
 /// Scrolling live waveform card (REC-06): shares the exact ruler and continuous 1-px solid
@@ -1790,6 +2088,21 @@ fn meter_fraction(peak: f32) -> f32 {
     peak.clamp(0.0, 1.0).sqrt()
 }
 
+/// The linear amplitude of `db` decibels relative to full scale.
+fn db_to_linear(db: f32) -> f32 {
+    10.0_f32.powf(db / 20.0)
+}
+
+/// Where the meter's green zone ends on the bar's curve (Slice 8: `−12 dB`).
+fn meter_green_end() -> f32 {
+    meter_fraction(db_to_linear(METER_GREEN_END_DB))
+}
+
+/// Where the meter's red zone starts on the bar's curve (Slice 8: `−3 dB`).
+fn meter_red_start() -> f32 {
+    meter_fraction(db_to_linear(METER_RED_START_DB))
+}
+
 /// Peak in dBFS, with the design's minus sign, or `-∞ dB` for silence.
 fn format_level_db(peak: f32) -> String {
     if !peak.is_finite() || peak <= 1e-6 {
@@ -1891,6 +2204,10 @@ mod tests {
             status: Status::Idle,
             notice: None,
             level: Level::default(),
+            peak_hold: 0.0,
+            peak_hold_until: 0.0,
+            clipped: false,
+            retake_confirm_open: false,
             input_lost_since: None,
             device_menu_open: false,
             input_devices: Vec::new(),
@@ -2247,6 +2564,147 @@ mod tests {
         assert_eq!(edit_state.markers().len(), 2);
         assert_eq!(edit_state.markers()[0].frame, 4_000);
         assert_eq!(edit_state.markers()[1].frame, 8_000);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A state with an open take writing a real WAV into `dir`, as `start` leaves it.
+    fn state_with_take(dir: &Path, sample_rate: u32) -> (State, PathBuf) {
+        let path = dir.join("take-0001.wav");
+        let mut writer = WavWriter::create(&path, sample_rate, 1, WavFormat::Pcm16).unwrap();
+        writer.write(&vec![0.9; 4_000]).unwrap();
+        let mut state = unrecorded();
+        state.take = Some(Take {
+            writer,
+            path: path.clone(),
+            name: "take-0001.wav".into(),
+            sample_rate,
+            live_peaks: LivePeaks::new(sample_rate),
+            pause_seams: Vec::new(),
+            markers: Vec::new(),
+        });
+        state.status = Status::Recording;
+        (state, path)
+    }
+
+    #[test]
+    fn meter_zones_split_at_minus_twelve_and_minus_three_db() {
+        let green_end = meter_green_end();
+        let red_start = meter_red_start();
+        assert!(
+            (green_end - 0.501).abs() < 0.002,
+            "the green zone ends at -12 dB, got {green_end}"
+        );
+        assert!(
+            (red_start - 0.841).abs() < 0.002,
+            "the red zone starts at -3 dB, got {red_start}"
+        );
+        assert!(green_end < red_start, "the three zones cannot overlap");
+    }
+
+    #[test]
+    fn clip_badge_clears_on_reset_and_trips_at_unity() {
+        let mut state = unrecorded();
+
+        state.level = Level {
+            peak: 0.99,
+            rms: 0.4,
+        };
+        state.update_meter(0.0);
+        assert!(!state.clipped, "a peak below full scale does not latch");
+        assert!(
+            (state.peak_hold - 0.99).abs() < 1e-6,
+            "the hold keeps the loudest read, got {}",
+            state.peak_hold
+        );
+
+        state.level = Level {
+            peak: 1.0,
+            rms: 0.5,
+        };
+        state.update_meter(1.0);
+        assert!(state.clipped, "unity trips the clip badge");
+        assert!((state.peak_hold - 1.0).abs() < 1e-6);
+
+        state.level = Level {
+            peak: 0.1,
+            rms: 0.05,
+        };
+        state.update_meter(1.0 + PEAK_HOLD_SECS + 0.1);
+        assert!(
+            state.peak_hold < 1.0,
+            "the hold decays once its 1.2 s window passes, got {}",
+            state.peak_hold
+        );
+
+        state.clear_clip();
+        assert!(!state.clipped, "the badge clears");
+        assert_eq!(state.peak_hold, 0.0, "and so does the peak hold");
+    }
+
+    #[test]
+    fn discard_and_retake_removes_partial_wav_and_resets_state() {
+        let dir = std::env::temp_dir().join(format!("aura-ui-rec-retake-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (mut state, path) = state_with_take(&dir, 8_000);
+        state.level = Level {
+            peak: 1.0,
+            rms: 0.5,
+        };
+        state.update_meter(0.0);
+        state.retake_confirm_open = true;
+        assert!(state.clipped, "the take latched a clip first");
+        assert!(path.exists(), "the partial WAV exists before the discard");
+
+        state.discard_and_retake();
+
+        assert!(!path.exists(), "the partial WAV is deleted");
+        assert!(state.take.is_none(), "the take is gone");
+        assert!(
+            matches!(state.status, Status::Idle),
+            "the screen returns to Idle"
+        );
+        assert!(
+            state.recorder.is_none(),
+            "with no input there is nothing to start"
+        );
+        assert!(!state.clipped, "the clip latch is cleared");
+        assert_eq!(state.peak_hold, 0.0, "and so is the peak hold");
+        assert!(!state.retake_confirm_open, "the confirmation is closed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escape_dismisses_the_retake_confirm_and_keeps_the_take() {
+        let dir =
+            std::env::temp_dir().join(format!("aura-ui-rec-retake-esc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (mut state, path) = state_with_take(&dir, 8_000);
+        state.retake_confirm_open = true;
+        let mut tx = Tx::default();
+        assert!(
+            on_key(
+                &mut state,
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: Default::default(),
+                },
+                &mut tx
+            ),
+            "Esc is the confirmation's"
+        );
+        assert!(!state.retake_confirm_open, "the confirmation closes");
+        assert!(state.take.is_some(), "the take is kept (D-04)");
+        assert!(path.exists(), "its file is still on disk");
+        assert!(
+            matches!(state.status, Status::Recording),
+            "recording continues"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -699,6 +699,20 @@ impl Recorder {
         self.shared.meter.read()
     }
 
+    /// Whether a captured block reached full scale since the last reset (Slice 8).
+    ///
+    /// The latch survives [`Recorder::level`] reads, so a single clipped sample
+    /// between two UI frames still surfaces; only [`Recorder::reset_clip`]
+    /// clears it.
+    pub fn is_clipped(&self) -> bool {
+        self.shared.meter.is_clipped()
+    }
+
+    /// Clear the clipping latch (Slice 8). The held peaks are untouched.
+    pub fn reset_clip(&self) {
+        self.shared.meter.reset_clip();
+    }
+
     /// Stop the input stream.
     ///
     /// The running flag clears before the pause is attempted, so a failed pause
