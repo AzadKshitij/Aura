@@ -48,6 +48,7 @@ mod leveler;
 mod loudness;
 mod noise;
 pub mod resample;
+mod silence;
 mod util;
 
 pub use deess::{DeEssSettings, de_ess};
@@ -58,6 +59,11 @@ pub use loudness::{
     normalize_loudness,
 };
 pub use noise::noise_removal;
+pub use silence::{
+    DEFAULT_KEEP_SILENCE_SECS, DEFAULT_MIN_SILENCE_SECS, DEFAULT_SILENCE_THRESHOLD_DB,
+    KEEP_SILENCE_MAX_SECS, KEEP_SILENCE_MIN_SECS, MIN_SILENCE_MAX_SECS, MIN_SILENCE_MIN_SECS,
+    SILENCE_THRESHOLD_MAX_DB, SILENCE_THRESHOLD_MIN_DB, SilenceSettings, find_removable_silences,
+};
 
 /// Default noise-removal amount from CLN-04.
 pub const DEFAULT_NOISE_REDUCTION_DB: f32 = -18.0;

@@ -55,6 +55,7 @@ pub enum Glyph {
     Check,
     Retry,
     ChevronDown,
+    Marker,
 }
 
 /// A piece of a glyph: an open polyline stroked with [`STROKE`], or a filled polygon.
@@ -411,6 +412,16 @@ pub fn drawing(glyph: Glyph) -> Drawing {
         Glyph::ChevronDown => Drawing::new()
             // A downward chevron for the menus that open in place.
             .stroke(vec![[2.9, 5.4], [8.0, 10.6], [13.1, 5.4]]),
+        Glyph::Marker => Drawing::new()
+            // A clean bookmark flag on a vertical pole.
+            .stroke(vec![[4.0, 2.5], [4.0, 13.5]])
+            .stroke(vec![
+                [4.0, 3.0],
+                [12.0, 3.0],
+                [10.2, 6.0],
+                [12.0, 9.0],
+                [4.0, 9.0],
+            ]),
     };
     art.centered()
 }
@@ -530,7 +541,7 @@ fn circular_arrow(gap: f32) -> Drawing {
 mod tests {
     use super::*;
 
-    const ALL: [Glyph; 31] = [
+    const ALL: [Glyph; 32] = [
         Glyph::Trim,
         Glyph::FadeIn,
         Glyph::FadeOut,
@@ -562,6 +573,7 @@ mod tests {
         Glyph::Check,
         Glyph::Retry,
         Glyph::ChevronDown,
+        Glyph::Marker,
     ];
 
     #[test]

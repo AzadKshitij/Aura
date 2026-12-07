@@ -157,25 +157,43 @@ pub struct ProjectInfo {
     pub frames: u64,
 }
 
-/// The in-memory project: source take, edit list, and undo/redo history.
+/// A named bookmark on the timeline, measured in frames of the current rendered take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Marker {
+    /// Position in frames of the rendered take.
+    pub frame: usize,
+    /// Human-readable label shown on the ruler (e.g. `"Marker 1"` or `"Retake here"`).
+    pub label: String,
+}
+
+/// Snapshot stored in the undo/redo stacks (edit list + markers; audio is never copied).
+#[derive(Debug, Clone)]
+struct Snapshot {
+    edits: Vec<Edit>,
+    markers: Vec<Marker>,
+}
+
+/// The in-memory project: source take, edit list, markers, and undo/redo history.
 ///
-/// Undo and redo store edit-list snapshots; audio is never copied into history.
+/// Undo and redo store edit-list + marker snapshots; audio is never copied into history.
 #[derive(Debug, Clone)]
 pub struct Project {
     source: Wav,
     origin: Option<PathBuf>,
     edits: Vec<Edit>,
-    undo: Vec<Vec<Edit>>,
-    redo: Vec<Vec<Edit>>,
+    markers: Vec<Marker>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
 }
 
 impl Project {
-    /// Create a project over `source`, with an empty edit list and history.
+    /// Create a project over `source`, with an empty edit list, markers and history.
     pub fn new(source: Wav) -> Self {
         Self {
             source,
             origin: None,
             edits: Vec::new(),
+            markers: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -195,6 +213,75 @@ impl Project {
     pub fn with_origin(mut self, origin: impl Into<PathBuf>) -> Self {
         self.origin = Some(origin.into());
         self
+    }
+
+    /// Install initial markers (e.g. dropped during recording) without recording undo history.
+    pub fn with_markers(mut self, mut markers: Vec<Marker>) -> Self {
+        markers.sort_by_key(|marker| marker.frame);
+        self.markers = markers;
+        self
+    }
+
+    /// Timeline markers sorted by frame position.
+    pub fn markers(&self) -> &[Marker] {
+        &self.markers
+    }
+
+    /// Current rendered length in frames without running DSP.
+    pub fn rendered_frames(&self) -> usize {
+        let mut frames = self.source.frames();
+        for edit in &self.edits {
+            if let Edit::Delete { range } = *edit {
+                frames -= clamp(range, frames).len();
+            }
+        }
+        frames
+    }
+
+    /// Add a marker at `frame` (clamped to the current rendered length), recording one undo step.
+    /// Returns the sorted index of the newly inserted marker.
+    pub fn add_marker(&mut self, frame: usize, label: impl Into<String>) -> usize {
+        let clamped = frame.min(self.rendered_frames());
+        let label = sanitize_marker_label(label.into(), self.markers.len() + 1);
+        self.record_undo();
+        let insert_at = self
+            .markers
+            .partition_point(|marker| marker.frame <= clamped);
+        self.markers.insert(
+            insert_at,
+            Marker {
+                frame: clamped,
+                label,
+            },
+        );
+        self.redo.clear();
+        insert_at
+    }
+
+    /// Rename the marker at `index`. Returns whether the label changed.
+    pub fn rename_marker(&mut self, index: usize, label: impl Into<String>) -> bool {
+        let Some(current) = self.markers.get(index) else {
+            return false;
+        };
+        let next = sanitize_marker_label(label.into(), index + 1);
+        if current.label == next {
+            return false;
+        }
+        self.record_undo();
+        self.markers[index].label = next;
+        self.redo.clear();
+        true
+    }
+
+    /// Remove the marker at `index`, recording one undo step. Returns whether one was removed.
+    pub fn remove_marker(&mut self, index: usize) -> bool {
+        if index >= self.markers.len() {
+            return false;
+        }
+        self.record_undo();
+        self.markers.remove(index);
+        self.redo.clear();
+        true
     }
 
     /// A cheap summary of the project's origin and take format.
@@ -231,12 +318,23 @@ impl Project {
     /// group, so a single [`Project::undo`] restores the list from before the first edit.
     ///
     /// An empty group is a no-op. The 100-state cap applies to snapshots, not edits, so a
-    /// group counts once no matter how many entries it appends.
+    /// group counts once no matter how many entries it appends. Ripple deletes shift
+    /// downstream markers left and drop markers inside removed regions.
     pub fn push_group(&mut self, edits: &[Edit]) {
         if edits.is_empty() {
             return;
         }
+        let mut frames = self.rendered_frames();
         self.record_undo();
+        for edit in edits {
+            if let Edit::Delete { range } = *edit {
+                let r = clamp(range, frames);
+                if !r.is_empty() {
+                    remap_markers_for_delete(&mut self.markers, r);
+                    frames -= r.len();
+                }
+            }
+        }
         self.edits.extend_from_slice(edits);
         self.redo.clear();
     }
@@ -320,7 +418,10 @@ impl Project {
         let Some(previous) = self.undo.pop() else {
             return false;
         };
-        let current = std::mem::replace(&mut self.edits, previous);
+        let current = Snapshot {
+            edits: std::mem::replace(&mut self.edits, previous.edits),
+            markers: std::mem::replace(&mut self.markers, previous.markers),
+        };
         self.redo.push(current);
         true
     }
@@ -330,7 +431,10 @@ impl Project {
         let Some(next) = self.redo.pop() else {
             return false;
         };
-        let current = std::mem::replace(&mut self.edits, next);
+        let current = Snapshot {
+            edits: std::mem::replace(&mut self.edits, next.edits),
+            markers: std::mem::replace(&mut self.markers, next.markers),
+        };
         self.undo.push(current);
         true
     }
@@ -381,13 +485,45 @@ impl Project {
         }
     }
 
-    /// Snapshot the current edit list for undo, honouring the 100-state cap.
+    /// Snapshot the current edit list and markers for undo, honouring the 100-state cap.
     fn record_undo(&mut self) {
         if self.undo.len() == UNDO_LIMIT {
             self.undo.remove(0);
         }
-        self.undo.push(self.edits.clone());
+        self.undo.push(Snapshot {
+            edits: self.edits.clone(),
+            markers: self.markers.clone(),
+        });
     }
+}
+
+/// Normalize a marker label: trim whitespace, cap at 60 chars, fall back to `"Marker N"`.
+fn sanitize_marker_label(raw: String, fallback_number: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        format!("Marker {fallback_number}")
+    } else {
+        trimmed.chars().take(60).collect()
+    }
+}
+
+/// Shift downstream markers left when `r` is ripple-deleted, dropping any markers strictly
+/// inside the removed span `(r.start, r.end)`.
+fn remap_markers_for_delete(markers: &mut Vec<Marker>, r: Range) {
+    let removed = r.len();
+    if removed == 0 {
+        return;
+    }
+    markers.retain_mut(|marker| {
+        if marker.frame <= r.start {
+            true
+        } else if marker.frame >= r.end {
+            marker.frame -= removed;
+            true
+        } else {
+            false
+        }
+    });
 }
 
 /// Run one cleanup pass over an already-rendered take, without re-applying the
@@ -1638,5 +1774,136 @@ mod tests {
             "the model pass leaves finite audio"
         );
         assert_ne!(out, source, "the embedded model changes the noise take");
+    }
+
+    #[test]
+    fn markers_sort_rename_remove_and_undo() {
+        let mut project = mono(&[0.0; 1000]);
+        let i_late = project.add_marker(800, "Outro");
+        assert_eq!(i_late, 0);
+        let i_early = project.add_marker(200, "  ");
+        assert_eq!(i_early, 0);
+        assert_eq!(project.markers().len(), 2);
+        assert_eq!(project.markers()[0].frame, 200);
+        assert_eq!(project.markers()[0].label, "Marker 2");
+        assert_eq!(project.markers()[1].frame, 800);
+        assert_eq!(project.markers()[1].label, "Outro");
+
+        assert!(project.rename_marker(0, "  Intro  "));
+        assert_eq!(project.markers()[0].label, "Intro");
+        assert!(
+            !project.rename_marker(0, "Intro"),
+            "no-op rename returns false"
+        );
+
+        assert!(project.remove_marker(1));
+        assert_eq!(project.markers().len(), 1);
+
+        // Undo remove -> restores Outro; undo rename -> restores Marker 2; undo add -> 1 marker.
+        assert!(project.undo());
+        assert_eq!(project.markers().len(), 2);
+        assert_eq!(project.markers()[1].label, "Outro");
+        assert!(project.undo());
+        assert_eq!(project.markers()[0].label, "Marker 2");
+        assert!(project.redo());
+        assert_eq!(project.markers()[0].label, "Intro");
+    }
+
+    #[test]
+    fn ripple_delete_remaps_markers_and_undo_restores_them() {
+        let mut project = mono(&[0.0; 1000]).with_markers(vec![
+            Marker {
+                frame: 100,
+                label: "Before".into(),
+            },
+            Marker {
+                frame: 200,
+                label: "AtStart".into(),
+            },
+            Marker {
+                frame: 300,
+                label: "Inside".into(),
+            },
+            Marker {
+                frame: 400,
+                label: "AtEnd".into(),
+            },
+            Marker {
+                frame: 700,
+                label: "After".into(),
+            },
+        ]);
+
+        // Delete [200, 400): removes 200 frames, drops "Inside", shifts "AtEnd" and "After" left by 200.
+        project.push(Edit::Delete {
+            range: Range::new(200, 400),
+        });
+        let frames_and_labels: Vec<(usize, &str)> = project
+            .markers()
+            .iter()
+            .map(|m| (m.frame, m.label.as_str()))
+            .collect();
+        assert_eq!(
+            frames_and_labels,
+            vec![
+                (100, "Before"),
+                (200, "AtStart"),
+                (200, "AtEnd"),
+                (500, "After"),
+            ]
+        );
+
+        // Undo restores all 5 original marker frames.
+        assert!(project.undo());
+        let restored: Vec<(usize, &str)> = project
+            .markers()
+            .iter()
+            .map(|m| (m.frame, m.label.as_str()))
+            .collect();
+        assert_eq!(
+            restored,
+            vec![
+                (100, "Before"),
+                (200, "AtStart"),
+                (300, "Inside"),
+                (400, "AtEnd"),
+                (700, "After"),
+            ]
+        );
+    }
+
+    #[test]
+    fn push_group_reverse_deletes_remap_markers_correctly() {
+        // Mirrors Truncate Silence: deletes are pushed in reverse order as one undo group.
+        let mut project = mono(&[0.0; 1000]).with_markers(vec![
+            Marker {
+                frame: 50,
+                label: "A".into(),
+            },
+            Marker {
+                frame: 400,
+                label: "B".into(),
+            },
+            Marker {
+                frame: 850,
+                label: "C".into(),
+            },
+        ]);
+        project.push_group(&[
+            Edit::Delete {
+                range: Range::new(600, 800), // removes 200 frames before C (850 -> 650)
+            },
+            Edit::Delete {
+                range: Range::new(100, 300), // removes 200 frames before B (400 -> 200) and C (650 -> 450)
+            },
+        ]);
+        let mapped: Vec<(usize, &str)> = project
+            .markers()
+            .iter()
+            .map(|m| (m.frame, m.label.as_str()))
+            .collect();
+        assert_eq!(mapped, vec![(50, "A"), (200, "B"), (450, "C")]);
+        assert!(project.undo());
+        assert_eq!(project.markers()[2].frame, 850);
     }
 }

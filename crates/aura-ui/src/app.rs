@@ -83,10 +83,11 @@ impl State {
     }
 
     /// Show the Edit screen over the take just saved: read and render it on an `Opening` worker so
-    /// the window never blocks (D-18).
-    fn open_edit(&mut self, path: &Path) {
-        self.screen = Screen::Opening(Box::new(edit::Opening::begin_take(
+    /// the window never blocks (D-18). Any markers dropped during recording come along.
+    fn open_edit(&mut self, path: &Path, markers: Vec<aura_doc::Marker>) {
+        self.screen = Screen::Opening(Box::new(edit::Opening::begin_take_with_markers(
             path,
+            markers,
             rune::is_headless(),
         )));
     }
@@ -456,12 +457,14 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// Move to Edit when the Record screen reports a finalized take.
 fn transition_if_saved(state: &mut State) -> bool {
-    let path = match &state.screen {
-        Screen::Record(record) => record.saved_take().map(Path::to_path_buf),
+    let saved = match &state.screen {
+        Screen::Record(record) => record
+            .saved_take()
+            .map(|path| (path.to_path_buf(), record.saved_take_markers())),
         Screen::Edit(_) | Screen::Opening(_) => None,
     };
-    if let Some(path) = path {
-        state.open_edit(&path);
+    if let Some((path, markers)) = saved {
+        state.open_edit(&path, markers);
         true
     } else {
         false

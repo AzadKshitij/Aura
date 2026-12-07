@@ -68,7 +68,7 @@ use aura_io::{IoError, read_wav};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{Edit, Project, Range};
+use crate::{Edit, Marker, Project, Range};
 
 /// Format id stored in every project file.
 pub const FORMAT_ID: &str = "aura.project";
@@ -185,6 +185,8 @@ struct ProjectFile {
     channels: u16,
     frames: u64,
     edits: Vec<EditRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    markers: Vec<MarkerRecord>,
 }
 
 /// Top-level shape read by [`Project::load`].
@@ -204,6 +206,15 @@ struct ProjectFileRaw {
     channels: u16,
     frames: u64,
     edits: Vec<serde_json::Value>,
+    #[serde(default)]
+    markers: Vec<MarkerRecord>,
+}
+
+/// Serialized form of one [`Marker`].
+#[derive(Serialize, Deserialize)]
+struct MarkerRecord {
+    frame: usize,
+    label: String,
 }
 
 /// Serialized form of one [`Edit`].
@@ -508,6 +519,14 @@ impl Project {
             channels: self.source.channels,
             frames: self.source.frames() as u64,
             edits,
+            markers: self
+                .markers
+                .iter()
+                .map(|marker| MarkerRecord {
+                    frame: marker.frame,
+                    label: marker.label.clone(),
+                })
+                .collect(),
         };
         let json = serde_json::to_vec_pretty(&file).map_err(|err| ProjectError::Schema {
             message: err.to_string(),
@@ -580,11 +599,22 @@ impl Project {
             edits.push(edit);
         }
 
+        let mut markers: Vec<Marker> = raw
+            .markers
+            .into_iter()
+            .map(|record| Marker {
+                frame: record.frame,
+                label: record.label,
+            })
+            .collect();
+        markers.sort_by_key(|marker| marker.frame);
+
         Ok((
             Project {
                 source: wav,
                 origin: raw.origin.map(PathBuf::from),
                 edits,
+                markers,
                 undo: Vec::new(),
                 redo: Vec::new(),
             },
@@ -1369,5 +1399,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_origin(&plain).unwrap(), None);
+    }
+
+    #[test]
+    fn markers_round_trip_and_old_files_default_to_empty() {
+        let dir = TempDir::new("markers-round-trip");
+        let wav_path = dir.file("take.wav");
+        let wav = Wav {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.1; 1024],
+        };
+        write_wav(&wav_path, &wav, WavFormat::Pcm16).unwrap();
+
+        let mut project = Project::new(wav);
+        project.add_marker(500, "Retake here");
+        project.add_marker(100, "Intro");
+        let aura_path = dir.file("take.aura");
+        project.save(&aura_path, &wav_path).unwrap();
+
+        let (loaded, _) = Project::load(&aura_path).unwrap();
+        assert_eq!(loaded.markers().len(), 2);
+        assert_eq!(loaded.markers()[0].frame, 100);
+        assert_eq!(loaded.markers()[0].label, "Intro");
+        assert_eq!(loaded.markers()[1].frame, 500);
+        assert_eq!(loaded.markers()[1].label, "Retake here");
+
+        // An older .aura file without a `markers` key still loads with an empty marker list.
+        let legacy = dir.file("legacy.aura");
+        fs::write(
+            &legacy,
+            br#"{
+                "format": "aura.project",
+                "version": 1,
+                "source": "take.wav",
+                "sample_rate": 48000,
+                "channels": 1,
+                "frames": 1024,
+                "edits": []
+            }"#,
+        )
+        .unwrap();
+        let (legacy_loaded, _) = Project::load(&legacy).unwrap();
+        assert!(legacy_loaded.markers().is_empty());
     }
 }

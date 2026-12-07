@@ -1,4 +1,4 @@
----
+    ---
 title: Aura — next-wave feature plan (Slices 1–5)
 status: accepted plan
 related: 01-product.md, 03-interaction-spec.md, 04-engineering.md, 05-decisions.md

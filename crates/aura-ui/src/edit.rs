@@ -27,10 +27,13 @@ use aura_ai::config::BackendSelection;
 use aura_ai::download::DownloadError;
 use aura_ai::models::ModelDownload;
 use aura_audio::{Output, Player};
-use aura_doc::{Edit, Project, Range};
+use aura_doc::{Edit, Marker, Project, Range};
 use aura_dsp::{
     CleanupSettings, DEFAULT_LEVELER_AMOUNT, DeEssSettings, DeHumSettings, HumTarget,
-    LevelerSettings, LoudnessMeasurement, LoudnessTarget, measure_loudness, normalize_loudness,
+    KEEP_SILENCE_MAX_SECS, KEEP_SILENCE_MIN_SECS, LevelerSettings, LoudnessMeasurement,
+    LoudnessTarget, MIN_SILENCE_MAX_SECS, MIN_SILENCE_MIN_SECS, SILENCE_THRESHOLD_MAX_DB,
+    SILENCE_THRESHOLD_MIN_DB, SilenceSettings, find_removable_silences, measure_loudness,
+    normalize_loudness,
 };
 use aura_io::{ExportFormat, ExportReport, Wav, WavFormat, export, read_wav};
 use aura_wave::{Peaks, Timeline, snap_zero_crossing_interleaved};
@@ -154,6 +157,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
         rows: &[
             ("Space", "Record / stop"),
             ("P", "Pause / resume recording"),
+            ("B", "Drop marker"),
             ("R", "New recording"),
         ],
     },
@@ -164,6 +168,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ("T / F / N / C", "Trim, fade, normalize, cleanup"),
             ("Shift+F", "Fade out"),
             ("Delete / Backspace", "Ripple delete / silence"),
+            ("B", "Drop marker at playhead"),
             ("Ctrl+E", "Export audio"),
             ("+ / - / 0 / Shift+Z", "Zoom in / out / fit / to selection"),
             ("?", "Keyboard shortcuts"),
@@ -184,6 +189,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ("Home / End", "Start / end (clears selection)"),
             ("← / →", "Nudge 10 ms"),
             ("Shift+← / Shift+→", "Nudge 1 s"),
+            ("[ / ]", "Previous / next marker"),
             ("M", "Mute monitor"),
         ],
     },
@@ -272,6 +278,20 @@ pub struct State {
     snap_indicator_until: Option<f64>,
     /// Whether the Fade button's small menu is open (EDT-13).
     fade_menu: bool,
+    /// Whether the Silence button's popover is open (Silence selection + Truncate silence).
+    silence_menu: bool,
+    /// Whether the Truncate silence controls inside the Silence popover are expanded.
+    truncate_expanded: bool,
+    /// Pending Truncate silence detector parameters.
+    silence_settings: SilenceSettings,
+    /// Removable pause frame ranges cached for the Truncate silence preview bands & readout.
+    silence_preview_ranges: Vec<std::ops::Range<usize>>,
+    /// Index of the marker currently being renamed/deleted in its ruler popover, if any.
+    editing_marker: Option<usize>,
+    /// Label editor for `editing_marker`.
+    marker_label_edit: TextEdit,
+    /// Deferred focus flag so opening the marker popover focuses its label input on next poll.
+    marker_focus_pending: bool,
     /// Set by `R`: the shell leaves Edit for a fresh Record screen (EDT-23).
     leave: bool,
     /// Bumped after every audio change so the waveform and ruler memos rebuild.
@@ -1109,7 +1129,17 @@ impl Opening {
     /// Open `path` as a take in place, reading its adjacent `.aura` when there is one. A read
     /// failure is an inline Edit error, never a shell error (the `--open` take behaviour).
     pub fn begin_take(path: &Path, silent: bool) -> Self {
-        Self::start(path.to_path_buf(), FailKind::Take, silent)
+        Self::begin_take_with_markers(path, Vec::new(), silent)
+    }
+
+    /// Open `path` as a take in place, installing any markers dropped during recording when no
+    /// `.aura` project exists yet.
+    pub fn begin_take_with_markers(
+        path: &Path,
+        markers: Vec<aura_doc::Marker>,
+        silent: bool,
+    ) -> Self {
+        Self::start_with_markers(path.to_path_buf(), FailKind::Take, markers, silent)
     }
 
     /// Open an explicit `.aura` project. A load failure is the `Err` the shell shows on Record.
@@ -1118,10 +1148,19 @@ impl Opening {
     }
 
     fn start(path: PathBuf, fail: FailKind, silent: bool) -> Self {
+        Self::start_with_markers(path, fail, Vec::new(), silent)
+    }
+
+    fn start_with_markers(
+        path: PathBuf,
+        fail: FailKind,
+        markers: Vec<aura_doc::Marker>,
+        silent: bool,
+    ) -> Self {
         let name = display_name(&path);
         let project = matches!(fail, FailKind::Open).then(|| path.clone());
         let cancel = Arc::new(AtomicBool::new(false));
-        let shared = spawn_opening(path.clone(), project, silent, Arc::clone(&cancel));
+        let shared = spawn_opening(path.clone(), project, markers, silent, Arc::clone(&cancel));
         Self {
             path,
             name,
@@ -1312,6 +1351,13 @@ impl State {
             drag_max_travel: 0.0,
             snap_indicator_until: None,
             fade_menu: false,
+            silence_menu: false,
+            truncate_expanded: false,
+            silence_settings: SilenceSettings::default(),
+            silence_preview_ranges: Vec::new(),
+            editing_marker: None,
+            marker_label_edit: TextEdit::new(String::new()),
+            marker_focus_pending: false,
             leave: false,
             take_version: 0,
             edit_version: 0,
@@ -1935,6 +1981,15 @@ impl State {
             }
         }
         self.last_poll = None;
+        if self
+            .editing_marker
+            .is_some_and(|index| index >= self.markers().len())
+        {
+            self.editing_marker = None;
+        }
+        if self.silence_menu && self.truncate_expanded {
+            self.recompute_silence_preview();
+        }
     }
 
     /// Settle selection, zoom, playhead and the gain readout after an edit refresh lands (D-18).
@@ -2568,6 +2623,8 @@ impl State {
         self.cleanup_open = true;
         self.cleanup_applying = false;
         self.fade_menu = false;
+        self.silence_menu = false;
+        self.editing_marker = None;
         self.cleanup_error = None;
         self.preview_failed = None;
         self.menu_open = false;
@@ -2830,6 +2887,8 @@ impl State {
         }
         self.menu_open = false;
         self.fade_menu = false;
+        self.silence_menu = false;
+        self.editing_marker = None;
         self.cleanup_open = false;
         self.cleanup_applying = false;
         self.export_open = true;
@@ -3064,6 +3123,242 @@ impl State {
         self.toast = None;
         self.after_history_change();
         true
+    }
+
+    /// Toggle the `Silence` toolbar popover. Without a selection, expand `Truncate silence…`
+    /// straight away so the sliders and preview bands are one click deep.
+    pub fn toggle_silence_menu(&mut self) {
+        if !self.has_take() {
+            return;
+        }
+        if self.silence_menu {
+            self.close_silence_menu();
+        } else {
+            self.fade_menu = false;
+            self.menu_open = false;
+            self.editing_marker = None;
+            self.silence_menu = true;
+            self.truncate_expanded = self.selection.is_none();
+            if self.truncate_expanded {
+                self.recompute_silence_preview();
+            }
+        }
+    }
+
+    /// Close the `Silence` popover and clear its dashed waveform preview.
+    pub fn close_silence_menu(&mut self) {
+        self.silence_menu = false;
+        self.truncate_expanded = false;
+        self.silence_preview_ranges.clear();
+    }
+
+    /// Expand the `Truncate silence…` controls inside the Silence popover and scan pauses.
+    pub fn expand_truncate_silence(&mut self) {
+        if !self.has_take() {
+            return;
+        }
+        self.fade_menu = false;
+        self.menu_open = false;
+        self.editing_marker = None;
+        self.silence_menu = true;
+        self.truncate_expanded = true;
+        self.recompute_silence_preview();
+    }
+
+    /// Update Truncate silence parameters and refresh the live preview bands.
+    pub fn update_silence_settings(&mut self, settings: SilenceSettings) {
+        self.silence_settings = settings;
+        self.recompute_silence_preview();
+    }
+
+    /// Scan the currently rendered take for removable pauses under `self.silence_settings`.
+    fn recompute_silence_preview(&mut self) {
+        let Ok(loaded) = &self.loaded else {
+            self.silence_preview_ranges.clear();
+            return;
+        };
+        let wav = &loaded.rendered;
+        let channels = usize::from(wav.channels.max(1));
+        let ranges = if channels == 1 {
+            find_removable_silences(&wav.samples, wav.sample_rate, self.silence_settings)
+        } else {
+            let frames = wav.frames();
+            let mut mono = Vec::with_capacity(frames);
+            let scale = 1.0 / channels as f32;
+            for frame in 0..frames {
+                let mut sum = 0.0_f32;
+                for ch in 0..channels {
+                    sum += wav.samples[frame * channels + ch];
+                }
+                mono.push(sum * scale);
+            }
+            find_removable_silences(&mono, wav.sample_rate, self.silence_settings)
+        };
+        self.silence_preview_ranges = ranges;
+    }
+
+    /// Removable pause frame ranges currently previewed on the waveform.
+    pub fn silence_preview_ranges(&self) -> &[std::ops::Range<usize>] {
+        &self.silence_preview_ranges
+    }
+
+    /// Commit every detected removable pause as reverse-ordered `Edit::Delete` entries in a
+    /// single undo step via `Project::push_group`, returning the Undo toast copy.
+    pub fn apply_truncate_silence(&mut self) -> Option<String> {
+        if !self.has_take() {
+            return None;
+        }
+        self.recompute_silence_preview();
+        let ranges = std::mem::take(&mut self.silence_preview_ranges);
+        self.close_silence_menu();
+        if ranges.is_empty() {
+            return None;
+        }
+        let count = ranges.len();
+        let removed_frames: usize = ranges.iter().map(|r| r.len()).sum();
+        let saved_secs = removed_frames as f64 / f64::from(self.sample_rate.max(1));
+        let edits: Vec<Edit> = ranges
+            .into_iter()
+            .rev()
+            .map(|r| Edit::Delete {
+                range: Range::new(r.start, r.end),
+            })
+            .collect();
+        self.commit(edits, CLEAR_SELECTION);
+        let noun = if count == 1 { "pause" } else { "pauses" };
+        Some(format!(
+            "Shortened {count} {noun} (\u{2212}{saved_secs:.1} s)"
+        ))
+    }
+
+    /// Timeline markers sorted by frame position.
+    pub fn markers(&self) -> &[Marker] {
+        match &self.loaded {
+            Ok(loaded) => loaded.project.markers(),
+            Err(_) => &[],
+        }
+    }
+
+    /// Drop a marker at the current playhead (`B` or toolbar `Marker`). Does not require a
+    /// waveform re-render; bumps `edit_version` so autosave persists it to `.aura`.
+    pub fn drop_marker(&mut self) -> Option<usize> {
+        let frame = self.position_frames();
+        let Ok(loaded) = &mut self.loaded else {
+            return None;
+        };
+        let index = loaded.project.add_marker(frame, "");
+        self.edit_version = self.edit_version.wrapping_add(1);
+        Some(index)
+    }
+
+    /// Seek to marker `index` and open its inline rename/delete popover on the ruler.
+    pub fn open_marker_editor(&mut self, index: usize) {
+        let Some((frame, label)) = self
+            .markers()
+            .get(index)
+            .map(|marker| (marker.frame, marker.label.clone()))
+        else {
+            return;
+        };
+        self.seek_frames(frame);
+        self.fade_menu = false;
+        self.silence_menu = false;
+        self.menu_open = false;
+        self.editing_marker = Some(index);
+        let mut edit = TextEdit::new(label);
+        edit.set_selection(0, edit.text.len());
+        self.marker_label_edit = edit;
+        self.marker_focus_pending = true;
+    }
+
+    /// Close the marker rename/delete popover without changing the label.
+    pub fn close_marker_editor(&mut self) {
+        self.editing_marker = None;
+        self.marker_focus_pending = false;
+        self.marker_label_edit.focused = false;
+    }
+
+    /// Save the edited label for the currently open marker popover.
+    pub fn commit_marker_rename(&mut self) -> bool {
+        let Some(index) = self.editing_marker else {
+            return false;
+        };
+        let next = self.marker_label_edit.text.clone();
+        self.close_marker_editor();
+        let Ok(loaded) = &mut self.loaded else {
+            return false;
+        };
+        if loaded.project.rename_marker(index, next) {
+            self.edit_version = self.edit_version.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Delete the marker currently open in the marker popover.
+    pub fn delete_editing_marker(&mut self) -> bool {
+        let Some(index) = self.editing_marker else {
+            return false;
+        };
+        self.close_marker_editor();
+        let Ok(loaded) = &mut self.loaded else {
+            return false;
+        };
+        if loaded.project.remove_marker(index) {
+            self.edit_version = self.edit_version.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Jump playhead to the next (`forward == true`, `]`) or previous (`[`) marker.
+    pub fn jump_marker(&mut self, forward: bool) -> bool {
+        let pos = self.position_frames();
+        let playing = self.is_playing();
+        let sr = self.sample_rate.max(1) as usize;
+        let target = {
+            let markers = self.markers();
+            if markers.is_empty() {
+                return false;
+            }
+            if forward {
+                markers
+                    .iter()
+                    .find(|marker| marker.frame > pos)
+                    .map(|m| m.frame)
+            } else {
+                // While playing, step past a marker we just crossed within 250 ms.
+                let back_tol = if playing { sr / 4 } else { 0 };
+                markers
+                    .iter()
+                    .rfind(|marker| marker.frame.saturating_add(back_tol) < pos)
+                    .map(|m| m.frame)
+            }
+        };
+        if let Some(frame) = target {
+            self.seek_frames(frame);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `(1-based index of the active marker at or before playhead, total markers)` for the
+    /// transport bar's `‹ ⚑ i / N ›` indicator.
+    pub fn current_marker_position(&self) -> (Option<usize>, usize) {
+        let markers = self.markers();
+        let total = markers.len();
+        if total == 0 {
+            return (None, 0);
+        }
+        let pos = self.position_frames();
+        let active = markers
+            .iter()
+            .rposition(|marker| marker.frame <= pos)
+            .map(|i| i + 1);
+        (active, total)
     }
 
     /// Settle view state after undo/redo. Selection and playhead survive, clamped to the take
@@ -3414,6 +3709,11 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         state.export_name.focused = true;
         changed = true;
     }
+    if state.marker_focus_pending && state.editing_marker.is_some() {
+        state.marker_focus_pending = false;
+        state.marker_label_edit.focused = true;
+        changed = true;
+    }
     if state.export_is_running() {
         if state.finish_export() {
             changed = true;
@@ -3500,6 +3800,21 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         if matches!(event.key, Key::Enter) && bare {
             if !tx.key_repeat() {
                 state.request_export_start(tx);
+            }
+            return true;
+        }
+        return !tx.text_focused();
+    }
+    if state.editing_marker.is_some() {
+        if matches!(event.key, Key::Escape) && bare {
+            if !tx.key_repeat() {
+                state.close_marker_editor();
+            }
+            return true;
+        }
+        if matches!(event.key, Key::Enter) && bare {
+            if !tx.key_repeat() {
+                state.commit_marker_rename();
             }
             return true;
         }
@@ -3652,6 +3967,24 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
             true
         }
+        Key::Text(typed) if typed.eq_ignore_ascii_case("b") && no_command => {
+            if !tx.key_repeat() {
+                state.drop_marker();
+            }
+            true
+        }
+        Key::Text(typed) if typed == "[" && no_command => {
+            if !tx.key_repeat() {
+                state.jump_marker(false);
+            }
+            true
+        }
+        Key::Text(typed) if typed == "]" && no_command => {
+            if !tx.key_repeat() {
+                state.jump_marker(true);
+            }
+            true
+        }
         Key::Text(typed) if typed == "?" && no_command => {
             if !tx.key_repeat() {
                 state.open_shortcuts();
@@ -3686,6 +4019,8 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             if !tx.key_repeat() {
                 if state.fade_menu {
                     state.fade_menu = false;
+                } else if state.silence_menu {
+                    state.close_silence_menu();
                 } else if state.menu_open {
                     state.menu_open = false;
                 } else {
@@ -3746,6 +4081,16 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
         root = root
             .child(fade_scrim::<S>(&theme))
             .child(fade_popover::<S>(state, &theme));
+    }
+    if state.silence_menu {
+        root = root
+            .child(silence_scrim::<S>(&theme))
+            .child(silence_popover::<S>(state, &theme));
+    }
+    if let Some(index) = state.editing_marker {
+        root = root
+            .child(marker_scrim::<S>(&theme))
+            .child(marker_popover::<S>(state, &theme, index));
     }
     if state.menu_open {
         root = root
@@ -3964,6 +4309,70 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
     }
 
     lane = lane.child(wave);
+
+    // Truncate Silence dashed preview bands while its controls are open.
+    if state.silence_menu && state.truncate_expanded && !state.silence_preview_ranges.is_empty() {
+        let rate = f64::from(state.sample_rate.max(1));
+        let mut preview = Shape::new();
+        for range in &state.silence_preview_ranges {
+            let start = range.start as f64 / rate;
+            let end = range.end as f64 / rate;
+            if end < view.start_secs || start > view.end_secs {
+                continue;
+            }
+            let x0 = view.time_to_x(start, width).clamp(0.0, width);
+            let x1 = view.time_to_x(end, width).clamp(0.0, width);
+            if x1 > x0 {
+                preview = preview.rect([x0, 0.0, x1 - x0, height], t.warning_tint);
+                // Vertical dashed edges at x0 and x1.
+                let mut y = 2.0_f32;
+                while y < height {
+                    let dash_h = 5.0_f32.min(height - y);
+                    preview = preview.rect([x0, y, 1.0, dash_h], t.warning.alpha(0.85));
+                    preview =
+                        preview.rect([(x1 - 1.0).max(x0), y, 1.0, dash_h], t.warning.alpha(0.85));
+                    y += 9.0;
+                }
+            }
+        }
+        lane = lane.child(
+            canvas(preview)
+                .key("silence-preview")
+                .w_full()
+                .h_full()
+                .absolute(0.0, 0.0)
+                .inert(),
+        );
+    }
+
+    // Subtle vertical hairlines for timeline markers across the waveform.
+    let markers = state.markers();
+    if !markers.is_empty() {
+        let rate = f64::from(state.sample_rate.max(1));
+        for (index, marker) in markers.iter().enumerate() {
+            let secs = marker.frame as f64 / rate;
+            if secs < view.start_secs || secs > view.end_secs {
+                continue;
+            }
+            let x = view
+                .time_to_x(secs, width)
+                .clamp(0.0, (width - 1.0).max(0.0));
+            let active = state.editing_marker == Some(index);
+            lane = lane.child(
+                el().key(format!("marker-line-{index}"))
+                    .w(1.0)
+                    .h_full()
+                    .absolute(x, 0.0)
+                    .fill(if active {
+                        t.signal.alpha(0.85)
+                    } else {
+                        t.warning.alpha(0.55)
+                    })
+                    .inert(),
+            );
+        }
+    }
+
     for (key, x) in selection_edges {
         lane = lane.child(
             el().key(key)
@@ -4068,15 +4477,58 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
         body = body.child(autosave_error_row::<S>(t, message));
     }
 
+    let ruler_row = ruler_with_markers::<S>(state, t, ruler, view, width);
+
     body.child(
         col()
             .w_full()
             .grow(1.0)
             .px(space::LG)
-            .child(ruler)
+            .child(ruler_row)
             .child(lane),
     )
     .child(transport_bar::<S>(state, t))
+}
+
+/// Layer clickable marker pins on top of the memoized ruler strip.
+fn ruler_with_markers<S: Host>(state: &State, t: &Theme, ruler: El, view: View, width: f32) -> El {
+    let markers = state.markers();
+    if markers.is_empty() {
+        return ruler;
+    }
+    let rate = f64::from(state.sample_rate.max(1));
+    let mut rail = el().w_full().h(RULER_HEIGHT).child(ruler);
+    for (index, marker) in markers.iter().enumerate() {
+        let secs = marker.frame as f64 / rate;
+        if secs < view.start_secs || secs > view.end_secs {
+            continue;
+        }
+        let x = view
+            .time_to_x(secs, width)
+            .clamp(0.0, (width - 14.0).max(0.0));
+        let active = state.editing_marker == Some(index);
+        let pin_color = if active { t.signal } else { t.warning };
+        let flag = Shape::new()
+            .rect([0.0, 2.0, 1.5, 16.0], pin_color)
+            .fill(vec![[1.5, 2.0], [11.5, 6.0], [1.5, 10.0]], pin_color);
+        let pin = el()
+            .key(format!("marker-pin-{index}"))
+            .size(16.0, RULER_HEIGHT)
+            .absolute(x, 0.0)
+            .cursor(Cursor::Pointer)
+            .role("button")
+            .label(format!("Marker: {}", marker.label))
+            .help(format!("{} — click to rename or delete", marker.label))
+            .child(canvas(flag).size(14.0, 18.0).absolute(0.0, 4.0))
+            .on_press_tx(move |s: &mut S, tx| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.open_marker_editor(index);
+                    tx.wake_after(Duration::from_millis(16));
+                }
+            });
+        rail = rail.child(pin);
+    }
+    rail
 }
 
 /// The toolbar's primary action: always `Export audio →`, at the bar's 32 pt control height. It
@@ -4190,6 +4642,7 @@ pub enum ToolbarItem {
     Normalize,
     Delete,
     Silence,
+    Marker,
     Divider,
     Readout,
     Spacer,
@@ -4204,6 +4657,7 @@ pub fn toolbar_items(state: &State) -> Vec<ToolbarItem> {
         ToolbarItem::Normalize,
         ToolbarItem::Delete,
         ToolbarItem::Silence,
+        ToolbarItem::Marker,
         ToolbarItem::Divider,
     ];
     if state.selection_readout().is_some() {
@@ -4307,13 +4761,8 @@ fn toolbar<S: Host>(state: &State, t: &Theme, width: f32) -> El {
                 Glyph::Delete,
                 "toolbar-delete",
             )),
-            ToolbarItem::Silence => bar.child(toolbar_action::<S>(
-                t,
-                state,
-                EditAction::Silence,
-                Glyph::Silence,
-                "toolbar-silence",
-            )),
+            ToolbarItem::Silence => bar.child(silence_button::<S>(state, t)),
+            ToolbarItem::Marker => bar.child(marker_button::<S>(state, t)),
             ToolbarItem::Divider => {
                 bar.child(el().key("toolbar-divider").w(1.0).h(20.0).fill(t.hairline))
             }
@@ -4379,11 +4828,335 @@ fn fade_button<S: Host>(state: &State, t: &Theme) -> El {
         button = button.on_press(|s: &mut S| {
             if let Some(state) = s.edit_state_mut() {
                 state.fade_menu = !state.fade_menu;
+                state.close_silence_menu();
+                state.close_marker_editor();
                 state.menu_open = false;
             }
         });
     }
     button
+}
+
+/// The `Silence` toolbar button: opens a popover offering `Silence selection` (`Backspace`) and
+/// `Truncate silence…` (automatic dead-air shortening with live preview).
+fn silence_button<S: Host>(state: &State, t: &Theme) -> El {
+    let enabled = state.has_take();
+    let mut button = button_toolbar(t, Glyph::Silence, "Silence", !enabled)
+        .key("toolbar-silence")
+        .help("Silence selection or truncate long pauses")
+        .help_keys(["Backspace"]);
+    if enabled {
+        button = button.on_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.toggle_silence_menu();
+            }
+        });
+    }
+    button
+}
+
+/// The `Marker` toolbar button (`B`): drops a bookmark at the current playhead.
+fn marker_button<S: Host>(state: &State, t: &Theme) -> El {
+    let enabled = state.has_take();
+    let mut button = button_toolbar(t, Glyph::Marker, "Marker", !enabled)
+        .key("toolbar-marker")
+        .help("Drop marker at playhead")
+        .help_keys(["B"]);
+    if enabled {
+        button = button.on_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.drop_marker();
+            }
+        });
+    }
+    button
+}
+
+/// The Silence button's popover: `Silence selection` + `Truncate silence…` controls & preview.
+fn silence_popover<S: Host>(state: &State, t: &Theme) -> El {
+    let mut list = col().w_full().gap(space::XS);
+    list = list.child(menu_row::<S>(
+        t,
+        Glyph::Silence,
+        "Silence selection",
+        "silence-selection",
+        state.action_enabled(EditAction::Silence),
+        |s, tx| {
+            if let Some(state) = s.edit_state_mut() {
+                state.close_silence_menu();
+                run_action(state, EditAction::Silence, tx);
+            }
+        },
+    ));
+
+    if !state.truncate_expanded {
+        list = list.child(menu_row::<S>(
+            t,
+            Glyph::Trim,
+            "Truncate silence…",
+            "truncate-silence-expand",
+            state.has_take(),
+            |s, _| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.expand_truncate_silence();
+                }
+            },
+        ));
+        return popover(t, list).w(212.0).anchored(
+            "toolbar-silence",
+            Side::Bottom,
+            Align::Start,
+            6.0,
+        );
+    }
+
+    let settings = state.silence_settings;
+    let threshold_text = format!("\u{2212}{:.0} dB", settings.threshold_db.abs());
+    let min_pause_text = format!("{:.2} s", settings.min_silence_secs);
+    let keep_text = format!("{:.2} s", settings.keep_secs);
+
+    let count = state.silence_preview_ranges.len();
+    let saved_frames: usize = state.silence_preview_ranges.iter().map(|r| r.len()).sum();
+    let saved_secs = saved_frames as f64 / f64::from(state.sample_rate.max(1));
+    let summary = if count == 0 {
+        "No pauses longer than minimum".to_owned()
+    } else {
+        let noun = if count == 1 { "pause" } else { "pauses" };
+        format!("Found {count} {noun} · saves {saved_secs:.1} s")
+    };
+
+    let controls = col()
+        .w_full()
+        .px(space::SM)
+        .py(space::XS)
+        .gap(space::SM)
+        .child(
+            text("Truncate silence")
+                .nowrap()
+                .font(t.ui(13.0, 600.0))
+                .color(t.text),
+        )
+        .child(control_label(t, "Threshold"))
+        .child(slider(
+            t,
+            settings.threshold_db,
+            SliderSpec {
+                min: SILENCE_THRESHOLD_MIN_DB,
+                max: SILENCE_THRESHOLD_MAX_DB,
+                step: 1.0,
+                display: &threshold_text,
+                label: "Silence threshold",
+                disabled: false,
+            },
+            |s: &mut S, value| {
+                if let Some(state) = s.edit_state_mut() {
+                    let mut next = state.silence_settings;
+                    next.threshold_db = value.round();
+                    state.update_silence_settings(next);
+                }
+            },
+        ))
+        .child(control_label(t, "Pauses longer than"))
+        .child(slider(
+            t,
+            settings.min_silence_secs,
+            SliderSpec {
+                min: MIN_SILENCE_MIN_SECS,
+                max: MIN_SILENCE_MAX_SECS,
+                step: 0.05,
+                display: &min_pause_text,
+                label: "Minimum pause length",
+                disabled: false,
+            },
+            |s: &mut S, value| {
+                if let Some(state) = s.edit_state_mut() {
+                    let mut next = state.silence_settings;
+                    next.min_silence_secs = (value * 20.0).round() / 20.0;
+                    state.update_silence_settings(next);
+                }
+            },
+        ))
+        .child(control_label(t, "Shorten pauses to"))
+        .child(slider(
+            t,
+            settings.keep_secs,
+            SliderSpec {
+                min: KEEP_SILENCE_MIN_SECS,
+                max: KEEP_SILENCE_MAX_SECS,
+                step: 0.05,
+                display: &keep_text,
+                label: "Keep pause length",
+                disabled: false,
+            },
+            |s: &mut S, value| {
+                if let Some(state) = s.edit_state_mut() {
+                    let mut next = state.silence_settings;
+                    next.keep_secs = (value * 20.0).round() / 20.0;
+                    state.update_silence_settings(next);
+                }
+            },
+        ))
+        .child(
+            text(summary)
+                .nowrap()
+                .font(t.mono(12.0, 500.0))
+                .color(if count > 0 { t.text } else { t.text_muted }),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(space::SM)
+                .child(button_secondary(t, "Cancel", false).on_press(|s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.close_silence_menu();
+                    }
+                }))
+                .child({
+                    let mut apply = button_primary(t, "Shorten pauses", count == 0)
+                        .key("truncate-silence-apply");
+                    if count > 0 {
+                        apply = apply.on_press_tx(|s: &mut S, tx| {
+                            if let Some(state) = s.edit_state_mut()
+                                && let Some(message) = state.apply_truncate_silence()
+                            {
+                                state.show_toast(message, tx.clock() + TOAST_SECS);
+                                tx.wake_after(Duration::from_secs(6));
+                                tx.wake_after(RENDER_POLL_INTERVAL);
+                            }
+                        });
+                    }
+                    apply
+                }),
+        );
+
+    list = list.child(menu_divider(t)).child(controls);
+    popover(t, list)
+        .w(300.0)
+        .anchored("toolbar-silence", Side::Bottom, Align::Start, 6.0)
+}
+
+/// Transparent cover that closes the Silence popover on a click anywhere else.
+fn silence_scrim<S: Host>(t: &Theme) -> El {
+    el().absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(t.canvas.alpha(0.0))
+        .on_background_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.close_silence_menu();
+            }
+        })
+}
+
+/// Inline rename/delete popover anchored beneath a clicked marker pin on the ruler.
+fn marker_popover<S: Host>(state: &State, t: &Theme, index: usize) -> El {
+    let time_label = state
+        .markers()
+        .get(index)
+        .map(|marker| format_timecode(marker.frame as f64 / f64::from(state.sample_rate.max(1))))
+        .unwrap_or_default();
+
+    let field = input_field::<S>(
+        t,
+        &state.marker_label_edit,
+        "Marker label",
+        "Marker name",
+        None,
+        false,
+        |s: &mut S| {
+            let state = s
+                .edit_state_mut()
+                .expect("the marker popover owns its label field");
+            &mut state.marker_label_edit
+        },
+    )
+    .key("marker-label-input")
+    .w_full()
+    .on_input_key(|s: &mut S, event: &KeyEvent, _| {
+        if matches!(event.key, Key::Enter) {
+            if let Some(state) = s.edit_state_mut() {
+                state.commit_marker_rename();
+            }
+            true
+        } else if matches!(event.key, Key::Escape) {
+            if let Some(state) = s.edit_state_mut() {
+                state.close_marker_editor();
+            }
+            true
+        } else {
+            false
+        }
+    });
+
+    let body = col()
+        .w_full()
+        .padding(space::XS)
+        .gap(space::SM)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("Marker")
+                        .nowrap()
+                        .font(t.ui(13.0, 600.0))
+                        .color(t.text),
+                )
+                .child(
+                    text(time_label)
+                        .nowrap()
+                        .font(t.mono(12.0, 500.0))
+                        .color(t.text_muted),
+                ),
+        )
+        .child(field)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(space::SM)
+                .child(
+                    button_quiet(t, "Delete", false)
+                        .key("marker-delete")
+                        .on_press(|s: &mut S| {
+                            if let Some(state) = s.edit_state_mut() {
+                                state.delete_editing_marker();
+                            }
+                        }),
+                )
+                .child(
+                    button_primary(t, "Save", false)
+                        .key("marker-save")
+                        .on_press(|s: &mut S| {
+                            if let Some(state) = s.edit_state_mut() {
+                                state.commit_marker_rename();
+                            }
+                        }),
+                ),
+        );
+
+    popover(t, body).w(240.0).anchored(
+        format!("marker-pin-{index}"),
+        Side::Bottom,
+        Align::Center,
+        4.0,
+    )
+}
+
+/// Transparent cover that closes the marker popover on a click anywhere else.
+fn marker_scrim<S: Host>(t: &Theme) -> El {
+    el().absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(t.canvas.alpha(0.0))
+        .on_background_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.close_marker_editor();
+            }
+        })
 }
 
 /// The two actions the Fade button offers, with their glyphs and row keys (EDT-13).
@@ -6515,10 +7288,10 @@ pub(crate) fn ruler_ticks_el(t: &Theme, view: View, width: f32) -> El {
     rail
 }
 
-/// The bottom transport bar: play/pause, the mono timecode and clip gain (EDT-19). Zoom lives
-/// in the toolbar.
+/// The bottom transport bar: play/pause, the mono timecode, optional marker jump controls, and
+/// clip gain (EDT-19). Zoom lives in the toolbar.
 fn transport_bar<S: Host>(state: &State, t: &Theme) -> El {
-    let bar = row()
+    let mut bar = row()
         .w_full()
         .h(TRANSPORT_HEIGHT)
         .px(space::LG)
@@ -6532,7 +7305,11 @@ fn transport_bar<S: Host>(state: &State, t: &Theme) -> El {
                 .nowrap()
                 .font(t.mono(22.0, 500.0))
                 .color(t.text),
-        )
+        );
+    if !state.markers().is_empty() {
+        bar = bar.child(marker_jump_controls::<S>(state, t));
+    }
+    let bar = bar
         .child(el().grow(1.0))
         .child(gain_control::<S>(state, t))
         .child(speaker_button::<S>(state, t));
@@ -6540,6 +7317,57 @@ fn transport_bar<S: Host>(state: &State, t: &Theme) -> El {
     // passes presses through, which makes the play, gain and speaker controls obey the same rule
     // as Space, M and the arrow keys while a sheet is open.
     if state.sheet_open() { bar.inert() } else { bar }
+}
+
+/// Compact `‹ ⚑ i / N ›` marker navigator in the transport bar (`[` / `]`).
+fn marker_jump_controls<S: Host>(state: &State, t: &Theme) -> El {
+    let (active, total) = state.current_marker_position();
+    let count_text = match active {
+        Some(idx) => format!("{idx} / {total}"),
+        None => format!("– / {total}"),
+    };
+    row()
+        .key("marker-nav")
+        .h(30.0)
+        .px(space::XS)
+        .gap(space::XS)
+        .items_center()
+        .radius(radius::SM)
+        .fill(t.surface)
+        .border(1.0, t.hairline)
+        .child(
+            button_quiet(t, "‹", false)
+                .key("marker-prev")
+                .h(24.0)
+                .px(space::XS + 2.0)
+                .help("Previous marker")
+                .help_keys(["["])
+                .on_press(|s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.jump_marker(false);
+                    }
+                }),
+        )
+        .child(icon(Glyph::Marker, t.warning))
+        .child(
+            text(count_text)
+                .nowrap()
+                .font(t.mono(12.0, 500.0))
+                .color(t.text),
+        )
+        .child(
+            button_quiet(t, "›", false)
+                .key("marker-next")
+                .h(24.0)
+                .px(space::XS + 2.0)
+                .help("Next marker")
+                .help_keys(["]"])
+                .on_press(|s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.jump_marker(true);
+                    }
+                }),
+        )
 }
 
 /// The clip-gain control (EDT-19): a 120 pt rail from -24 to +12 dB, a mono readout and a
@@ -7054,6 +7882,7 @@ fn spawn_worker(
 fn spawn_opening(
     path: PathBuf,
     project_file: Option<PathBuf>,
+    initial_markers: Vec<aura_doc::Marker>,
     silent: bool,
     cancel: Arc<AtomicBool>,
 ) -> Arc<OpenShared> {
@@ -7064,7 +7893,7 @@ fn spawn_opening(
         let result = if stopped.load(Ordering::Relaxed) {
             Err(CANCELLED.to_owned())
         } else {
-            open_take(path, project_file, silent, &cancel)
+            open_take(path, project_file, initial_markers, silent, &cancel)
         };
         *worker
             .outcome
@@ -7165,6 +7994,7 @@ fn discard_cancelled_import(cancel: &AtomicBool, imported: &aura_doc::Imported) 
 fn open_take(
     path: PathBuf,
     project_file: Option<PathBuf>,
+    initial_markers: Vec<aura_doc::Marker>,
     silent: bool,
     cancel: &AtomicBool,
 ) -> Result<Opened, String> {
@@ -7193,7 +8023,7 @@ fn open_take(
             // The cheap exists() check runs on the worker, so `begin` itself never touches disk.
             let target = autosave::project_path_for_take(&path);
             if !target.exists() {
-                return open_wav(path, target, None, silent, cancel);
+                return open_wav(path, target, None, initial_markers, silent, cancel);
             }
             match Project::load(&target) {
                 Ok((project, source)) => {
@@ -7215,7 +8045,7 @@ fn open_take(
                 }
                 Err(error) => {
                     let notice = format!("Could not load {}: {error}", target.display());
-                    open_wav(path, target, Some(notice), silent, cancel)
+                    open_wav(path, target, Some(notice), initial_markers, silent, cancel)
                 }
             }
         }
@@ -7228,6 +8058,7 @@ fn open_wav(
     path: PathBuf,
     project_file: PathBuf,
     notice: Option<String>,
+    initial_markers: Vec<aura_doc::Marker>,
     silent: bool,
     cancel: &AtomicBool,
 ) -> Result<Opened, String> {
@@ -7237,7 +8068,8 @@ fn open_wav(
             if cancel.load(Ordering::Relaxed) {
                 return Err(CANCELLED.to_owned());
             }
-            match render_project(Project::new(wav)) {
+            let project = Project::new(wav).with_markers(initial_markers);
+            match render_project(project) {
                 Ok((take, project)) => Ok(Opened::Take(Box::new(OpenedTake {
                     path,
                     project_file,
@@ -11447,13 +12279,14 @@ mod tests {
                 ToolbarItem::Normalize,
                 ToolbarItem::Delete,
                 ToolbarItem::Silence,
+                ToolbarItem::Marker,
                 ToolbarItem::Divider,
                 ToolbarItem::Readout,
                 ToolbarItem::Spacer,
                 ToolbarItem::Cleanup,
                 ToolbarItem::Primary,
             ],
-            "the bar carries the five verbs, the readout and both take-level actions"
+            "the bar carries the edit verbs, Marker, the readout and both take-level actions"
         );
 
         // Without a selection the readout is absent and everything else stays put.
@@ -11466,6 +12299,7 @@ mod tests {
                 ToolbarItem::Normalize,
                 ToolbarItem::Delete,
                 ToolbarItem::Silence,
+                ToolbarItem::Marker,
                 ToolbarItem::Divider,
                 ToolbarItem::Spacer,
                 ToolbarItem::Cleanup,
@@ -11673,6 +12507,96 @@ mod tests {
         );
         poll(&mut state, 6.0, &mut tx);
         assert!(state.snap_indicator_until.is_none(), "clears at 1 s");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn truncate_silence_previews_commits_in_one_undo_step_and_restores_audio() {
+        // 8 kHz mono: 0.5 s speech, 1.5 s silence, 0.5 s speech, 1.2 s silence, 0.5 s speech.
+        let sr = 8_000;
+        let speech = |secs: f32| -> Vec<f32> {
+            (0..(sr as f32 * secs) as usize)
+                .map(|i| (i as f32 * 0.2).sin() * 0.4)
+                .collect()
+        };
+        let silence = |secs: f32| vec![0.0_f32; (sr as f32 * secs) as usize];
+        let mut samples = Vec::new();
+        samples.extend(speech(0.5));
+        samples.extend(silence(1.5));
+        samples.extend(speech(0.5));
+        samples.extend(silence(1.2));
+        samples.extend(speech(0.5));
+        let original_len = samples.len();
+
+        let (mut state, path) = edit_state(samples, sr, "truncate-silence");
+        state.expand_truncate_silence();
+        assert_eq!(
+            state.silence_preview_ranges().len(),
+            2,
+            "both long pauses are previewed"
+        );
+
+        let toast = state
+            .apply_truncate_silence()
+            .expect("truncate silence commits and returns toast copy");
+        assert!(toast.contains("Shortened 2 pauses"), "got {toast}");
+        state.settle_render();
+        assert!(
+            state.take_frames() < original_len - sr as usize,
+            "both pauses were shortened ({} < {})",
+            state.take_frames(),
+            original_len
+        );
+
+        // One Ctrl+Z restores the entire pre-truncation take.
+        assert!(state.undo_step());
+        state.settle_render();
+        assert_eq!(state.take_frames(), original_len);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn markers_drop_jump_rename_delete_and_m_still_mutes_monitor() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000 * 4], 8_000, "edit-markers");
+        let mut tx = Tx::default();
+        let key = |s: &str| KeyEvent {
+            key: Key::Text(s.into()),
+            mods: Default::default(),
+        };
+
+        // Drop two markers with `B` at 1 s and 3 s.
+        state.seek_frames(8_000);
+        assert!(on_key(&mut state, &key("b"), &mut tx));
+        state.seek_frames(24_000);
+        assert!(on_key(&mut state, &key("B"), &mut tx));
+        assert_eq!(state.markers().len(), 2);
+        assert_eq!(state.markers()[0].frame, 8_000);
+        assert_eq!(state.markers()[1].frame, 24_000);
+
+        // `[` jumps back to Marker 1, `]` jumps forward to Marker 2.
+        assert!(on_key(&mut state, &key("["), &mut tx));
+        assert_eq!(state.position_frames(), 8_000);
+        assert_eq!(state.current_marker_position(), (Some(1), 2));
+        assert!(on_key(&mut state, &key("]"), &mut tx));
+        assert_eq!(state.position_frames(), 24_000);
+        assert_eq!(state.current_marker_position(), (Some(2), 2));
+
+        // `M` stays strictly Mute monitor (EDT-17), never drops a marker.
+        assert!(on_key(&mut state, &key("m"), &mut tx));
+        assert!(state.monitor_muted());
+        assert_eq!(state.markers().len(), 2);
+
+        // Open editor, rename, commit, then delete.
+        state.open_marker_editor(0);
+        state.marker_label_edit = TextEdit::new("Retake here");
+        assert!(state.commit_marker_rename());
+        assert_eq!(state.markers()[0].label, "Retake here");
+
+        state.open_marker_editor(1);
+        assert!(state.delete_editing_marker());
+        assert_eq!(state.markers().len(), 1);
 
         let _ = std::fs::remove_file(&path);
     }

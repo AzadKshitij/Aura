@@ -70,11 +70,12 @@ enum Status {
     Recording,
     /// A take is open, held paused while the live meter stays active.
     Paused,
-    /// The take was finalized; the time, file name and path stay on screen.
+    /// The take was finalized; the time, file name, path and any markers stay on screen.
     Saved {
         seconds: f64,
         file: String,
         path: PathBuf,
+        markers: Vec<aura_doc::Marker>,
     },
     /// Input opening or writing failed. Carries the real message.
     Failed(String),
@@ -90,6 +91,8 @@ struct Take {
     live_peaks: LivePeaks,
     /// Frame indices where a paused take was resumed, rendered as subtle seam hairlines.
     pause_seams: Vec<usize>,
+    /// Bookmarks dropped during recording (`B` or `Marker`), handed off to Edit on stop.
+    markers: Vec<aura_doc::Marker>,
 }
 
 /// State for the Record window.
@@ -428,6 +431,7 @@ impl State {
                     sample_rate,
                     live_peaks: LivePeaks::new(sample_rate),
                     pause_seams: Vec::new(),
+                    markers: Vec::new(),
                 });
                 self.status = Status::Recording;
                 self.level = Level::default();
@@ -482,12 +486,14 @@ impl State {
         }
 
         let path = take.path.clone();
+        let markers = take.markers;
         match take.writer.finish() {
             Ok(()) => {
                 self.status = Status::Saved {
                     seconds,
                     file: take.name,
                     path,
+                    markers,
                 };
             }
             Err(error) => {
@@ -496,6 +502,19 @@ impl State {
             }
         }
         self.level = Level::default();
+    }
+
+    /// Drop a bookmark at the current recording position (`B` or `Marker` button).
+    pub fn drop_marker(&mut self) {
+        if !self.is_recording() {
+            return;
+        }
+        let Some(take) = self.take.as_mut() else {
+            return;
+        };
+        let frame = take.writer.frames_written();
+        let label = format!("Marker {}", take.markers.len() + 1);
+        take.markers.push(aura_doc::Marker { frame, label });
     }
 
     /// Keep a valid partial take when possible, otherwise remove the file, then report the
@@ -520,6 +539,14 @@ impl State {
         match &self.status {
             Status::Saved { path, .. } => Some(path),
             _ => None,
+        }
+    }
+
+    /// Any markers dropped during the take just saved, for handoff to the Edit screen.
+    pub fn saved_take_markers(&self) -> Vec<aura_doc::Marker> {
+        match &self.status {
+            Status::Saved { markers, .. } => markers.clone(),
+            _ => Vec::new(),
         }
     }
 
@@ -638,6 +665,12 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(typed) if typed.eq_ignore_ascii_case("p") && bare && state.is_recording() => {
             if !tx.key_repeat() {
                 state.toggle_pause();
+            }
+            true
+        }
+        Key::Text(typed) if typed.eq_ignore_ascii_case("b") && bare && state.is_recording() => {
+            if !tx.key_repeat() {
+                state.drop_marker();
             }
             true
         }
@@ -1334,7 +1367,7 @@ fn live_recording_body<S: Host>(t: &Theme, state: &State, take: &Take, cx: &Cx<S
         .gap(space::LG)
         .child(pause_button::<S>(t, state.is_paused()))
         .child(record_button::<S>(t, state))
-        .child(el().w(120.0));
+        .child(marker_button::<S>(t, take.markers.len()));
 
     let mut body = col()
         .w_full()
@@ -1407,6 +1440,25 @@ fn pause_button<S: Host>(t: &Theme, paused: bool) -> El {
         })
 }
 
+/// Drop-marker (`B`) button beside the Stop square during an active take.
+fn marker_button<S: Host>(t: &Theme, count: usize) -> El {
+    let label = if count == 0 {
+        "Marker".to_owned()
+    } else {
+        format!("Marker ({count})")
+    };
+    button_with_icon(t, Glyph::Marker, &label, false)
+        .key("record-marker")
+        .w(120.0)
+        .help("Drop marker at playhead")
+        .help_keys(["B"])
+        .on_press(|s: &mut S| {
+            if let Some(state) = s.record_state_mut() {
+                state.drop_marker();
+            }
+        })
+}
+
 /// Scrolling live waveform card (REC-06): shares the exact ruler and continuous 1-px solid
 /// waveform renderer used by the Edit pane, drawn in vermilion while recording and ink while
 /// paused.
@@ -1426,6 +1478,7 @@ fn live_waveform_card(t: &Theme, take: &Take, paused: bool, width: f32, height: 
     let shape = live_waveform_shape(
         &take.live_peaks,
         &take.pause_seams,
+        &take.markers,
         view,
         width,
         height,
@@ -1433,6 +1486,7 @@ fn live_waveform_card(t: &Theme, take: &Take, paused: bool, width: f32, height: 
         t.hairline,
         t.text_muted,
         t.signal,
+        t.warning,
     );
 
     col()
@@ -1468,6 +1522,7 @@ fn live_window_bounds(recorded_secs: f64, width: f32) -> (f64, f64) {
 fn live_waveform_shape(
     peaks: &LivePeaks,
     pause_seams: &[usize],
+    markers: &[aura_doc::Marker],
     view: edit::View,
     width: f32,
     height: f32,
@@ -1475,6 +1530,7 @@ fn live_waveform_shape(
     zero_color: Color,
     seam_color: Color,
     head_color: Color,
+    marker_color: Color,
 ) -> Shape {
     let mut shape = edit::waveform_shape_for_view(
         peaks.sample_rate(),
@@ -1494,6 +1550,16 @@ fn live_waveform_shape(
         if seam_secs >= view.start_secs && seam_secs <= view.end_secs {
             let x = view.time_to_x(seam_secs, width);
             shape = shape.rect([x, 0.0, 1.0, height], seam_color.alpha(0.55));
+        }
+    }
+
+    // Marker hairlines and top-edge flag pins dropped during the take.
+    for marker in markers {
+        let marker_secs = marker.frame as f64 / sr;
+        if marker_secs >= view.start_secs && marker_secs <= view.end_secs {
+            let x = view.time_to_x(marker_secs, width);
+            shape = shape.rect([x, 0.0, 1.0, height], marker_color.alpha(0.75));
+            shape = shape.fill(vec![[x, 0.0], [x + 8.0, 4.0], [x, 8.0]], marker_color);
         }
     }
 
@@ -2124,5 +2190,64 @@ mod tests {
             |start, end, columns| live.columns(start, end, columns),
         );
         assert_eq!(live_rects, edit_rects);
+    }
+
+    #[test]
+    fn b_drops_a_marker_during_recording_and_hands_off_on_stop() {
+        let dir = std::env::temp_dir().join(format!("aura-ui-rec-marker-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("take-0001.wav");
+
+        let mut writer = WavWriter::create(&path, 8_000, 1, WavFormat::Pcm16).unwrap();
+        writer.write(&vec![0.2; 4_000]).unwrap();
+
+        let mut state = unrecorded();
+        state.take = Some(Take {
+            writer,
+            path: path.clone(),
+            name: "take-0001.wav".into(),
+            sample_rate: 8_000,
+            live_peaks: LivePeaks::new(8_000),
+            pause_seams: Vec::new(),
+            markers: Vec::new(),
+        });
+        state.status = Status::Recording;
+
+        let mut tx = Tx::default();
+        assert!(on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Text("b".into()),
+                mods: Default::default(),
+            },
+            &mut tx
+        ));
+        state
+            .take
+            .as_mut()
+            .unwrap()
+            .writer
+            .write(&vec![0.2; 4_000])
+            .unwrap();
+        state.drop_marker();
+        state.stop();
+
+        assert_eq!(state.saved_take(), Some(path.as_path()));
+        let markers = state.saved_take_markers();
+        assert_eq!(markers.len(), 2);
+        assert_eq!(markers[0].frame, 4_000);
+        assert_eq!(markers[0].label, "Marker 1");
+        assert_eq!(markers[1].frame, 8_000);
+        assert_eq!(markers[1].label, "Marker 2");
+
+        // Handing off via Opening::begin_take_with_markers installs them on Edit.
+        let mut opening = edit::Opening::begin_take_with_markers(&path, markers, true);
+        let edit_state = opening.settle().expect("take settles").expect("take opens");
+        assert_eq!(edit_state.markers().len(), 2);
+        assert_eq!(edit_state.markers()[0].frame, 4_000);
+        assert_eq!(edit_state.markers()[1].frame, 8_000);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
