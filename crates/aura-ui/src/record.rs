@@ -1655,8 +1655,11 @@ fn live_recording_body<S: Host>(t: &Theme, state: &State, take: &Take, cx: &Cx<S
         .child(compact_level_meter::<S>(t, state));
 
     let controls = row()
+        .w_full()
         .items_center()
+        .justify_center()
         .gap(space::LG)
+        .flex_wrap()
         .child(pause_button::<S>(t, state.is_paused()))
         .child(record_button::<S>(t, state))
         .child(marker_button::<S>(t, take.markers.len()))
@@ -1726,6 +1729,8 @@ fn pause_button<S: Host>(t: &Theme, paused: bool) -> El {
     button_with_icon(t, glyph, label, false)
         .key("record-pause")
         .w(120.0)
+        .px(space::MD)
+        .justify_center()
         .help(help)
         .help_keys(["P"])
         .on_press(|s: &mut S| {
@@ -1745,6 +1750,8 @@ fn marker_button<S: Host>(t: &Theme, count: usize) -> El {
     button_with_icon(t, Glyph::Marker, &label, false)
         .key("record-marker")
         .w(120.0)
+        .px(space::MD)
+        .justify_center()
         .help("Drop marker at playhead")
         .help_keys(["B"])
         .on_press(|s: &mut S| {
