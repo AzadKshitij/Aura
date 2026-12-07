@@ -386,6 +386,186 @@ pub struct HitTest {
     pub frame: usize,
 }
 
+/// Incremental min/max peak accumulator for live recording (REC-06).
+///
+/// Groups incoming mono samples into fixed [`BASE_BUCKET_FRAMES`] buckets in
+/// $O(1)$ per sample so the Record screen can draw a scrolling waveform at
+/// 30 fps without rebuilding a full [`Peaks`] pyramid on every frame.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LivePeaks {
+    sample_rate: u32,
+    frames: usize,
+    buckets: Vec<(f32, f32)>,
+    current_min: f32,
+    current_max: f32,
+    current_count: usize,
+}
+
+impl LivePeaks {
+    /// Create an empty live-peak accumulator for audio at `sample_rate`.
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            frames: 0,
+            buckets: Vec::new(),
+            current_min: f32::INFINITY,
+            current_max: f32::NEG_INFINITY,
+            current_count: 0,
+        }
+    }
+
+    /// Append mono samples from a capture block. Non-finite samples become `0.0`.
+    pub fn push(&mut self, samples: &[f32]) {
+        for &raw in samples {
+            let sample = sanitize(raw);
+            self.current_min = self.current_min.min(sample);
+            self.current_max = self.current_max.max(sample);
+            self.current_count += 1;
+            self.frames += 1;
+            if self.current_count == BASE_BUCKET_FRAMES {
+                self.buckets.push((self.current_min, self.current_max));
+                self.current_min = f32::INFINITY;
+                self.current_max = f32::NEG_INFINITY;
+                self.current_count = 0;
+            }
+        }
+    }
+
+    /// Total frames pushed so far.
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// Sample rate in Hz.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Duration pushed so far in seconds.
+    pub fn duration_secs(&self) -> f64 {
+        if self.sample_rate == 0 {
+            0.0
+        } else {
+            self.frames as f64 / f64::from(self.sample_rate)
+        }
+    }
+
+    /// Number of buckets (including any in-progress partial trailing bucket).
+    pub fn bucket_count(&self) -> usize {
+        self.buckets.len() + usize::from(self.current_count > 0)
+    }
+
+    /// Bucket `(min, max)` at `index`, covering completed and trailing partial buckets.
+    pub fn bucket(&self, index: usize) -> Option<(f32, f32)> {
+        if let Some(&pair) = self.buckets.get(index) {
+            Some(pair)
+        } else if index == self.buckets.len() && self.current_count > 0 {
+            Some((self.current_min, self.current_max))
+        } else {
+            None
+        }
+    }
+
+    /// Aggregate min/max over `[start_frame, end_frame)` into `columns` pairs.
+    ///
+    /// Frames past [`Self::frames`] return `(0.0, 0.0)`, which lets the live
+    /// recorder keep the head at 70% of the canvas with blank paper ahead of it.
+    pub fn columns(&self, start_frame: usize, end_frame: usize, columns: usize) -> Vec<(f32, f32)> {
+        if columns == 0 {
+            return Vec::new();
+        }
+        if start_frame >= end_frame || self.frames == 0 {
+            return vec![(0.0, 0.0); columns];
+        }
+
+        let span = end_frame - start_frame;
+        let total_buckets = self.bucket_count();
+        let mut out = Vec::with_capacity(columns);
+        for index in 0..columns {
+            let c0 = start_frame + ((span as f64 * index as f64) / columns as f64).floor() as usize;
+            let c1 = start_frame
+                + ((span as f64 * (index + 1) as f64) / columns as f64).floor() as usize;
+            if c0 >= self.frames {
+                out.push((0.0, 0.0));
+                continue;
+            }
+            let b0 = c0 / BASE_BUCKET_FRAMES;
+            let b1 = c1
+                .max(c0 + 1)
+                .div_ceil(BASE_BUCKET_FRAMES)
+                .min(total_buckets);
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for b in b0..b1 {
+                if let Some((b_min, b_max)) = self.bucket(b) {
+                    lo = lo.min(b_min);
+                    hi = hi.max(b_max);
+                }
+            }
+            if lo.is_finite() && hi.is_finite() {
+                out.push((lo, hi));
+            } else {
+                out.push((0.0, 0.0));
+            }
+        }
+        out
+    }
+}
+
+/// Find the nearest zero crossing to `frame` within `±max_radius` frames in
+/// mono `samples` (EDT-03).
+///
+/// A frame `i` counts as a zero crossing when `samples[i] == 0.0` or when
+/// `samples[i - 1]` and `samples[i]` straddle zero. Returns `None` if no
+/// crossing exists within the window.
+pub fn snap_zero_crossing(samples: &[f32], frame: usize, max_radius: usize) -> Option<usize> {
+    snap_zero_crossing_interleaved(samples, 1, frame, max_radius)
+}
+
+/// Find the nearest zero crossing to `frame` within `±max_radius` frames in
+/// interleaved `samples` with `channels` channels (probing channel 0).
+pub fn snap_zero_crossing_interleaved(
+    samples: &[f32],
+    channels: usize,
+    frame: usize,
+    max_radius: usize,
+) -> Option<usize> {
+    if channels == 0 || samples.len() < channels {
+        return None;
+    }
+    let total_frames = samples.len() / channels;
+    if total_frames < 2 {
+        return None;
+    }
+    let center = frame.min(total_frames - 1);
+    let is_crossing = |idx: usize| -> bool {
+        let curr = sanitize(samples[idx * channels]);
+        if curr == 0.0 {
+            return true;
+        }
+        if idx == 0 {
+            return false;
+        }
+        let prev = sanitize(samples[(idx - 1) * channels]);
+        (prev < 0.0 && curr > 0.0) || (prev > 0.0 && curr < 0.0)
+    };
+
+    for offset in 0..=max_radius {
+        if let Some(left) = center.checked_sub(offset)
+            && is_crossing(left)
+        {
+            return Some(left);
+        }
+        if offset > 0 {
+            let right = center.saturating_add(offset);
+            if right < total_frames && is_crossing(right) {
+                return Some(right);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,5 +799,65 @@ mod tests {
         }
 
         assert_eq!(timeline.hit_test(400.0, 0).frame, 0);
+    }
+
+    #[test]
+    fn live_peaks_matches_batch_base_level_regardless_of_chunking() {
+        let samples: Vec<f32> = (0..1_000).map(|i| (i as f32 * 0.13).sin()).collect();
+        let batch = Peaks::build(&samples, 48_000);
+        let base = batch.level(0).expect("base level");
+
+        let mut live = LivePeaks::new(48_000);
+        for chunk in samples.chunks(73) {
+            live.push(chunk);
+        }
+
+        assert_eq!(live.frames(), samples.len());
+        assert_eq!(live.bucket_count(), base.len());
+        for i in 0..base.len() {
+            assert_eq!(live.bucket(i), base.get(i), "bucket {i}");
+        }
+    }
+
+    #[test]
+    fn live_peaks_columns_pad_future_frames_with_zero() {
+        let mut live = LivePeaks::new(48_000);
+        live.push(&vec![0.5_f32; 512]);
+
+        let cols = live.columns(0, 1024, 4);
+        assert_eq!(cols.len(), 4);
+        assert_eq!(cols[0], (0.5, 0.5));
+        assert_eq!(cols[1], (0.5, 0.5));
+        assert_eq!(cols[2], (0.0, 0.0), "past head is blank");
+        assert_eq!(cols[3], (0.0, 0.0));
+    }
+
+    #[test]
+    fn snap_zero_crossing_finds_nearest_sign_change_and_respects_radius() {
+        // Sign flips between index 10 (+0.2) and 11 (-0.2).
+        let mut samples = vec![0.2_f32; 30];
+        for sample in &mut samples[11..] {
+            *sample = -0.2;
+        }
+        assert_eq!(snap_zero_crossing(&samples, 13, 5), Some(11));
+        assert_eq!(snap_zero_crossing(&samples, 9, 5), Some(11));
+        assert_eq!(
+            snap_zero_crossing(&samples, 25, 4),
+            None,
+            "crossing outside max_radius returns None"
+        );
+        assert_eq!(snap_zero_crossing(&[], 0, 5), None);
+    }
+
+    #[test]
+    fn snap_zero_crossing_interleaved_probes_channel_zero() {
+        // Stereo interleaved: ch0 crosses at frame 4, ch1 stays DC.
+        let mut samples = Vec::new();
+        for frame in 0..10 {
+            let ch0 = if frame < 4 { 0.5 } else { -0.5 };
+            samples.push(ch0);
+            samples.push(0.8);
+        }
+        assert_eq!(snap_zero_crossing_interleaved(&samples, 2, 6, 4), Some(4));
     }
 }

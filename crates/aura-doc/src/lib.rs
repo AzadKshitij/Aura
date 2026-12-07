@@ -472,12 +472,57 @@ fn apply(
             failures,
         ),
         Edit::Delete { range } => {
-            let r = clamp(range, frames);
-            if !r.is_empty() {
-                samples.drain(r.start * channels..r.end * channels);
+            delete_with_crossfade(samples, channels, range, frames, sample_rate);
+        }
+    }
+}
+
+/// Duration of the automatic splice crossfade on interior ripple deletes, in ms.
+const SPLICE_CROSSFADE_MS: usize = 5;
+
+/// Remove `range` and ripple, applying a 5 ms raised-cosine crossfade across
+/// interior splice boundaries so cuts never pop.
+///
+/// The outgoing tail `r.start..r.start + fade` (the natural continuation of
+/// `r.start - 1`) is blended into the incoming audio `r.end..r.end + fade`
+/// before draining `r.start..r.end`. Cuts at the very start or end of a take
+/// (such as trims) and tiny buffers shorter than the crossfade window drain
+/// verbatim without smudging endpoints.
+fn delete_with_crossfade(
+    samples: &mut Vec<f32>,
+    channels: usize,
+    range: Range,
+    frames: usize,
+    sample_rate: u32,
+) {
+    let r = clamp(range, frames);
+    if r.is_empty() {
+        return;
+    }
+
+    let fade_frames = (sample_rate as usize).saturating_mul(SPLICE_CROSSFADE_MS) / 1_000;
+    let is_interior = r.start > 0 && r.end < frames;
+    if is_interior
+        && fade_frames >= 2
+        && r.start >= fade_frames
+        && r.len() >= fade_frames
+        && frames - r.end >= fade_frames
+    {
+        for offset in 0..fade_frames {
+            let t = (offset + 1) as f32 / (fade_frames + 1) as f32;
+            let w_in = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+            let w_out = 1.0 - w_in;
+            let out_base = (r.start + offset) * channels;
+            let in_base = (r.end + offset) * channels;
+            for ch in 0..channels {
+                let outgoing = samples[out_base + ch];
+                let incoming = samples[in_base + ch];
+                samples[in_base + ch] = w_out * outgoing + w_in * incoming;
             }
         }
     }
+
+    samples.drain(r.start * channels..r.end * channels);
 }
 
 /// Clean each channel independently: deinterleave, run the model noise pass then
@@ -730,6 +775,50 @@ mod tests {
             range: Range::new(1, 3),
         });
         assert_eq!(rendered(&project), [1.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn interior_delete_crossfades_over_5ms_to_prevent_clicks() {
+        // 48 kHz mono: first half is +0.8, second half is -0.8 (worst-case 1.6 step).
+        let mut source = vec![0.8_f32; 4_800];
+        source.extend(vec![-0.8_f32; 4_800]);
+        let mut project = mono(&source);
+        // Delete 1000..5800 (4800 frames), leaving a seam between +0.8 and -0.8.
+        project.push(Edit::Delete {
+            range: Range::new(1_000, 5_800),
+        });
+        let out = rendered(&project);
+        assert_eq!(out.len(), 4_800, "exact length is preserved");
+
+        // Without crossfade, samples[999] = +0.8 and samples[1000] = -0.8 (diff = 1.6).
+        // With the 5 ms (240-sample) raised-cosine crossfade, every adjacent step is tiny.
+        let max_step = out
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_step < 0.03,
+            "splice step should be smooth (< 0.03), got {max_step}"
+        );
+        // Well past the 240-sample crossfade, the post-cut signal is untouched.
+        assert_close(out[1_300], -0.8, 1e-6);
+    }
+
+    #[test]
+    fn interior_delete_keeps_constant_signal_and_silence_flat() {
+        let mut constant = mono(&vec![0.5_f32; 4_800]);
+        constant.push(Edit::Delete {
+            range: Range::new(1_000, 2_000),
+        });
+        let out = rendered(&constant);
+        assert_eq!(out.len(), 3_800);
+        assert!(out.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+
+        let mut silence = mono(&vec![0.0_f32; 4_800]);
+        silence.push(Edit::Delete {
+            range: Range::new(1_000, 2_000),
+        });
+        assert!(rendered(&silence).iter().all(|&s| s == 0.0));
     }
 
     #[test]

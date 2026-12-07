@@ -33,7 +33,7 @@ use aura_dsp::{
     LevelerSettings, LoudnessMeasurement, LoudnessTarget, measure_loudness, normalize_loudness,
 };
 use aura_io::{ExportFormat, ExportReport, Wav, WavFormat, export, read_wav};
-use aura_wave::{Peaks, Timeline};
+use aura_wave::{Peaks, Timeline, snap_zero_crossing_interleaved};
 use rune::color::Color;
 use rune::{
     Align, Cursor, Cx, El, FileDialogOptions, Key, KeyEvent, Phase, ScrollSpec, Shadow, Shape,
@@ -79,6 +79,10 @@ const MIN_ZOOM: f64 = 25.0;
 const MAX_ZOOM: f64 = 800.0;
 /// A selection is at least this long so it is always usable (EDT-11).
 const MIN_SELECTION_MS: f64 = 10.0;
+/// Maximum search radius when snapping selection edges to a zero crossing (EDT-03).
+const ZERO_CROSSING_SNAP_MS: f64 = 5.0;
+/// How long the `⌭` zero-crossing snap indicator stays visible beside the readout (EDT-03).
+const SNAP_INDICATOR_SECS: f64 = 1.0;
 /// How long an edit toast stays up (GLB-02, EDT-12).
 const TOAST_SECS: f64 = 6.0;
 /// Clip gain's floor, in dB (EDT-19).
@@ -147,7 +151,11 @@ pub struct ShortcutGroup {
 pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
     ShortcutGroup {
         title: "Record",
-        rows: &[("Space", "Record / stop"), ("R", "New recording")],
+        rows: &[
+            ("Space", "Record / stop"),
+            ("P", "Pause / resume recording"),
+            ("R", "New recording"),
+        ],
     },
     ShortcutGroup {
         title: "Edit",
@@ -260,6 +268,8 @@ pub struct State {
     /// The furthest the pointer has travelled from the press, so a long drag that returns near
     /// its start is still a drag, not a click.
     drag_max_travel: f32,
+    /// Deadline until which the brief `⌭` zero-crossing snap indicator stays visible (EDT-03).
+    snap_indicator_until: Option<f64>,
     /// Whether the Fade button's small menu is open (EDT-13).
     fade_menu: bool,
     /// Set by `R`: the shell leaves Edit for a fresh Record screen (EDT-23).
@@ -1300,6 +1310,7 @@ impl State {
             selection: None,
             drag_anchor: None,
             drag_max_travel: 0.0,
+            snap_indicator_until: None,
             fade_menu: false,
             leave: false,
             take_version: 0,
@@ -1581,39 +1592,69 @@ impl State {
         self.sync_gain_readout();
     }
 
-    /// Release the drag: a click seeks and clears, a real drag keeps a selection of at least
-    /// 10 ms (EDT-02, EDT-03, EDT-11).
-    fn finish_selection(&mut self, click: bool, click_frame: usize) {
+    /// Release the drag: a click seeks and clears, a real drag snaps edges to the nearest
+    /// zero crossing within 5 ms (EDT-03) and keeps a selection of at least 10 ms (EDT-11).
+    /// Returns whether a zero-crossing snap occurred (to arm the 1 s `⌭` indicator).
+    fn finish_selection(&mut self, click: bool, click_frame: usize, now: f64) -> bool {
         let anchor = self.drag_anchor.take();
         if click {
             self.selection = None;
+            self.snap_indicator_until = None;
             self.seek_frames(click_frame);
             self.sync_gain_readout();
-            return;
+            return false;
         }
         if anchor.is_none() {
-            return;
+            return false;
         }
         let Some(mut selection) = self.selection else {
-            return;
+            return false;
         };
+        let total = self.take_frames();
         let min_frames =
             ((MIN_SELECTION_MS / 1000.0) * f64::from(self.sample_rate)).ceil() as usize;
         if selection.len() < min_frames {
-            let total = self.take_frames();
             selection = Selection::new(
                 selection.start,
                 (selection.start + min_frames).min(total),
                 total,
             );
         }
+
+        // EDT-03: snap both edges to the nearest zero crossing within ±5 ms.
+        let mut snapped = false;
+        if let Ok(loaded) = &self.loaded
+            && self.sample_rate > 0
+        {
+            let radius =
+                ((ZERO_CROSSING_SNAP_MS / 1000.0) * f64::from(self.sample_rate)).round() as usize;
+            let channels = usize::from(loaded.rendered.channels);
+            let samples = &loaded.rendered.samples;
+            let snapped_start =
+                snap_zero_crossing_interleaved(samples, channels, selection.start, radius)
+                    .unwrap_or(selection.start);
+            let snapped_end =
+                snap_zero_crossing_interleaved(samples, channels, selection.end, radius)
+                    .unwrap_or(selection.end);
+            if snapped_end > snapped_start
+                && (snapped_end - snapped_start) >= min_frames.min(total)
+                && (snapped_start != selection.start || snapped_end != selection.end)
+            {
+                selection = Selection::new(snapped_start, snapped_end, total);
+                snapped = true;
+            }
+        }
+
+        self.snap_indicator_until = snapped.then_some(now + SNAP_INDICATOR_SECS);
         self.selection = (!selection.is_empty()).then_some(selection);
         self.sync_gain_readout();
+        snapped
     }
 
     /// Clear the selection (Esc, or a click on the waveform).
     fn clear_selection(&mut self) {
         self.selection = None;
+        self.snap_indicator_until = None;
         self.sync_gain_readout();
     }
 
@@ -3396,6 +3437,10 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         state.toast = None;
         changed = true;
     }
+    if state.snap_indicator_until.is_some_and(|until| now >= until) {
+        state.snap_indicator_until = None;
+        changed = true;
+    }
     let elapsed = state.last_poll.map_or(0.0, |last| (now - last).max(0.0));
     state.last_poll = Some(now);
     if !state.is_playing() {
@@ -3957,7 +4002,7 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
                     .shape(Shape::new().fill([[0.0, 0.0], [11.0, 0.0], [5.5, 8.0]], t.signal)),
             );
     }
-    lane = lane.on_drag(move |s: &mut S, d, _tx| {
+    lane = lane.on_drag(move |s: &mut S, d, tx| {
         let Some(state) = s.edit_state_mut() else {
             return;
         };
@@ -3977,10 +4022,12 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
                     state.drag_anchor = None;
                     state.selection = None;
                 } else if state.drag_max_travel < CLICK_SLOP {
-                    state.finish_selection(true, frame_at(d.start_x));
+                    state.finish_selection(true, frame_at(d.start_x), tx.clock());
                 } else {
                     state.drag_selection_to(frame_at(d.x));
-                    state.finish_selection(false, 0);
+                    if state.finish_selection(false, 0, tx.clock()) {
+                        tx.wake_after(Duration::from_secs_f64(SNAP_INDICATOR_SECS));
+                    }
                 }
             }
         }
@@ -4272,10 +4319,13 @@ fn toolbar<S: Host>(state: &State, t: &Theme, width: f32) -> El {
             }
             ToolbarItem::Readout => {
                 let readout = toolbar_readout(width, state.selection_bounds(), state.zoom_percent);
-                let (label, cap) = readout.map_or_else(
+                let (mut label, cap) = readout.map_or_else(
                     || (String::new(), READOUT_MAX_WIDTH),
                     |readout| (readout.text, readout.max_width),
                 );
+                if state.snap_indicator_until.is_some() && !label.is_empty() {
+                    label.push_str(" · \u{232d}");
+                }
                 bar.child(
                     text(label)
                         .key("selection-readout")
@@ -6423,9 +6473,7 @@ fn device_error_row<S: Host>(t: &Theme, message: &str) -> El {
 /// The ruler strip: a tick and `M:SS(.d)` label per step inside the visible window. Pressing or
 /// dragging on it seeks (EDT-01).
 fn ruler_strip<S: Host>(t: &Theme, view: View, width: f32) -> El {
-    let mut rail = el()
-        .w_full()
-        .h(RULER_HEIGHT)
+    ruler_ticks_el(t, view, width)
         .fill(t.canvas)
         .cursor(Cursor::Pointer)
         .on_drag(move |s: &mut S, d, _tx| {
@@ -6438,7 +6486,12 @@ fn ruler_strip<S: Host>(t: &Theme, view: View, width: f32) -> El {
                 state.take_frames(),
             );
             state.seek_frames(frame);
-        });
+        })
+}
+
+/// Shared visual time ruler (ticks and `M:SS(.d)` labels) used by both Edit and Record.
+pub(crate) fn ruler_ticks_el(t: &Theme, view: View, width: f32) -> El {
+    let mut rail = el().w_full().h(RULER_HEIGHT);
     for tick in ruler_ticks_view(view.start_secs, view.end_secs, width) {
         let x = tick.x.clamp(0.0, (width - 1.0).max(0.0));
         let label_x = (tick.x - 24.0).clamp(0.0, (width - 48.0).max(0.0));
@@ -7991,21 +8044,40 @@ pub fn waveform_rects(peaks: &Peaks, width: f32, height: f32) -> Vec<[f32; 4]> {
 /// time-to-x position the ruler uses, so a zoomed-out lane shows the take in its real portion
 /// with blank space around it, not stretched across the whole lane.
 pub fn waveform_rects_view(peaks: &Peaks, view: View, width: f32, height: f32) -> Vec<[f32; 4]> {
+    waveform_rects_for_view(
+        peaks.sample_rate(),
+        peaks.frames(),
+        view,
+        width,
+        height,
+        |start, end, columns| peaks.columns(start, end, columns),
+    )
+}
+
+/// Shared waveform rectangle builder for any peak source (`Peaks` on Edit, `LivePeaks` on Record).
+pub(crate) fn waveform_rects_for_view(
+    sample_rate: u32,
+    total_frames: usize,
+    view: View,
+    width: f32,
+    height: f32,
+    query_columns: impl FnOnce(usize, usize, usize) -> Vec<(f32, f32)>,
+) -> Vec<[f32; 4]> {
     if !(width.is_finite() && width > 0.0) || !(height.is_finite() && height > 0.0) {
         return Vec::new();
     }
-    let (start, end) = visible_frames(view, peaks.sample_rate(), peaks.frames());
+    let (start, end) = visible_frames(view, sample_rate, total_frames);
     if start >= end {
         return Vec::new();
     }
-    let rate = f64::from(peaks.sample_rate());
+    let rate = f64::from(sample_rate);
     let x0 = view.time_to_x(start as f64 / rate, width);
     let x1 = view.time_to_x(end as f64 / rate, width);
     if x1 <= x0 {
         return Vec::new();
     }
     let columns = ((x1 - x0).round().max(1.0)) as usize;
-    let data = peaks.columns(start, end, columns);
+    let data = query_columns(start, end, columns);
     let span = end - start;
 
     data.iter()
@@ -8095,11 +8167,42 @@ fn waveform_shape(
     ink: Color,
     zero: Color,
 ) -> Shape {
+    waveform_shape_for_view(
+        peaks.sample_rate(),
+        peaks.frames(),
+        view,
+        width,
+        height,
+        ink,
+        zero,
+        |start, end, columns| peaks.columns(start, end, columns),
+    )
+}
+
+/// Shared waveform `Shape` builder used by both Edit and Record.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn waveform_shape_for_view(
+    sample_rate: u32,
+    total_frames: usize,
+    view: View,
+    width: f32,
+    height: f32,
+    ink: Color,
+    zero: Color,
+    query_columns: impl FnOnce(usize, usize, usize) -> Vec<(f32, f32)>,
+) -> Shape {
     let mut shape = Shape::new();
     if height.is_finite() && height > 0.0 {
         shape = shape.rect([0.0, height * 0.5 - 0.5, width, 1.0], zero);
     }
-    for rect in waveform_rects_view(peaks, view, width, height) {
+    for rect in waveform_rects_for_view(
+        sample_rate,
+        total_frames,
+        view,
+        width,
+        height,
+        query_columns,
+    ) {
         if rect[3] > 0.0 {
             shape = shape.rect(rect, ink);
         }
@@ -11539,5 +11642,38 @@ mod tests {
         // An imported file keeps its own name, so its audio extension is stripped too.
         assert_eq!(take_title("voice memo.flac"), "Voice memo.aura");
         assert_eq!(take_title("MIX.MP3"), "Mix.aura");
+    }
+
+    #[test]
+    fn selection_release_snaps_edges_to_zero_crossings_and_arms_indicator() {
+        // 8 kHz mono: zero crossings at frames 1_000 and 2_000 (radius = 40 frames at 5 ms).
+        let mut samples = vec![0.4_f32; 4_000];
+        for s in &mut samples[1_000..2_000] {
+            *s = -0.4;
+        }
+        let (mut state, path) = edit_state(samples, 8_000, "zero-cross-snap");
+        state.begin_selection(1_012);
+        state.drag_selection_to(1_988);
+        let snapped = state.finish_selection(false, 0, 5.0);
+        assert!(snapped, "both edges snap to the nearby zero crossings");
+        assert_eq!(
+            state.selection,
+            Some(Selection {
+                start: 1_000,
+                end: 2_000,
+            })
+        );
+        assert_eq!(state.snap_indicator_until, Some(6.0));
+
+        let mut tx = Tx::default();
+        poll(&mut state, 5.5, &mut tx);
+        assert!(
+            state.snap_indicator_until.is_some(),
+            "still visible before 1 s"
+        );
+        poll(&mut state, 6.0, &mut tx);
+        assert!(state.snap_indicator_until.is_none(), "clears at 1 s");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

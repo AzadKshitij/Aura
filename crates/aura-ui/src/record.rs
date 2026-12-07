@@ -26,11 +26,15 @@ use std::time::Duration;
 
 use aura_io::{WavFormat, WavWriter};
 use aura_record::{InputDeviceInfo, Level, RecordError, Recorder, list_input_devices};
+use aura_wave::LivePeaks;
 use rune::color::Color;
-use rune::{Align, Cx, El, FileDialogOptions, Key, KeyEvent, Side, Tx, col, el, row, text};
+use rune::{
+    Align, Cx, El, FileDialogOptions, Key, KeyEvent, Shape, Side, Tx, canvas, col, el, row, text,
+};
 
 use crate::components::{
     ChipTone, button_icon, button_secondary, button_with_icon, chip as chip_component, title_bar,
+    title_bar_with,
 };
 use crate::edit;
 use crate::icons::{Glyph, icon, icon_at};
@@ -50,6 +54,12 @@ const INPUT_LOSS_GRACE: f64 = 5.0;
 const INPUT_LOST: &str = "Input disconnected — recording silence";
 /// Settings file storing the user's preferred input device ID (REC-01).
 const INPUT_DEVICE_FILE_NAME: &str = "input-device.txt";
+/// Live waveform horizontal scale: 120 pt/s (REC-06).
+const LIVE_WAVE_PX_PER_SEC: f64 = 120.0;
+/// Live waveform head anchor fraction once the take scrolls past it (REC-06: 70%).
+const LIVE_WAVE_HEAD_FRACTION: f64 = 0.70;
+/// Fallback height for the live waveform canvas before the first layout pass.
+const LIVE_WAVE_FALLBACK_HEIGHT: f32 = 340.0;
 
 /// Which part of a take's life the screen is showing.
 #[derive(Debug)]
@@ -58,6 +68,8 @@ enum Status {
     Idle,
     /// Frames are being written to the active take.
     Recording,
+    /// A take is open, held paused while the live meter stays active.
+    Paused,
     /// The take was finalized; the time, file name and path stay on screen.
     Saved {
         seconds: f64,
@@ -74,8 +86,10 @@ struct Take {
     path: PathBuf,
     name: String,
     sample_rate: u32,
-    /// Device frame count when the take started, so elapsed excludes stale audio.
-    start_frame: u64,
+    /// Incremental min/max peaks fed during capture for the live scrolling waveform (REC-06).
+    live_peaks: LivePeaks,
+    /// Frame indices where a paused take was resumed, rendered as subtle seam hairlines.
+    pause_seams: Vec<usize>,
 }
 
 /// State for the Record window.
@@ -218,9 +232,15 @@ impl State {
         self.shortcuts_open = false;
     }
 
-    /// Whether a take is being captured right now, so an open or a drop must wait.
+    /// Whether a take is active right now (recording or paused), so an open, drop or device
+    /// change must wait until it finishes.
     pub(crate) fn is_recording(&self) -> bool {
-        matches!(self.status, Status::Recording)
+        matches!(self.status, Status::Recording | Status::Paused)
+    }
+
+    /// Whether the active take is paused.
+    pub fn is_paused(&self) -> bool {
+        matches!(self.status, Status::Paused)
     }
 
     /// Whether any menu or sheet is over the Record page.
@@ -302,32 +322,71 @@ impl State {
             .map_or("No input device", Recorder::device_name)
     }
 
-    /// Seconds captured in the active take, from device frames.
+    /// Seconds recorded into the active take so far (frozen while paused).
     fn elapsed(&self) -> f64 {
         let Some(take) = &self.take else {
             return 0.0;
         };
-        let captured = self
-            .recorder
-            .as_ref()
-            .map_or(take.start_frame, Recorder::captured_frames);
-        elapsed_seconds(captured, take.start_frame, take.sample_rate)
+        written_seconds(take.writer.frames_written(), take.sample_rate)
     }
 
-    /// The timecode to draw: live while recording, the saved length after a stop, else zero.
+    /// The timecode to draw: live while recording/paused, the saved length after a stop, else zero.
     fn display_seconds(&self) -> f64 {
         match &self.status {
-            Status::Recording => self.elapsed(),
+            Status::Recording | Status::Paused => self.elapsed(),
             Status::Saved { seconds, .. } => *seconds,
             Status::Idle | Status::Failed(_) => 0.0,
         }
     }
 
-    /// Space or the button: start a take, or finish the active one.
+    /// Space or the button: start a take, or finish the active one (even while paused).
     fn toggle(&mut self) {
         match self.status {
-            Status::Recording => self.stop(),
+            Status::Recording | Status::Paused => self.stop(),
             _ => self.start(),
+        }
+    }
+
+    /// `P` or the Pause/Resume button: pause or resume an active take without closing the WAV.
+    pub fn toggle_pause(&mut self) {
+        match self.status {
+            Status::Recording => {
+                // Flush the buffered frames recorded up to this instant before pausing.
+                if let (Some(take), Some(recorder)) = (self.take.as_mut(), self.recorder.as_mut()) {
+                    let mut write_error = None;
+                    recorder.poll(&mut |samples| {
+                        if write_error.is_none() {
+                            if let Err(error) = take.writer.write(samples) {
+                                write_error = Some(error.to_string());
+                            } else {
+                                take.live_peaks.push(samples);
+                            }
+                        }
+                    });
+                    if let Some(error) = write_error {
+                        let name = take.name.clone();
+                        self.fail(format!("could not save {name}: {error}"));
+                        return;
+                    }
+                }
+                self.input_lost_since = None;
+                self.status = Status::Paused;
+            }
+            Status::Paused => {
+                // Discard audio buffered during pause and mark a seam on the live waveform.
+                if let Some(recorder) = self.recorder.as_mut() {
+                    recorder.poll(&mut |_| {});
+                }
+                if let Some(take) = self.take.as_mut() {
+                    let seam = take.live_peaks.frames();
+                    if seam > 0 && take.pause_seams.last().copied() != Some(seam) {
+                        take.pause_seams.push(seam);
+                    }
+                }
+                self.input_lost_since = None;
+                self.status = Status::Recording;
+            }
+            _ => {}
         }
     }
 
@@ -353,7 +412,6 @@ impl State {
             recorder.poll(&mut |_| {});
         }
         let _ = self.recorder.as_ref().map(Recorder::level);
-        let start_frame = self.recorder.as_ref().map_or(0, Recorder::captured_frames);
 
         let dir = recordings_dir();
         let _ = fs::create_dir_all(&dir);
@@ -368,7 +426,8 @@ impl State {
                     path,
                     name,
                     sample_rate,
-                    start_frame,
+                    live_peaks: LivePeaks::new(sample_rate),
+                    pause_seams: Vec::new(),
                 });
                 self.status = Status::Recording;
                 self.level = Level::default();
@@ -386,13 +445,14 @@ impl State {
 
     /// Finish the active take: drain the tail, patch the WAV sizes, then report it.
     fn stop(&mut self) {
+        let was_recording = matches!(self.status, Status::Recording);
         let Some(mut take) = self.take.take() else {
             return;
         };
         self.input_lost_since = None;
 
         let mut write_error = None;
-        if let Some(recorder) = self.recorder.as_mut() {
+        if was_recording && let Some(recorder) = self.recorder.as_mut() {
             let writer = &mut take.writer;
             recorder.poll(&mut |samples| {
                 if write_error.is_none()
@@ -476,13 +536,29 @@ impl State {
     }
 }
 
-/// Poll the recorder every frame while recording (REC-06/REC-09).
+/// Poll the recorder every frame while recording or paused (REC-06/REC-09).
 pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
-    if !matches!(state.status, Status::Recording) {
+    let paused = matches!(state.status, Status::Paused);
+    if !matches!(state.status, Status::Recording | Status::Paused) {
         return false;
     }
 
     let running = state.recorder.as_ref().is_some_and(Recorder::is_running);
+    if paused {
+        state.input_lost_since = None;
+        if let Some(recorder) = state.recorder.as_mut() {
+            state.level = if running {
+                recorder.level()
+            } else {
+                Level::default()
+            };
+            // Drain and discard mic frames while paused so the ring never fills up.
+            recorder.poll(&mut |_| {});
+        }
+        tx.wake_after(FRAME_INTERVAL);
+        return true;
+    }
+
     if running {
         state.input_lost_since = None;
     } else if state.input_lost_since.is_none() {
@@ -514,10 +590,12 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 
     let mut write_error = None;
     recorder.poll(&mut |samples| {
-        if write_error.is_none()
-            && let Err(error) = take.writer.write(samples)
-        {
-            write_error = Some(error.to_string());
+        if write_error.is_none() {
+            if let Err(error) = take.writer.write(samples) {
+                write_error = Some(error.to_string());
+            } else {
+                take.live_peaks.push(samples);
+            }
         }
     });
 
@@ -531,7 +609,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     true
 }
 
-/// `Space` toggles recording; `Esc` stops and keeps the take (REC-07/REC-08).
+/// `Space` toggles recording; `P` pauses/resumes; `Esc` stops and keeps the take (REC-07/REC-08).
 pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.text_focused() {
         return false;
@@ -557,13 +635,15 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
             true
         }
-        Key::Escape if bare => {
-            if matches!(state.status, Status::Recording) {
-                state.stop();
-                true
-            } else {
-                false
+        Key::Text(typed) if typed.eq_ignore_ascii_case("p") && bare && state.is_recording() => {
+            if !tx.key_repeat() {
+                state.toggle_pause();
             }
+            true
+        }
+        Key::Escape if bare && state.is_recording() => {
+            state.stop();
+            true
         }
         _ => false,
     }
@@ -606,7 +686,7 @@ pub fn view<S: Host>(shell: &S, cx: &mut Cx<S>) -> El {
         .gap(space::SM)
         .child(chip_component(&theme, ChipTone::Neutral, &monitor, false))
         .child(
-            button_icon(&theme, Glyph::More, "More", None, false)
+            button_icon(&theme, Glyph::More, "More", None, state.is_recording())
                 .key("record-overflow")
                 .on_press(|s: &mut S| {
                     if let Some(state) = s.record_state_mut() {
@@ -614,29 +694,64 @@ pub fn view<S: Host>(shell: &S, cx: &mut Cx<S>) -> El {
                     }
                 }),
         );
-    let bar = title_bar::<S>(&theme, cx.is_maximized(), trailing, true);
-
-    let content = col()
-        .w_full()
-        .grow(1.0)
-        .items_center()
-        .justify_center()
-        .gap(space::XL)
-        .child(input_pill::<S>(&theme, state))
-        .child(
-            col()
-                .items_center()
-                .gap(space::MD)
-                .child(
-                    text(format_timecode(state.display_seconds()))
-                        .nowrap()
-                        .font(theme.mono(64.0, 500.0))
-                        .color(theme.text),
-                )
-                .child(level_meter(&theme, state.level.peak)),
+    let bar = if state.is_recording() {
+        let (dot_color, chip_label, fill) = if state.is_paused() {
+            (theme.warning, "Paused", theme.warning_tint)
+        } else {
+            (theme.signal, "Recording", theme.selection_tint)
+        };
+        let status_chip = row()
+            .h(24.0)
+            .px(space::SM + 2.0)
+            .gap(space::SM - 2.0)
+            .radius(radius::FULL)
+            .center_y()
+            .fill(fill)
+            .role("status")
+            .label(chip_label)
+            .child(el().size(6.0, 6.0).radius(radius::FULL).fill(dot_color))
+            .child(
+                text(chip_label)
+                    .nowrap()
+                    .font(theme.ui(12.0, 500.0))
+                    .color(dot_color),
+            );
+        title_bar_with::<S>(
+            &theme,
+            cx.is_maximized(),
+            vec![status_chip],
+            vec![trailing],
+            true,
         )
-        .child(record_button::<S>(&theme, state))
-        .child(status_area::<S>(&theme, state));
+    } else {
+        title_bar::<S>(&theme, cx.is_maximized(), trailing, true)
+    };
+
+    let content = if let Some(take) = state.take.as_ref().filter(|_| state.is_recording()) {
+        live_recording_body::<S>(&theme, state, take, cx)
+    } else {
+        col()
+            .w_full()
+            .grow(1.0)
+            .items_center()
+            .justify_center()
+            .gap(space::XL)
+            .child(input_pill::<S>(&theme, state))
+            .child(
+                col()
+                    .items_center()
+                    .gap(space::MD)
+                    .child(
+                        text(format_timecode(state.display_seconds()))
+                            .nowrap()
+                            .font(theme.mono(64.0, 500.0))
+                            .color(theme.text),
+                    )
+                    .child(level_meter(&theme, state.level.peak)),
+            )
+            .child(record_button::<S>(&theme, state))
+            .child(status_area::<S>(&theme, state))
+    };
 
     let mut root = col()
         .w_full()
@@ -1190,12 +1305,212 @@ fn level_meter(t: &Theme, peak: f32) -> El {
         )
 }
 
+/// Active recording / paused body (REC-06): compact header strip, scrolling vermilion
+/// waveform with ruler and 70%-anchored head, Pause/Resume + Stop controls.
+fn live_recording_body<S: Host>(t: &Theme, state: &State, take: &Take, cx: &Cx<S>) -> El {
+    let fallback_width = (cx.window_size().0 - 2.0 * space::LG - 2.0).max(320.0);
+    let (lane_width, lane_height) = cx
+        .layout_size("record-waveform")
+        .map_or((fallback_width, LIVE_WAVE_FALLBACK_HEIGHT), |[w, h]| {
+            (w.max(1.0), h.max(1.0))
+        });
+
+    let header = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(space::MD)
+        .child(input_pill::<S>(t, state))
+        .child(
+            text(format_timecode(state.display_seconds()))
+                .nowrap()
+                .font(t.mono(42.0, 500.0))
+                .color(t.text),
+        )
+        .child(compact_level_meter(t, state.level.peak));
+
+    let controls = row()
+        .items_center()
+        .gap(space::LG)
+        .child(pause_button::<S>(t, state.is_paused()))
+        .child(record_button::<S>(t, state))
+        .child(el().w(120.0));
+
+    let mut body = col()
+        .w_full()
+        .grow(1.0)
+        .padding(space::LG)
+        .gap(space::MD)
+        .items_center()
+        .child(header)
+        .child(live_waveform_card(
+            t,
+            take,
+            state.is_paused(),
+            lane_width,
+            lane_height,
+        ))
+        .child(controls);
+
+    if matches!(state.status, Status::Recording) && state.input_lost_since.is_some() {
+        body = body.child(warning_banner(t, INPUT_LOST));
+    }
+    body
+}
+
+/// Compact input meter in the active-recording header strip.
+fn compact_level_meter(t: &Theme, peak: f32) -> El {
+    let track_w = 136.0;
+    let filled = track_w * meter_fraction(peak);
+    row()
+        .items_center()
+        .gap(space::SM)
+        .child(
+            text("INPUT")
+                .nowrap()
+                .font(t.mono(11.0, 500.0))
+                .color(t.text_muted),
+        )
+        .child(
+            el().size(track_w, 8.0)
+                .radius(radius::FULL)
+                .fill(t.hairline)
+                .clip_rounded(radius::FULL)
+                .child(el().size(filled, 8.0).radius(radius::FULL).fill(t.ready)),
+        )
+        .child(
+            text(format_level_db(peak))
+                .nowrap()
+                .w(56.0)
+                .align(Align::End)
+                .font(t.mono(12.0, 500.0))
+                .color(t.text_muted),
+        )
+}
+
+/// Pause / Resume (`P`) button beside the Stop square during an active take.
+fn pause_button<S: Host>(t: &Theme, paused: bool) -> El {
+    let (glyph, label, help) = if paused {
+        (Glyph::Play, "Resume", "Resume recording")
+    } else {
+        (Glyph::Pause, "Pause", "Pause recording")
+    };
+    button_with_icon(t, glyph, label, false)
+        .key("record-pause")
+        .w(120.0)
+        .help(help)
+        .help_keys(["P"])
+        .on_press(|s: &mut S| {
+            if let Some(state) = s.record_state_mut() {
+                state.toggle_pause();
+            }
+        })
+}
+
+/// Scrolling live waveform card (REC-06): shares the exact ruler and continuous 1-px solid
+/// waveform renderer used by the Edit pane, drawn in vermilion while recording and ink while
+/// paused.
+fn live_waveform_card(t: &Theme, take: &Take, paused: bool, width: f32, height: f32) -> El {
+    let recorded_secs = take.live_peaks.duration_secs();
+    let (win_start, win_end) = live_window_bounds(recorded_secs, width);
+    let view = edit::View {
+        start_secs: win_start,
+        end_secs: win_end,
+    };
+
+    let ruler = edit::ruler_ticks_el(t, view, width)
+        .fill(t.canvas)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline);
+
+    let wave_color = if paused { t.waveform } else { t.signal };
+    let shape = live_waveform_shape(
+        &take.live_peaks,
+        &take.pause_seams,
+        view,
+        width,
+        height,
+        wave_color,
+        t.hairline,
+        t.text_muted,
+        t.signal,
+    );
+
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(220.0)
+        .radius(radius::MD)
+        .fill(t.surface)
+        .border(1.0, t.hairline)
+        .clip_rounded(radius::MD)
+        .child(ruler)
+        .child(
+            el().w_full()
+                .grow(1.0)
+                .child(canvas(shape).key("record-waveform").w_full().h_full()),
+        )
+}
+
+/// Visible `[start_secs, end_secs]` window for the live waveform at `width` pt.
+/// Scrolls once the head crosses 70% of the canvas (REC-06).
+fn live_window_bounds(recorded_secs: f64, width: f32) -> (f64, f64) {
+    let span = (f64::from(width.max(320.0)) / LIVE_WAVE_PX_PER_SEC).max(8.0);
+    let anchor = span * LIVE_WAVE_HEAD_FRACTION;
+    if recorded_secs > anchor {
+        let start = recorded_secs - anchor;
+        (start, start + span)
+    } else {
+        (0.0, span)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn live_waveform_shape(
+    peaks: &LivePeaks,
+    pause_seams: &[usize],
+    view: edit::View,
+    width: f32,
+    height: f32,
+    wave_color: Color,
+    zero_color: Color,
+    seam_color: Color,
+    head_color: Color,
+) -> Shape {
+    let mut shape = edit::waveform_shape_for_view(
+        peaks.sample_rate(),
+        peaks.frames(),
+        view,
+        width,
+        height,
+        wave_color,
+        zero_color,
+        |start, end, columns| peaks.columns(start, end, columns),
+    );
+
+    let sr = f64::from(peaks.sample_rate().max(1));
+    // Subtle vertical hairlines where the take was paused and resumed.
+    for &seam_frame in pause_seams {
+        let seam_secs = seam_frame as f64 / sr;
+        if seam_secs >= view.start_secs && seam_secs <= view.end_secs {
+            let x = view.time_to_x(seam_secs, width);
+            shape = shape.rect([x, 0.0, 1.0, height], seam_color.alpha(0.55));
+        }
+    }
+
+    // Live head vertical line.
+    let head_x = view
+        .time_to_x(peaks.duration_secs(), width)
+        .clamp(0.0, (width - 2.0).max(0.0));
+    shape = shape.rect([head_x, 0.0, 2.0, height], head_color);
+    shape
+}
+
 fn record_button<S: Host>(t: &Theme, state: &State) -> El {
-    let recording = matches!(state.status, Status::Recording);
-    // A take already running can always be stopped, even after its input vanished. Otherwise the
-    // button is live only while the device is running (REC-05).
-    let live = recording || state.recorder.as_ref().is_some_and(Recorder::is_running);
-    let (size, shape, glyph) = if recording {
+    let active = state.is_recording();
+    // A take already running (or paused) can always be stopped, even after its input vanished.
+    // Otherwise the button is live only while the device is running (REC-05).
+    let live = active || state.recorder.as_ref().is_some_and(Recorder::is_running);
+    let (size, shape, glyph) = if active {
         // REC-06: the round record button becomes a 72 pt stop square.
         (72.0, radius::MD, icon_at(Glyph::Stop, t.record_glyph, 2.0))
     } else {
@@ -1212,7 +1527,7 @@ fn record_button<S: Host>(t: &Theme, state: &State) -> El {
         .center()
         .fill(t.signal)
         .role("button")
-        .label(if recording { "Stop" } else { "Record" })
+        .label(if active { "Stop" } else { "Record" })
         .child(glyph);
 
     if live {
@@ -1223,7 +1538,7 @@ fn record_button<S: Host>(t: &Theme, state: &State) -> El {
             .press_motion(MOTION, MOTION)
             .focusable(true)
             .focus_ring(2.0, 2.0, t.text)
-            .help(if recording {
+            .help(if active {
                 "Stop recording"
             } else {
                 "Start recording"
@@ -1269,6 +1584,7 @@ fn status_area<S: Host>(t: &Theme, state: &State) -> El {
     column.child(match &state.status {
         Status::Failed(message) => error_row::<S>(t, message),
         Status::Recording => status_line(t, t.signal, "Recording"),
+        Status::Paused => status_line(t, t.warning, "Paused"),
         Status::Saved { seconds, file, .. } => status_line(
             t,
             t.ready,
@@ -1374,6 +1690,7 @@ fn format_saved_time(seconds: f64) -> String {
 }
 
 /// Seconds from the device frame delta. A zero rate has no duration.
+#[cfg(test)]
 fn elapsed_seconds(captured: u64, start: u64, sample_rate: u32) -> f64 {
     if sample_rate == 0 {
         return 0.0;
@@ -1729,5 +2046,83 @@ mod tests {
         assert_eq!(load_saved_device_from(&file), None, "blank file is None");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_and_resume_toggle_with_p_and_keep_take_active() {
+        let mut state = unrecorded();
+        let mut tx = Tx::default();
+        // Idle screen ignores P.
+        assert!(!on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Text("p".into()),
+                mods: Default::default(),
+            },
+            &mut tx
+        ));
+
+        state.status = Status::Recording;
+        assert!(on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Text("p".into()),
+                mods: Default::default(),
+            },
+            &mut tx
+        ));
+        assert!(state.is_paused(), "P pauses an active recording");
+        assert!(state.is_recording(), "paused take still counts as active");
+
+        assert!(on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Text("P".into()),
+                mods: Default::default(),
+            },
+            &mut tx
+        ));
+        assert!(!state.is_paused(), "second P resumes recording");
+        assert!(matches!(state.status, Status::Recording));
+    }
+
+    #[test]
+    fn live_window_scrolls_after_head_passes_seventy_percent() {
+        // 1200 pt at 120 pt/s = 10 s visible window; 70% anchor = 7 s.
+        let (start, end) = live_window_bounds(3.0, 1200.0);
+        assert_eq!(start, 0.0);
+        assert!((end - 10.0).abs() < 1e-6);
+
+        let (start, end) = live_window_bounds(12.0, 1200.0);
+        assert!(
+            (start - 5.0).abs() < 1e-6,
+            "head pinned at 70% (7 s into window)"
+        );
+        assert!((end - 15.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn live_waveform_matches_edit_waveform_geometry() {
+        let samples: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.03).sin() * 0.7).collect();
+        let batch = aura_wave::Peaks::build(&samples, 48_000);
+        let mut live = LivePeaks::new(48_000);
+        for chunk in samples.chunks(512) {
+            live.push(chunk);
+        }
+
+        let view = edit::View {
+            start_secs: 0.0,
+            end_secs: 2.0,
+        };
+        let edit_rects = edit::waveform_rects_view(&batch, view, 600.0, 240.0);
+        let live_rects = edit::waveform_rects_for_view(
+            live.sample_rate(),
+            live.frames(),
+            view,
+            600.0,
+            240.0,
+            |start, end, columns| live.columns(start, end, columns),
+        );
+        assert_eq!(live_rects, edit_rects);
     }
 }
