@@ -49,7 +49,8 @@ use crate::autosave::{self, Autosave, SaveState};
 use crate::components::{
     ChipTone, SliderSpec, button_icon, button_primary, button_primary_toolbar, button_quiet,
     button_secondary, button_toolbar, button_with_icon, chip, input_field, menu_row, popover,
-    segmented, segmented_with_disabled, slider, title_bar_with, toast_action, toggle,
+    segmented, segmented_compact, segmented_with_disabled, slider, title_bar_with, toast_action,
+    toggle,
 };
 use crate::icons::{Glyph, icon, icon_at};
 use crate::library;
@@ -7223,7 +7224,7 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
         .gap(space::XS)
         .child(control_label(t, "Preset"))
         .child(
-            segmented::<S>(
+            segmented_compact::<S>(
                 t,
                 &preset_labels,
                 usize::MAX,
@@ -7237,6 +7238,7 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
                     }
                 },
             )
+            .w_full()
             .key("cleanup-presets"),
         );
 

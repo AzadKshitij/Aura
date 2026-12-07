@@ -115,10 +115,54 @@ pub fn segmented_with_disabled<S: 'static>(
     disabled: bool,
     on_pick: impl Fn(&mut S, usize) + 'static,
 ) -> El {
+    segmented_impl(
+        t,
+        options,
+        options_disabled,
+        selected,
+        label,
+        disabled,
+        false,
+        on_pick,
+    )
+}
+
+/// A compact segmented switch with mockup 10's preset bar metrics: a 34 pt track, 2 pt
+/// inset, 30 pt segments with 8 pt side padding and a 12 pt label. The tighter segment
+/// lets four labels share a 312 pt sheet without growing past its edge.
+pub fn segmented_compact<S: 'static>(
+    t: &Theme,
+    options: &[&str],
+    selected: usize,
+    label: &str,
+    disabled: bool,
+    on_pick: impl Fn(&mut S, usize) + 'static,
+) -> El {
+    segmented_impl(t, options, &[], selected, label, disabled, true, on_pick)
+}
+
+/// The shared body of every segmented switch. `compact` swaps the default 40 pt track
+/// for the 34 pt preset-bar metrics.
+#[allow(clippy::too_many_arguments)]
+fn segmented_impl<S: 'static>(
+    t: &Theme,
+    options: &[&str],
+    options_disabled: &[bool],
+    selected: usize,
+    label: &str,
+    disabled: bool,
+    compact: bool,
+    on_pick: impl Fn(&mut S, usize) + 'static,
+) -> El {
+    let (track_h, track_pad, segment_h, segment_px, label_size) = if compact {
+        (34.0, 2.0, 30.0, 8.0, 12.0)
+    } else {
+        (40.0, 3.0, 34.0, space::SM + 4.0, 14.0)
+    };
     let pick: PickFn<S> = Rc::new(on_pick);
     let mut track = row()
-        .h(40.0)
-        .padding(3.0)
+        .h(track_h)
+        .padding(track_pad)
         .radius(radius::MD)
         .fill(t.surface_subtle)
         .role("radiogroup")
@@ -128,9 +172,9 @@ pub fn segmented_with_disabled<S: 'static>(
         let active = i == selected;
         let option_off = options_disabled.get(i).copied().unwrap_or(false);
         let mut segment = row()
-            .h(34.0)
+            .h(segment_h)
             .grow(1.0)
-            .px(space::SM + 4.0)
+            .px(segment_px)
             .radius(radius::SM)
             .center()
             .role("radio")
@@ -139,7 +183,7 @@ pub fn segmented_with_disabled<S: 'static>(
             .child(
                 text(*option)
                     .nowrap()
-                    .font(t.ui(14.0, 500.0))
+                    .font(t.ui(label_size, 500.0))
                     .color(if active { t.canvas } else { t.text }),
             );
         if active {
