@@ -268,6 +268,7 @@ impl Project {
                 label,
             },
         );
+        renumber_default_markers(&mut self.markers);
         self.redo.clear();
         insert_at
     }
@@ -294,6 +295,7 @@ impl Project {
         }
         self.record_undo();
         self.markers.remove(index);
+        renumber_default_markers(&mut self.markers);
         self.redo.clear();
         true
     }
@@ -349,6 +351,7 @@ impl Project {
                 }
             }
         }
+        renumber_default_markers(&mut self.markers);
         self.edits.extend_from_slice(edits);
         self.redo.clear();
     }
@@ -519,6 +522,29 @@ fn sanitize_marker_label(raw: String, fallback_number: usize) -> String {
     } else {
         trimmed.chars().take(60).collect()
     }
+}
+
+/// Rewrite generated `"Marker N"` labels so they read in time order after a structural
+/// change. Only labels that are exactly a generated default are renumbered; custom labels
+/// stay untouched (and still count as a position, so defaults after them keep their index).
+fn renumber_default_markers(markers: &mut [Marker]) {
+    for (index, marker) in markers.iter_mut().enumerate() {
+        if is_default_marker_label(&marker.label) {
+            marker.label = format!("Marker {}", index + 1);
+        }
+    }
+}
+
+/// Whether `label` is exactly a generated default: `"Marker "` followed by one or more
+/// ASCII digits.
+fn is_default_marker_label(label: &str) -> bool {
+    if let Some(digits) = label.strip_prefix("Marker ")
+        && !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
+    false
 }
 
 /// Shift downstream markers left when `r` is ripple-deleted, dropping any markers strictly
@@ -2047,7 +2073,8 @@ mod tests {
         assert_eq!(i_early, 0);
         assert_eq!(project.markers().len(), 2);
         assert_eq!(project.markers()[0].frame, 200);
-        assert_eq!(project.markers()[0].label, "Marker 2");
+        // The early insert is a default label, so it renumbers to the first time slot.
+        assert_eq!(project.markers()[0].label, "Marker 1");
         assert_eq!(project.markers()[1].frame, 800);
         assert_eq!(project.markers()[1].label, "Outro");
 
@@ -2061,14 +2088,82 @@ mod tests {
         assert!(project.remove_marker(1));
         assert_eq!(project.markers().len(), 1);
 
-        // Undo remove -> restores Outro; undo rename -> restores Marker 2; undo add -> 1 marker.
+        // Undo remove -> restores Outro; undo rename -> restores Marker 1; redo re-applies Intro.
         assert!(project.undo());
         assert_eq!(project.markers().len(), 2);
         assert_eq!(project.markers()[1].label, "Outro");
         assert!(project.undo());
-        assert_eq!(project.markers()[0].label, "Marker 2");
+        assert_eq!(project.markers()[0].label, "Marker 1");
         assert!(project.redo());
         assert_eq!(project.markers()[0].label, "Intro");
+    }
+
+    #[test]
+    fn inserting_a_marker_between_keeps_frames_and_renumbers_defaults() {
+        let mut project = mono(&[0.0; 1000]);
+        project.add_marker(200, "");
+        project.add_marker(800, "");
+        project.add_marker(500, "");
+        let pins: Vec<(usize, &str)> = project
+            .markers()
+            .iter()
+            .map(|marker| (marker.frame, marker.label.as_str()))
+            .collect();
+        assert_eq!(
+            pins,
+            vec![(200, "Marker 1"), (500, "Marker 2"), (800, "Marker 3")],
+            "each marker stays at its frame and only the new pin appears"
+        );
+
+        // A custom label is kept verbatim; only the generated defaults renumber.
+        project.add_marker(300, "Intro");
+        let pins: Vec<(usize, &str)> = project
+            .markers()
+            .iter()
+            .map(|marker| (marker.frame, marker.label.as_str()))
+            .collect();
+        assert_eq!(
+            pins,
+            vec![
+                (200, "Marker 1"),
+                (300, "Intro"),
+                (500, "Marker 3"),
+                (800, "Marker 4"),
+            ]
+        );
+    }
+
+    #[test]
+    fn removing_a_marker_renumbers_remaining_defaults() {
+        let mut project = mono(&[0.0; 1000]);
+        project.add_marker(200, "");
+        project.add_marker(500, "");
+        project.add_marker(800, "");
+        assert!(project.remove_marker(1));
+        let pins: Vec<(usize, &str)> = project
+            .markers()
+            .iter()
+            .map(|marker| (marker.frame, marker.label.as_str()))
+            .collect();
+        assert_eq!(pins, vec![(200, "Marker 1"), (800, "Marker 2")]);
+    }
+
+    #[test]
+    fn ripple_delete_keeps_default_labels_in_time_order() {
+        let mut project = mono(&[0.0; 1000]);
+        project.add_marker(100, "");
+        project.add_marker(500, "");
+        project.add_marker(900, "");
+        // Delete [400, 600): drops the 500 marker, shifts the 900 marker to 700.
+        project.push(Edit::Delete {
+            range: Range::new(400, 600),
+        });
+        let pins: Vec<(usize, &str)> = project
+            .markers()
+            .iter()
+            .map(|marker| (marker.frame, marker.label.as_str()))
+            .collect();
+        assert_eq!(pins, vec![(100, "Marker 1"), (700, "Marker 2")]);
     }
 
     #[test]

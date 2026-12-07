@@ -14710,4 +14710,33 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn dropping_a_marker_between_two_keeps_positions() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000 * 3], 8_000, "edit-marker-between");
+
+        state.seek_frames(8_000);
+        assert_eq!(state.drop_marker(), Some(0));
+        state.seek_frames(24_000);
+        assert_eq!(state.drop_marker(), Some(1));
+        state.seek_frames(16_000);
+        assert_eq!(state.drop_marker(), Some(1));
+
+        let pins: Vec<(usize, &str)> = state
+            .markers()
+            .iter()
+            .map(|marker| (marker.frame, marker.label.as_str()))
+            .collect();
+        assert_eq!(
+            pins,
+            vec![
+                (8_000, "Marker 1"),
+                (16_000, "Marker 2"),
+                (24_000, "Marker 3"),
+            ],
+            "existing pins keep their frames and default labels read in time order"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
 }
