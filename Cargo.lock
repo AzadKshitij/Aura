@@ -531,6 +531,7 @@ name = "aura-audio"
 version = "0.0.1"
 dependencies = [
  "aura-doc",
+ "aura-dsp",
  "aura-io",
  "cpal",
  "thiserror 2.0.21",

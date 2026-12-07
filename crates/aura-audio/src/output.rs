@@ -31,11 +31,13 @@
 //!
 //! # Sample rate
 //!
-//! The negotiated configuration must match the take's sample rate. Resampling
-//! is a later slice, so when the device offers nothing at the take's rate,
-//! [`Output::new`] returns [`OutputError::NoMatchingSampleRate`] rather than
-//! playing at the wrong speed. For the same reason the take's rate must not
-//! change across [`Output::sync`] calls.
+//! When the output device offers the take's exact sample rate, audio plays
+//! directly with zero resampling. When the device only supports other rates
+//! (such as 44.1 kHz Bluetooth headphones or a 96 kHz DAC), [`Output`] picks
+//! the closest writable sample rate and resamples the cached playback buffer
+//! via [`aura_dsp::resample::resample_to`]. Frame positions (`seek_frames`,
+//! `set_stop_at`, `position_frames`) stay in take frames so callers never need
+//! to care about the device's native rate.
 //!
 //! # Monitor mute (EDT-17)
 //!
@@ -50,6 +52,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use aura_doc::Project;
+use aura_dsp::resample::{resample_to, scaled_len};
 use aura_io::Wav;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize};
@@ -119,19 +122,15 @@ pub enum OutputError {
     /// The device's supported configurations could not be queried.
     #[error("could not query the output device's formats: {0}")]
     SupportedConfigs(#[source] cpal::Error),
-    /// No device configuration offers the take's sample rate. Resampling is not
-    /// implemented yet, so playback would otherwise run at the wrong speed.
-    #[error(
-        "the output device has no configuration at {requested} Hz \
-         (resampling is not implemented yet)"
-    )]
+    /// The device reports no usable sample-rate configuration at all.
+    #[error("the output device has no usable configuration for {requested} Hz playback")]
     NoMatchingSampleRate {
         /// The take's sample rate, in Hz.
         requested: u32,
     },
-    /// Configurations exist at the take's rate but none uses a sample format
+    /// Configurations exist on the device but none uses a sample format
     /// this backend can write (32-bit float, 16-bit signed or 16-bit unsigned).
-    #[error("the output device has no writable sample format at {requested} Hz")]
+    #[error("the output device has no writable sample format for {requested} Hz playback")]
     NoSupportedSampleFormat {
         /// The take's sample rate, in Hz.
         requested: u32,
@@ -183,40 +182,41 @@ fn format_priority(format: SampleFormat) -> Option<u8> {
     }
 }
 
-/// Choose a supported configuration at `target_rate`.
+/// Choose the best supported configuration for `target_rate`.
 ///
-/// Among the ranges covering the rate, prefers a writable sample format (float
-/// first) and then the channel count closest to stereo. Ties keep the first
-/// range in device order, which makes the choice deterministic.
+/// Prefers an exact sample-rate match (`distance == 0`), otherwise the closest
+/// supported rate the device offers (which [`Output`] resamples to via
+/// `aura-dsp`). Within equal rate distance, prefers a writable sample format
+/// (float first) and then the channel count closest to stereo. Ties keep the
+/// first range in device order, so the choice is deterministic.
 fn select_config(
     ranges: &[ConfigRange],
     target_rate: u32,
 ) -> Result<NegotiatedConfig, OutputError> {
-    let mut best: Option<(u8, u16, NegotiatedConfig)> = None;
-    let mut saw_matching_rate = false;
+    let mut best: Option<(u32, u8, u16, NegotiatedConfig)> = None;
+    let mut saw_valid_range = false;
 
     for range in ranges {
-        if target_rate < range.min_rate || target_rate > range.max_rate {
+        if range.channels == 0 || range.min_rate == 0 || range.max_rate < range.min_rate {
             continue;
         }
-        saw_matching_rate = true;
+        saw_valid_range = true;
 
         let Some(priority) = format_priority(range.sample_format) else {
             continue;
         };
-        let distance = range.channels.abs_diff(2);
-        let better = match &best {
-            None => true,
-            Some((best_priority, best_distance, _)) => {
-                (priority, distance) < (*best_priority, *best_distance)
-            }
-        };
+        let rate = target_rate.clamp(range.min_rate, range.max_rate);
+        let rate_distance = rate.abs_diff(target_rate);
+        let channel_distance = range.channels.abs_diff(2);
+        let key = (rate_distance, priority, channel_distance);
+        let better = best.is_none_or(|(br, bp, bc, _)| key < (br, bp, bc));
         if better {
             best = Some((
+                rate_distance,
                 priority,
-                distance,
+                channel_distance,
                 NegotiatedConfig {
-                    sample_rate: target_rate,
+                    sample_rate: rate,
                     channels: range.channels,
                     sample_format: range.sample_format,
                 },
@@ -224,10 +224,10 @@ fn select_config(
         }
     }
 
-    if let Some((_, _, config)) = best {
+    if let Some((_, _, _, config)) = best {
         return Ok(config);
     }
-    if saw_matching_rate {
+    if saw_valid_range {
         return Err(OutputError::NoSupportedSampleFormat {
             requested: target_rate,
         });
@@ -235,6 +235,55 @@ fn select_config(
     Err(OutputError::NoMatchingSampleRate {
         requested: target_rate,
     })
+}
+
+/// Resample `wav` to `target_rate` using `aura-dsp`'s resampler when rates
+/// differ; returns an `Arc::clone` with zero work when rates already match.
+fn resample_wav(wav: &Arc<Wav>, target_rate: u32) -> Arc<Wav> {
+    if wav.sample_rate == target_rate || wav.sample_rate == 0 || target_rate == 0 {
+        return Arc::clone(wav);
+    }
+    let channels = usize::from(wav.channels);
+    if channels == 0 || wav.samples.is_empty() {
+        return Arc::new(Wav {
+            sample_rate: target_rate,
+            channels: wav.channels,
+            samples: Vec::new(),
+        });
+    }
+    let frames = wav.frames();
+    let target_frames = scaled_len(frames, wav.sample_rate, target_rate);
+    let samples = if channels == 1 {
+        resample_to(&wav.samples, target_frames)
+    } else {
+        let mut out = vec![0.0_f32; target_frames * channels];
+        let mut channel_buf = Vec::with_capacity(frames);
+        for channel in 0..channels {
+            channel_buf.clear();
+            for frame in 0..frames {
+                channel_buf.push(wav.samples[frame * channels + channel]);
+            }
+            let resampled = resample_to(&channel_buf, target_frames);
+            for (frame, sample) in resampled.into_iter().enumerate() {
+                out[frame * channels + channel] = sample;
+            }
+        }
+        out
+    };
+    Arc::new(Wav {
+        sample_rate: target_rate,
+        channels: wav.channels,
+        samples,
+    })
+}
+
+/// Convert a frame index between `from_rate` and `to_rate`.
+fn scale_frame(frame: usize, from_rate: u32, to_rate: u32) -> usize {
+    if from_rate == 0 || to_rate == 0 || from_rate == to_rate {
+        frame
+    } else {
+        scaled_len(frame, from_rate, to_rate)
+    }
 }
 
 /// Request a 10 ms fixed buffer when the device's range allows it, otherwise
@@ -456,6 +505,9 @@ pub struct Output {
     /// device callback so a mute is one relaxed store and never locks the audio thread.
     monitor: Arc<AtomicU32>,
     device_name: String,
+    /// Sample rate of the take (project) frames exposed to callers.
+    take_rate: u32,
+    /// Negotiated sample rate of the output stream.
     sample_rate: u32,
     channels: u16,
     buffer_size: Option<u32>,
@@ -465,9 +517,10 @@ pub struct Output {
 impl Output {
     /// Open the default output device and take ownership of `player`.
     ///
-    /// The configuration is chosen to match the take's sample rate; if none is
-    /// available, this returns [`OutputError::NoMatchingSampleRate`].
-    pub fn new(player: Player) -> Result<Self, OutputError> {
+    /// Prefers the take's exact sample rate; when the device only supports
+    /// other rates, resamples playback audio to the closest writable rate so
+    /// playback runs at true speed on any hardware.
+    pub fn new(mut player: Player) -> Result<Self, OutputError> {
         let take_rate = player.preview().sample_rate();
         let take_channels = usize::from(player.preview().channels()).max(1);
 
@@ -498,6 +551,11 @@ impl Output {
             .ok_or(OutputError::NoMatchingSampleRate {
                 requested: take_rate,
             })?;
+
+        if take_rate != negotiated.sample_rate {
+            let resampled = resample_wav(player.preview().wav(), negotiated.sample_rate);
+            player.install_resampled(resampled, take_rate, negotiated.sample_rate);
+        }
 
         let requested_buffer = select_buffer_size(chosen.buffer_size(), negotiated.sample_rate);
         let config = StreamConfig {
@@ -549,6 +607,7 @@ impl Output {
             player: shared,
             monitor,
             device_name,
+            take_rate,
             sample_rate: negotiated.sample_rate,
             channels: negotiated.channels,
             buffer_size,
@@ -561,7 +620,7 @@ impl Output {
         &self.device_name
     }
 
-    /// Negotiated sample rate, in Hz (equal to the take's rate).
+    /// Negotiated device sample rate, in Hz.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -582,29 +641,22 @@ impl Output {
         self.buffer_fixed
     }
 
-    /// Refresh the shared player from `project`, applying any new edits.
+    /// Refresh the shared player from `project`, applying any new edits and
+    /// resampling to the device's sample rate when needed.
     ///
     /// Reuses [`Player::sync`], which re-renders the edit list and keeps a
     /// paused transport at a clamped position. Returns whether a re-render
     /// happened.
-    ///
-    /// The render runs while the player lock is held, so a syncing call can
-    /// starve the device callback; while it cannot lock, the callback writes
-    /// silence, which may be heard as a brief drop while the edit is applied.
-    /// The project's sample rate must stay equal to the negotiated rate
-    /// (resampling is not implemented yet).
     pub fn sync(&self, project: &Project) -> bool {
-        sync_player(&self.player, project)
+        sync_player(&self.player, project, self.sample_rate)
     }
 
     /// Adopt an already-rendered take into the shared player without rendering (D-18).
     ///
-    /// Takes the same lock as [`Output::sync`] and behaves the same afterwards: the transport is
-    /// rebuilt paused at the old position, clamped to the new length. Returns whether the adopted
-    /// audio differs from the cache. The caller guarantees `rendered` is `project`'s render and
-    /// that the project's sample rate still matches the negotiated device rate.
+    /// When the device's sample rate differs from the take's rate, resampling runs
+    /// before taking the player lock so the audio callback is not blocked.
     pub fn adopt(&self, project: &Project, rendered: Arc<Wav>) -> bool {
-        adopt_player(&self.player, project, rendered)
+        adopt_player(&self.player, project, rendered, self.sample_rate)
     }
 
     /// Start playback from the current position (EDT-21).
@@ -632,14 +684,16 @@ impl Output {
         self.run(Command::SeekSecs(secs));
     }
 
-    /// Seek to `frame`, clamped to the take. Keeps the play state.
+    /// Seek to `frame` (in take frames), clamped to the take. Keeps the play state.
     pub fn seek_frames(&self, frame: usize) {
-        self.run(Command::SeekFrames(frame));
+        let device_frame = scale_frame(frame, self.take_rate, self.sample_rate);
+        self.run(Command::SeekFrames(device_frame));
     }
 
-    /// Stop this play run at `frame`, or clear the limit with `None`.
+    /// Stop this play run at `frame` (in take frames), or clear the limit with `None`.
     pub fn set_stop_at(&self, frame: Option<usize>) {
-        self.run(Command::StopAt(frame));
+        let device_frame = frame.map(|frame| scale_frame(frame, self.take_rate, self.sample_rate));
+        self.run(Command::StopAt(device_frame));
     }
 
     /// Whether playback is currently running.
@@ -667,9 +721,10 @@ impl Output {
         f32::from_bits(self.monitor.load(Ordering::Relaxed))
     }
 
-    /// Current position, in frames.
+    /// Current position, in take frames.
     pub fn position_frames(&self) -> usize {
-        self.lock_player().transport().position_frames()
+        let device_frame = self.lock_player().transport().position_frames();
+        scale_frame(device_frame, self.sample_rate, self.take_rate)
     }
 
     /// Current position, in seconds.
@@ -696,16 +751,35 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
-/// Refresh the shared player from `project` (see [`Output::sync`]), testable
-/// without a device.
-fn sync_player(shared: &Mutex<Player>, project: &Project) -> bool {
-    lock_recover(shared).sync(project)
+/// Refresh the shared player from `project` at `device_rate` (see [`Output::sync`]),
+/// testable without a device.
+fn sync_player(shared: &Mutex<Player>, project: &Project, device_rate: u32) -> bool {
+    if !lock_recover(shared).preview().is_stale(project) {
+        return false;
+    }
+    let rendered = Arc::new(project.render());
+    let source_ptr = Arc::as_ptr(&rendered) as usize;
+    let playback_wav = resample_wav(&rendered, device_rate);
+    lock_recover(shared).adopt_resampled(project, source_ptr, playback_wav)
 }
 
-/// Adopt a pre-rendered take into the shared player (see [`Output::adopt`]),
+/// Adopt a pre-rendered take into the shared player at `device_rate` (see [`Output::adopt`]),
 /// testable without a device.
-fn adopt_player(shared: &Mutex<Player>, project: &Project, rendered: Arc<Wav>) -> bool {
-    lock_recover(shared).adopt(project, rendered)
+fn adopt_player(
+    shared: &Mutex<Player>,
+    project: &Project,
+    rendered: Arc<Wav>,
+    device_rate: u32,
+) -> bool {
+    let source_ptr = Arc::as_ptr(&rendered) as usize;
+    {
+        let player = lock_recover(shared);
+        if player.preview().source_ptr_matches(source_ptr) && !player.preview().is_stale(project) {
+            return false;
+        }
+    }
+    let playback_wav = resample_wav(&rendered, device_rate);
+    lock_recover(shared).adopt_resampled(project, source_ptr, playback_wav)
 }
 
 impl Drop for Output {
@@ -801,9 +875,22 @@ mod tests {
     }
 
     #[test]
-    fn select_config_without_the_rate_is_a_typed_error() {
-        let ranges = [range(44_100, 44_100, 2, SampleFormat::F32)];
-        let error = select_config(&ranges, RATE).expect_err("48000 is not offered");
+    fn select_config_falls_back_to_closest_rate_for_resampling() {
+        let ranges = [
+            range(44_100, 44_100, 2, SampleFormat::F32),
+            range(96_000, 96_000, 2, SampleFormat::F32),
+        ];
+        let chosen = select_config(&ranges, RATE).expect("44.1 kHz is closest to 48 kHz");
+        assert_eq!(
+            chosen,
+            NegotiatedConfig {
+                sample_rate: 44_100,
+                channels: 2,
+                sample_format: SampleFormat::F32,
+            }
+        );
+
+        let error = select_config(&[], RATE).expect_err("empty ranges cannot negotiate");
         assert!(
             matches!(
                 error,
@@ -811,9 +898,18 @@ mod tests {
             ),
             "unexpected error: {error:?}"
         );
+    }
+
+    #[test]
+    fn select_config_without_writable_format_is_a_typed_error() {
+        let ranges = [range(44_100, 48_000, 2, SampleFormat::F64)];
+        let error = select_config(&ranges, RATE).expect_err("f64 is not writable");
         assert!(
-            error.to_string().contains("48000"),
-            "the message names the requested rate: {error}"
+            matches!(
+                error,
+                OutputError::NoSupportedSampleFormat { requested: 48_000 }
+            ),
+            "unexpected error: {error:?}"
         );
     }
 
@@ -1052,7 +1148,7 @@ mod tests {
         let shared = Mutex::new(player);
 
         assert!(
-            !sync_player(&shared, &project),
+            !sync_player(&shared, &project, RATE),
             "an unchanged project settles"
         );
 
@@ -1060,7 +1156,7 @@ mod tests {
             range: Range::new(0, 2),
         });
         assert!(
-            sync_player(&shared, &project),
+            sync_player(&shared, &project, RATE),
             "an edit refreshes the cache"
         );
         {
@@ -1097,7 +1193,7 @@ mod tests {
 
         let same = Arc::clone(shared.lock().unwrap().preview().wav());
         assert!(
-            !adopt_player(&shared, &project, same),
+            !adopt_player(&shared, &project, same, RATE),
             "adopting the same render settles"
         );
 
@@ -1111,7 +1207,7 @@ mod tests {
             samples: vec![7.0, 8.0],
         });
         assert!(
-            adopt_player(&shared, &project, marked),
+            adopt_player(&shared, &project, marked, RATE),
             "a different render refreshes the cache"
         );
         {
@@ -1138,5 +1234,63 @@ mod tests {
             [7.0, 7.0, 8.0, 8.0],
             "the callback plays the adopted samples"
         );
+    }
+
+    #[test]
+    fn resample_wav_adapts_rate_and_preserves_duration() {
+        let take = Arc::new(Wav {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: (0..4_800).map(|i| (i as f32 * 0.02).sin() * 0.5).collect(),
+        });
+
+        let same = resample_wav(&take, 48_000);
+        assert!(
+            Arc::ptr_eq(&take, &same),
+            "matching rate is a zero-copy clone"
+        );
+
+        let at_44k = resample_wav(&take, 44_100);
+        assert_eq!(at_44k.sample_rate, 44_100);
+        assert_eq!(at_44k.channels, 1);
+        assert_eq!(at_44k.frames(), 4_410, "0.1 s at 44.1 kHz");
+        assert!(at_44k.samples.iter().all(|s| s.is_finite()));
+        assert!((at_44k.duration_secs() - take.duration_secs()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn resampled_sync_and_adopt_keep_cache_settled_and_frame_mapping_roundtrips() {
+        let device_rate = 44_100;
+        let project = Project::new(Wav {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.25; 4_800],
+        });
+        let mut player = Player::new(&project);
+        let initial = resample_wav(player.preview().wav(), device_rate);
+        player.install_resampled(initial, 48_000, device_rate);
+        let shared = Mutex::new(player);
+
+        assert!(
+            !sync_player(&shared, &project, device_rate),
+            "cache key tracks the project rate, not the resampled playback rate"
+        );
+        assert_eq!(shared.lock().unwrap().preview().frames(), 4_410);
+
+        let rendered = Arc::new(project.render());
+        assert!(adopt_player(
+            &shared,
+            &project,
+            Arc::clone(&rendered),
+            device_rate
+        ));
+        assert!(
+            !adopt_player(&shared, &project, rendered, device_rate),
+            "re-adopting the same unresampled Arc is a no-op"
+        );
+
+        let dev_frame = scale_frame(2_400, 48_000, device_rate);
+        assert_eq!(dev_frame, 2_205);
+        assert_eq!(scale_frame(dev_frame, device_rate, 48_000), 2_400);
     }
 }

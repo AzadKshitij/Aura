@@ -89,10 +89,50 @@ impl Player {
     /// is cleared, exactly as [`Player::sync`] does after its refresh. Returns whether the
     /// adopted audio differs from the current cache (a different `Arc` or different edits).
     pub fn adopt(&mut self, project: &Project, rendered: Arc<Wav>) -> bool {
-        if Arc::ptr_eq(self.preview.wav(), &rendered) && !self.preview.is_stale(project) {
+        if self.preview.matches_source_arc(&rendered) && !self.preview.is_stale(project) {
             return false;
         }
         self.preview.adopt(project, rendered);
+        let position = self.transport.position_frames();
+        let mut transport = Transport::new(self.preview.frames(), self.preview.channels());
+        transport.seek_frames(position);
+        self.transport = transport;
+        true
+    }
+
+    /// Replace the cached buffer with a device-rate resampled buffer, scaling the
+    /// current transport position from `from_rate` to `to_rate`.
+    pub(crate) fn install_resampled(
+        &mut self,
+        playback_wav: Arc<Wav>,
+        from_rate: u32,
+        to_rate: u32,
+    ) {
+        let old_pos = self.transport.position_frames();
+        let scaled_pos = if from_rate == 0 || to_rate == 0 || from_rate == to_rate {
+            old_pos
+        } else {
+            aura_dsp::resample::scaled_len(old_pos, from_rate, to_rate)
+        };
+        self.preview.replace_playback_wav(playback_wav);
+        let mut transport = Transport::new(self.preview.frames(), self.preview.channels());
+        transport.seek_frames(scaled_pos);
+        self.transport = transport;
+    }
+
+    /// Adopt a playback-rate buffer rendered from `project`, preserving the device-rate
+    /// transport position clamped to the new length.
+    pub(crate) fn adopt_resampled(
+        &mut self,
+        project: &Project,
+        source_ptr: usize,
+        playback_wav: Arc<Wav>,
+    ) -> bool {
+        if self.preview.source_ptr_matches(source_ptr) && !self.preview.is_stale(project) {
+            return false;
+        }
+        self.preview
+            .adopt_with_source(project, source_ptr, playback_wav);
         let position = self.transport.position_frames();
         let mut transport = Transport::new(self.preview.frames(), self.preview.channels());
         transport.seek_frames(position);

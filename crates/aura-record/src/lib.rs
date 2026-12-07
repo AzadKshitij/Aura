@@ -47,13 +47,15 @@
 
 mod meter;
 
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, FromSample, Sample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig,
+    BufferSize, DeviceId, FromSample, Sample, SampleFormat, SizedSample, StreamConfig,
+    SupportedStreamConfig,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use thiserror::Error;
@@ -74,6 +76,15 @@ pub enum RecordError {
     /// The host reports no default input device.
     #[error("no audio input device is available")]
     NoInputDevice,
+    /// Input devices could not be enumerated from the host.
+    #[error("could not list audio input devices: {0}")]
+    InputDevices(#[source] cpal::Error),
+    /// The explicitly requested input device is no longer connected or invalid.
+    #[error("the selected input device is no longer available ({id})")]
+    DeviceNotFound {
+        /// Stable device identifier that could not be resolved.
+        id: String,
+    },
     /// The device name could not be read.
     #[error("could not read the input device description: {0}")]
     DeviceDescription(#[source] cpal::Error),
@@ -435,18 +446,80 @@ where
         .map_err(RecordError::BuildStream)
 }
 
+/// Summary of one available audio input device (REC-01).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputDeviceInfo {
+    /// Stable identifier from `cpal::Device::id()`, suitable for saving in settings.
+    pub id: String,
+    /// Human-readable device name shown in the input picker.
+    pub name: String,
+    /// Default input sample rate reported by the device, if available.
+    pub default_sample_rate: Option<u32>,
+    /// Whether this device is currently the OS default input device.
+    pub is_default: bool,
+}
+
+/// List all available input devices, default device first and the rest sorted by name (REC-01).
+pub fn list_input_devices() -> Result<Vec<InputDeviceInfo>, RecordError> {
+    let host = cpal::default_host();
+    let default_id = host
+        .default_input_device()
+        .and_then(|device| device.id().ok())
+        .map(|id| id.to_string());
+
+    let mut devices = Vec::new();
+    for device in host.input_devices().map_err(RecordError::InputDevices)? {
+        let Ok(id) = device.id().map(|id| id.to_string()) else {
+            continue;
+        };
+        let Ok(description) = device.description() else {
+            continue;
+        };
+        let default_sample_rate = device
+            .default_input_config()
+            .ok()
+            .map(|config| config.sample_rate());
+        let is_default = default_id.as_deref() == Some(id.as_str());
+        devices.push(InputDeviceInfo {
+            id,
+            name: description.name().to_owned(),
+            default_sample_rate,
+            is_default,
+        });
+    }
+    sort_devices(&mut devices);
+    Ok(devices)
+}
+
+/// Deterministic ordering for the input picker: OS default first, then case-insensitive name,
+/// then stable ID as tiebreaker.
+fn sort_devices(devices: &mut [InputDeviceInfo]) {
+    devices.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 /// A live microphone capture stream producing mono `f32` frames.
 ///
-/// [`Recorder::new`] opens the default input device, negotiates a supported
-/// configuration and starts the stream. Frames accumulate in a fixed ring until
-/// [`Recorder::poll`] drains them; [`Recorder::level`] reads the meter without
-/// touching the ring. Dropping the recorder stops the stream.
+/// [`Recorder::new`] opens the default input device (or [`Recorder::open_device`]
+/// opens a specific device by ID), negotiates a supported configuration and starts
+/// the stream. Frames accumulate in a fixed ring until [`Recorder::poll`] drains
+/// them; [`Recorder::level`] reads the meter without touching the ring. Dropping
+/// the recorder stops the stream.
 pub struct Recorder {
     stream: cpal::Stream,
     shared: Arc<Shared>,
     consumer: Consumer<f32>,
     /// Preallocated drain buffer, at least as large as the ring.
     scratch: Vec<f32>,
+    device_id: Option<String>,
     device_name: String,
     sample_rate: u32,
     input_channels: u16,
@@ -465,6 +538,26 @@ impl Recorder {
         let device = host
             .default_input_device()
             .ok_or(RecordError::NoInputDevice)?;
+        Self::from_device(device)
+    }
+
+    /// Open a specific input device by the [`InputDeviceInfo::id`] returned from
+    /// [`list_input_devices`] (REC-01).
+    pub fn open_device(device_id: &str) -> Result<Self, RecordError> {
+        let host = cpal::default_host();
+        let parsed = DeviceId::from_str(device_id).map_err(|_| RecordError::DeviceNotFound {
+            id: device_id.to_owned(),
+        })?;
+        let device = host
+            .device_by_id(&parsed)
+            .ok_or_else(|| RecordError::DeviceNotFound {
+                id: device_id.to_owned(),
+            })?;
+        Self::from_device(device)
+    }
+
+    fn from_device(device: cpal::Device) -> Result<Self, RecordError> {
+        let device_id = device.id().ok().map(|id| id.to_string());
         let device_name = device
             .description()
             .map_err(RecordError::DeviceDescription)?
@@ -532,10 +625,16 @@ impl Recorder {
             shared,
             consumer,
             scratch,
+            device_id,
             device_name,
             sample_rate: negotiated.sample_rate,
             input_channels: negotiated.channels,
         })
+    }
+
+    /// Stable identifier of the open input device, if the backend reports one.
+    pub fn device_id(&self) -> Option<&str> {
+        self.device_id.as_deref()
     }
 
     /// Human-readable name of the input device.
@@ -953,5 +1052,57 @@ mod tests {
             0,
             "a stopped stream produces no new frames"
         );
+    }
+
+    #[test]
+    fn sort_devices_puts_default_first_then_alphabetical() {
+        let mut devices = vec![
+            InputDeviceInfo {
+                id: "wasapi:3".into(),
+                name: "USB Mic".into(),
+                default_sample_rate: Some(48_000),
+                is_default: false,
+            },
+            InputDeviceInfo {
+                id: "wasapi:1".into(),
+                name: "array mic".into(),
+                default_sample_rate: Some(44_100),
+                is_default: false,
+            },
+            InputDeviceInfo {
+                id: "wasapi:2".into(),
+                name: "Shure MV7".into(),
+                default_sample_rate: Some(48_000),
+                is_default: true,
+            },
+        ];
+        sort_devices(&mut devices);
+        let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["Shure MV7", "array mic", "USB Mic"]);
+    }
+
+    #[test]
+    fn opening_an_unknown_device_id_returns_device_not_found() {
+        let error = match Recorder::open_device("not-a-valid-device-id") {
+            Ok(_) => panic!("an invalid device id cannot open"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, RecordError::DeviceNotFound { ref id } if id == "not-a-valid-device-id"),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn list_input_devices_reopens_the_reported_default() {
+        let Ok(devices) = list_input_devices() else {
+            return;
+        };
+        let Some(default) = devices.iter().find(|device| device.is_default) else {
+            return;
+        };
+        let recorder = Recorder::open_device(&default.id).expect("open listed default device");
+        assert_eq!(recorder.device_id(), Some(default.id.as_str()));
+        assert_eq!(recorder.device_name(), default.name);
     }
 }

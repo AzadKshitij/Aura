@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use aura_io::{WavFormat, WavWriter};
-use aura_record::{Level, Recorder};
+use aura_record::{InputDeviceInfo, Level, RecordError, Recorder, list_input_devices};
 use rune::color::Color;
 use rune::{Align, Cx, El, FileDialogOptions, Key, KeyEvent, Side, Tx, col, el, row, text};
 
@@ -48,6 +48,8 @@ const MIN_TAKE_SECONDS: f64 = 0.5;
 const INPUT_LOSS_GRACE: f64 = 5.0;
 /// REC-09 banner copy.
 const INPUT_LOST: &str = "Input disconnected — recording silence";
+/// Settings file storing the user's preferred input device ID (REC-01).
+const INPUT_DEVICE_FILE_NAME: &str = "input-device.txt";
 
 /// Which part of a take's life the screen is showing.
 #[derive(Debug)]
@@ -81,6 +83,8 @@ pub struct State {
     /// The clicked theme choice, or `None` to follow the system.
     dark: Option<bool>,
     recorder: Option<Recorder>,
+    /// Stable ID of the user's chosen input device (REC-01), or `None` for OS default.
+    selected_device_id: Option<String>,
     take: Option<Take>,
     status: Status,
     /// An inline, non-modal message from launch (an explicit project that could not be opened).
@@ -88,6 +92,12 @@ pub struct State {
     level: Level,
     /// Frame clock when `Recorder::is_running` first went false during the active take.
     input_lost_since: Option<f64>,
+    /// The input device picker popover is up (REC-01).
+    device_menu_open: bool,
+    /// Devices listed when the input picker opened or refreshed.
+    input_devices: Vec<InputDeviceInfo>,
+    /// Error from the last device enumeration, if any.
+    device_list_error: Option<String>,
     /// The `···` overflow menu is up (REC-12).
     menu_open: bool,
     /// The newest projects, loaded when the menu opens, for its Recent section.
@@ -106,14 +116,23 @@ impl Default for State {
 
 impl State {
     pub fn new() -> Self {
+        let saved_device = if rune::is_headless() {
+            None
+        } else {
+            load_saved_device_from(&input_device_file())
+        };
         let mut state = Self {
             dark: initial_dark(),
             recorder: None,
+            selected_device_id: saved_device,
             take: None,
             status: Status::Idle,
             notice: None,
             level: Level::default(),
             input_lost_since: None,
+            device_menu_open: false,
+            input_devices: Vec::new(),
+            device_list_error: None,
             menu_open: false,
             recent: Vec::new(),
             about_open: false,
@@ -128,14 +147,72 @@ impl State {
 
     /// Open the `···` overflow (REC-12), loading the Recent section from the project folders.
     pub fn open_menu(&mut self) {
+        self.device_menu_open = false;
         self.menu_open = true;
         self.about_open = false;
         self.shortcuts_open = false;
         self.recent = library::recent_projects(5);
     }
 
-    /// Close the menu, the keyboard map and About, whichever are up.
+    /// Toggle the anchored input device picker (REC-01). Disabled while recording.
+    pub fn toggle_device_menu(&mut self) {
+        if self.is_recording() {
+            return;
+        }
+        if self.device_menu_open {
+            self.device_menu_open = false;
+        } else {
+            self.close_overlays();
+            self.device_menu_open = true;
+            self.refresh_input_devices();
+        }
+    }
+
+    /// Re-query the host for available input devices (REC-01 `Refresh`).
+    pub fn refresh_input_devices(&mut self) {
+        match list_input_devices() {
+            Ok(devices) => {
+                self.input_devices = devices;
+                self.device_list_error = None;
+            }
+            Err(error) => {
+                self.input_devices.clear();
+                self.device_list_error = Some(error.to_string());
+            }
+        }
+    }
+
+    /// Switch the live input stream to `device_id` while idle and remember the choice (REC-01).
+    pub fn select_input_device(&mut self, device_id: String) {
+        if self.is_recording() {
+            return;
+        }
+        self.device_menu_open = false;
+        if self.recorder.as_ref().and_then(Recorder::device_id) == Some(device_id.as_str())
+            && self.recorder.as_ref().is_some_and(Recorder::is_running)
+        {
+            return;
+        }
+        self.input_lost_since = None;
+        self.recorder = None;
+        match Recorder::open_device(&device_id) {
+            Ok(recorder) => {
+                self.recorder = Some(recorder);
+                self.selected_device_id = Some(device_id.clone());
+                let _ = save_device_to(&input_device_file(), &device_id);
+                if matches!(self.status, Status::Failed(_)) {
+                    self.status = Status::Idle;
+                }
+            }
+            Err(error) => {
+                self.status = Status::Failed(error.to_string());
+            }
+        }
+    }
+
+    /// Close the device picker, the overflow menu, the keyboard map and About, whichever are up.
     pub fn close_overlays(&mut self) {
+        self.device_menu_open = false;
         self.menu_open = false;
         self.about_open = false;
         self.shortcuts_open = false;
@@ -148,11 +225,12 @@ impl State {
 
     /// Whether any menu or sheet is over the Record page.
     fn overlay_open(&self) -> bool {
-        self.menu_open || self.about_open || self.shortcuts_open
+        self.device_menu_open || self.menu_open || self.about_open || self.shortcuts_open
     }
 
     /// Show the keyboard map from the menu.
     fn open_shortcuts(&mut self) {
+        self.device_menu_open = false;
         self.menu_open = false;
         self.about_open = false;
         self.shortcuts_open = true;
@@ -160,6 +238,7 @@ impl State {
 
     /// Show the About sheet from the menu.
     fn open_about(&mut self) {
+        self.device_menu_open = false;
         self.menu_open = false;
         self.shortcuts_open = false;
         self.about_open = true;
@@ -175,10 +254,22 @@ impl State {
         self.notice.as_deref()
     }
 
-    /// Open the default input, or record the real failure for the inline error row.
+    /// Open the preferred input (falling back to the OS default if disconnected), or record
+    /// the real failure for the inline error row.
     fn open_input(&mut self) {
         self.input_lost_since = None;
-        match Recorder::new() {
+        let result = match self.selected_device_id.as_deref() {
+            Some(id) => match Recorder::open_device(id) {
+                Ok(recorder) => Ok(recorder),
+                Err(RecordError::DeviceNotFound { .. }) => {
+                    self.selected_device_id = None;
+                    Recorder::new()
+                }
+                Err(error) => Err(error),
+            },
+            None => Recorder::new(),
+        };
+        match result {
             Ok(recorder) => {
                 self.recorder = Some(recorder);
                 if matches!(self.status, Status::Failed(_)) {
@@ -245,6 +336,7 @@ impl State {
         if self.take.is_some() {
             return;
         }
+        self.device_menu_open = false;
         self.notice = None;
         // A stream that died while idle cannot record: reopen it before the next take.
         if !self.recorder.as_ref().is_some_and(Recorder::is_running) {
@@ -530,7 +622,7 @@ pub fn view<S: Host>(shell: &S, cx: &mut Cx<S>) -> El {
         .items_center()
         .justify_center()
         .gap(space::XL)
-        .child(input_pill(&theme, state))
+        .child(input_pill::<S>(&theme, state))
         .child(
             col()
                 .items_center()
@@ -552,6 +644,12 @@ pub fn view<S: Host>(shell: &S, cx: &mut Cx<S>) -> El {
         .fill(theme.canvas)
         .child(bar)
         .child(content);
+    // REC-01: the input device picker popover, anchored under the input pill.
+    if state.device_menu_open {
+        root = root
+            .child(device_menu_scrim::<S>(&theme))
+            .child(device_menu_popover::<S>(state, &theme));
+    }
     // REC-12: the menu, then the map and About over it, in the order they open.
     if state.menu_open {
         root = root
@@ -867,21 +965,161 @@ fn about_sheet<S: Host>(t: &Theme) -> El {
     })
 }
 
-fn input_pill(t: &Theme, state: &State) -> El {
+/// A transparent cover that closes the input device picker on a press anywhere else.
+fn device_menu_scrim<S: Host>(t: &Theme) -> El {
+    el().absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(t.canvas.alpha(0.0))
+        .on_background_press(|s: &mut S| {
+            if let Some(state) = s.record_state_mut() {
+                state.device_menu_open = false;
+            }
+        })
+}
+
+/// Anchored WASAPI input device list (REC-01), with a check on the active device and `Refresh`.
+fn device_menu_popover<S: Host>(state: &State, t: &Theme) -> El {
+    let active_id = state.recorder.as_ref().and_then(Recorder::device_id);
+    let mut list = col().w(324.0).gap(2.0);
+    list = list.child(menu_label(t, "Input devices"));
+
+    if let Some(error) = &state.device_list_error {
+        list = list.child(
+            row().w_full().px(space::SM).py(space::XS).child(
+                text(error.clone())
+                    .wrap()
+                    .font(t.ui(12.0, 500.0))
+                    .color(t.error),
+            ),
+        );
+    } else if state.input_devices.is_empty() {
+        list = list.child(menu_entry::<S>(
+            t,
+            Glyph::Mic,
+            "No input devices found",
+            "record-device-empty",
+            false,
+            |_, _| {},
+        ));
+    } else {
+        for (index, device) in state.input_devices.iter().enumerate() {
+            let active = active_id == Some(device.id.as_str());
+            let device_id = device.id.clone();
+            let key = format!("record-device-{index}");
+            list = list.child(device_row::<S>(t, device, active, &key, move |s, _| {
+                if let Some(state) = s.record_state_mut() {
+                    state.select_input_device(device_id.clone());
+                }
+            }));
+        }
+    }
+
+    list = list.child(menu_divider(t)).child(menu_entry::<S>(
+        t,
+        Glyph::Retry,
+        "Refresh devices",
+        "record-device-refresh",
+        true,
+        |s, _| {
+            if let Some(state) = s.record_state_mut() {
+                state.refresh_input_devices();
+            }
+        },
+    ));
+
+    crate::components::popover(t, list).w(340.0).anchored(
+        "record-input-pill",
+        Side::Bottom,
+        Align::Center,
+        6.0,
+    )
+}
+
+/// One device row inside the input picker: status dot, name, optional sample rate and check.
+fn device_row<S: Host>(
+    t: &Theme,
+    device: &InputDeviceInfo,
+    active: bool,
+    key: &str,
+    action: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let dot_color = if active { t.ready } else { t.clear() };
+    let mut body = row()
+        .key(key)
+        .h(36.0)
+        .w_full()
+        .px(space::SM)
+        .gap(space::SM)
+        .center_y()
+        .radius(radius::SM)
+        .fill(if active {
+            t.surface_subtle
+        } else {
+            t.surface.alpha(0.0)
+        })
+        .hover_fill(t.surface_subtle)
+        .press_fill(t.neutral_90)
+        .hover_motion(MOTION, MOTION)
+        .press_motion(MOTION, MOTION)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.text)
+        .role("button")
+        .label(if active {
+            format!("{} (active)", device.name)
+        } else {
+            device.name.clone()
+        })
+        .child(el().size(6.0, 6.0).radius(radius::FULL).fill(dot_color))
+        .child(
+            text(device.name.clone())
+                .grow(1.0)
+                .min_w(0.0)
+                .nowrap()
+                .truncate()
+                .font(t.ui(14.0, 500.0))
+                .color(t.text),
+        );
+
+    if active {
+        body = body.child(icon(Glyph::Check, t.ready));
+    } else if let Some(rate) = device.default_sample_rate {
+        body = body.child(
+            text(format_khz(rate))
+                .nowrap()
+                .font(t.mono(12.0, 500.0))
+                .color(t.text_muted),
+        );
+    }
+
+    body.on_press_tx(action)
+}
+
+fn input_pill<S: Host>(t: &Theme, state: &State) -> El {
+    let recording = state.is_recording();
     let (dot, label) = match &state.recorder {
+        Some(_) if recording => (t.signal, state.device_name().to_owned()),
         Some(_) => (t.ready, state.device_name().to_owned()),
         None => (t.text_muted, state.device_name().to_owned()),
     };
 
+    let border_width = if state.device_menu_open { 1.5 } else { 1.0 };
+    let border_color = if state.device_menu_open {
+        t.text
+    } else {
+        t.hairline
+    };
+
     let mut pill = row()
+        .key("record-input-pill")
         .h(40.0)
         .px(space::MD)
         .gap(space::SM)
         .items_center()
         .radius(radius::MD)
         .fill(t.surface)
-        .border(1.0, t.hairline)
-        .role("status")
+        .border(border_width, border_color)
+        .role("button")
         .label(format!("Input: {label}"))
         .child(el().size(8.0, 8.0).radius(radius::FULL).fill(dot))
         .child(text(label).nowrap().font(t.ui(14.0, 500.0)).color(t.text));
@@ -901,7 +1139,27 @@ fn input_pill(t: &Theme, state: &State) -> El {
                     .color(t.text_muted),
             );
     }
-    pill
+
+    pill = pill.child(icon(Glyph::ChevronDown, t.text_muted));
+
+    if recording {
+        pill.disabled(true)
+            .opacity(0.6)
+            .help("Stop to change input")
+    } else {
+        pill.hover_fill(t.surface_subtle)
+            .press_fill(t.neutral_90)
+            .hover_motion(MOTION, MOTION)
+            .press_motion(MOTION, MOTION)
+            .focusable(true)
+            .focus_ring(2.0, 2.0, t.text)
+            .help("Choose input device")
+            .on_press(|s: &mut S| {
+                if let Some(state) = s.record_state_mut() {
+                    state.toggle_device_menu();
+                }
+            })
+    }
 }
 
 fn level_meter(t: &Theme, peak: f32) -> El {
@@ -1210,6 +1468,32 @@ pub(crate) fn recordings_dir() -> PathBuf {
         .join("Aura Recordings")
 }
 
+/// Settings file that persists the chosen input device ID (REC-01).
+fn input_device_file() -> PathBuf {
+    aura_ai::config::settings_dir().join(INPUT_DEVICE_FILE_NAME)
+}
+
+/// Read the saved input device ID from `path`, ignoring missing or blank files.
+fn load_saved_device_from(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Write `device_id` to `path`, creating parent folders as needed.
+fn save_device_to(path: &Path, device_id: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, device_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1219,11 +1503,15 @@ mod tests {
         State {
             dark: Some(false),
             recorder: None,
+            selected_device_id: None,
             take: None,
             status: Status::Idle,
             notice: None,
             level: Level::default(),
             input_lost_since: None,
+            device_menu_open: false,
+            input_devices: Vec::new(),
+            device_list_error: None,
             menu_open: false,
             recent: Vec::new(),
             about_open: false,
@@ -1394,5 +1682,52 @@ mod tests {
         assert_eq!(format_level_db(0.0), "−∞ dB");
         assert_eq!(format_level_db(0.5), "−6 dB");
         assert_eq!(format_level_db(1.0), "0 dB");
+    }
+
+    #[test]
+    fn device_menu_is_blocked_while_recording_and_closes_on_escape() {
+        let mut state = unrecorded();
+        state.status = Status::Recording;
+        state.toggle_device_menu();
+        assert!(
+            !state.device_menu_open,
+            "REC-01: device picker cannot open while recording"
+        );
+
+        state.status = Status::Idle;
+        state.toggle_device_menu();
+        assert!(state.device_menu_open, "device picker opens while idle");
+
+        let mut tx = Tx::default();
+        assert!(
+            on_key(
+                &mut state,
+                &KeyEvent {
+                    key: Key::Escape,
+                    mods: Default::default(),
+                },
+                &mut tx
+            ),
+            "Esc closes the open device picker"
+        );
+        assert!(!state.device_menu_open);
+    }
+
+    #[test]
+    fn saved_input_device_round_trips_and_ignores_blank_or_missing_files() {
+        let dir = std::env::temp_dir().join(format!("aura-ui-input-dev-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join(INPUT_DEVICE_FILE_NAME);
+
+        assert_eq!(load_saved_device_from(&file), None, "missing file is None");
+        save_device_to(&file, "wasapi:mic-123").expect("save device id");
+        assert_eq!(
+            load_saved_device_from(&file).as_deref(),
+            Some("wasapi:mic-123")
+        );
+        fs::write(&file, "   \n").expect("write blank");
+        assert_eq!(load_saved_device_from(&file), None, "blank file is None");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

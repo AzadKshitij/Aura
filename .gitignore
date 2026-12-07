@@ -8,3 +8,4 @@ Thumbs.db
 .agent/
 /packaging/icons/proposals
 packaging/make_icons.py
+aura/mockups/*
