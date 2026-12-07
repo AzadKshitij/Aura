@@ -1,0 +1,17 @@
+#!/bin/sh
+# Aura launcher: opens a project or audio file with the right flag, or just starts the app.
+# Installed beside aura-app, so it resolves the binary relative to itself.
+set -eu
+
+self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+bin="$self_dir/aura-app"
+
+if [ "$#" -eq 0 ]; then
+    exec "$bin"
+fi
+
+case "$1" in
+    *.aura) exec "$bin" --open-project "$@" ;;
+    -*)     exec "$bin" "$@" ;;
+    *)      exec "$bin" --open "$@" ;;
+esac

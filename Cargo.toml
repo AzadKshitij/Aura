@@ -21,6 +21,13 @@ rust-version = "1.100"
 [workspace.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "74dbc7f9fbe1d1895f757e9a3ffa707d0c4571fa", features = ["native-file-dialog"] }
 
+[profile.release]
+# One codegen unit per crate and thin LTO: smaller and faster than the default,
+# without the link time of fat LTO. Symbols are stripped from shipped binaries.
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
+
 [profile.dev]
 # Full symbols for our own crates: we debug our code, not the dependencies.
 debug = true

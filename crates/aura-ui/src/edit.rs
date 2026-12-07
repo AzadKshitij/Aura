@@ -6465,9 +6465,11 @@ pub fn resolve_export_dir(override_dir: Option<&OsStr>, profile: Option<&OsStr>)
 }
 
 /// The destination this process uses. Read once when the Edit screen opens.
+///
+/// `USERPROFILE` on Windows, `HOME` on Linux; both yield `<home>/Documents/Aura Recordings`.
 fn export_dir() -> PathBuf {
     let override_dir = std::env::var_os(EXPORT_DIR_ENV);
-    let profile = std::env::var_os("USERPROFILE");
+    let profile = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
     resolve_export_dir(override_dir.as_deref(), profile.as_deref())
 }
 
@@ -7018,13 +7020,19 @@ fn remove_stale_parts(dir: &Path) {
     }
 }
 
-/// Open Explorer at `dir` (EXP-10). The spawn error is the real message, not a generic one.
+/// Open the folder at `dir` in the platform file manager (EXP-10). Explorer on Windows, the
+/// XDG desktop opener elsewhere. The spawn error is the real message, not a generic one.
 fn open_in_explorer(dir: &Path) -> Result<(), String> {
-    std::process::Command::new("explorer.exe")
+    #[cfg(windows)]
+    let (program, failure) = ("explorer.exe", "Explorer");
+    #[cfg(not(windows))]
+    let (program, failure) = ("xdg-open", "the file manager");
+
+    std::process::Command::new(program)
         .arg(dir)
         .spawn()
         .map(|_child| ())
-        .map_err(|error| format!("Could not open Explorer: {error}"))
+        .map_err(|error| format!("Could not open {failure}: {error}"))
 }
 
 /// The take's visible time window, in seconds. Zoom and selection are view state, never saved

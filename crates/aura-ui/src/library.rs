@@ -16,11 +16,21 @@ use crate::record;
 /// The environment override for the imports folder, used by tests and automated runs.
 pub const IMPORTS_DIR_ENV: &str = "AURA_IMPORTS_DIR";
 
-/// Where imported audio is copied: `AURA_IMPORTS_DIR`, else `%APPDATA%\Aura\imports`, else the
-/// process temp folder's `Aura\imports`.
+/// Where imported audio is copied: `AURA_IMPORTS_DIR`, else the per-user data folder's
+/// `Aura/imports` (`%APPDATA%` on Windows, `$XDG_DATA_HOME` or `~/.local/share` on Linux), else
+/// the process temp folder's `Aura/imports`.
 pub fn imports_dir() -> PathBuf {
     let override_dir = std::env::var_os(IMPORTS_DIR_ENV);
-    let app_data = std::env::var_os("APPDATA");
+    let app_data = std::env::var_os("APPDATA").or_else(|| {
+        std::env::var_os("XDG_DATA_HOME").or_else(|| {
+            std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .into_os_string()
+            })
+        })
+    });
     imports_dir_from(override_dir.as_deref(), app_data.as_deref())
 }
 

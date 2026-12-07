@@ -1,7 +1,10 @@
 /target/
+/packaging/dist/
 *.log
 .DS_Store
 Thumbs.db
 /recordings/
 *.aura
 .agent/
+/packaging/icons/proposals
+packaging/make_icons.py
