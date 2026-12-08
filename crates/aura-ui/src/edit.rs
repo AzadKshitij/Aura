@@ -31,11 +31,11 @@ use aura_doc::{Edit, Marker, Project, Range, StageCache};
 use aura_dsp::resample::{resample_to, scaled_len};
 use aura_dsp::{
     CleanupSettings, DEFAULT_HIGH_PASS_HZ, DEFAULT_LEVELER_AMOUNT, DeEssSettings, DeHumSettings,
-    HIGH_PASS_CHOICES_HZ, HumTarget, KEEP_SILENCE_MAX_SECS, KEEP_SILENCE_MIN_SECS, LevelerSettings,
-    LoudnessMeasurement, LoudnessTarget, MIN_SILENCE_MAX_SECS, MIN_SILENCE_MIN_SECS,
-    PLAYBACK_RATES, SILENCE_THRESHOLD_MAX_DB, SILENCE_THRESHOLD_MIN_DB, SilenceSettings,
-    TONE_MAX_DB, TONE_MIN_DB, ToneSettings, find_removable_silences, measure_loudness,
-    normalize_loudness,
+    FindingKind, Findings, HIGH_PASS_CHOICES_HZ, HumTarget, KEEP_SILENCE_MAX_SECS,
+    KEEP_SILENCE_MIN_SECS, LevelerSettings, LoudnessMeasurement, LoudnessTarget,
+    MIN_SILENCE_MAX_SECS, MIN_SILENCE_MIN_SECS, PLAYBACK_RATES, SILENCE_THRESHOLD_MAX_DB,
+    SILENCE_THRESHOLD_MIN_DB, Severity, SilenceSettings, TONE_MAX_DB, TONE_MIN_DB, ToneSettings,
+    analyze, find_removable_silences, measure_loudness, normalize_loudness, suggest,
 };
 use aura_io::{ExportFormat, ExportReport, Wav, WavFormat, export, read_wav};
 use aura_wave::{Peaks, Timeline, snap_zero_crossing_interleaved};
@@ -48,7 +48,8 @@ use rune_kit::{ScrollBar, ScrollBarStyle};
 
 use crate::autosave::{self, Autosave, SaveState};
 use crate::cleanup_dock::{
-    CleanupSide, DockTier, LiveAudition, StrengthReadout, apply_strength, peek_toggle,
+    CleanupSide, DockTier, LiveAudition, StartFrom, StrengthReadout, apply_strength,
+    coverage_caption, found_label, found_pass, found_summary, peek_toggle, start_options,
     strength_knob, strength_readout,
 };
 use crate::components::{
@@ -343,8 +344,12 @@ pub struct State {
     /// Whether the docked Fine-tune sheet is open (CLN-21). Layout state only: it survives a
     /// resize and is cleared with the dock.
     cleanup_fine_open: bool,
-    /// Whether the preset menu is open (the narrow form of the preset control, CLN-18).
+    /// Whether the Start from menu is open (the narrow form of the control, CLN-18).
     cleanup_preset_menu: bool,
+    /// The Auto-detect scan of the take (CLN-17).
+    cleanup_scan: CleanupScan,
+    /// The draft the dock opened with: the scan proposes only while it is untouched.
+    cleanup_draft_initial: CleanupDraft,
     /// The denoiser backend chosen for this run (D-19, D-20); mirrors
     /// [`aura_ai::selection`].
     cleanup_backend: BackendSelection,
@@ -812,6 +817,23 @@ fn hum_target_code(target: HumTarget) -> u8 {
         HumTarget::Hz50 => 1,
         HumTarget::Hz60 => 2,
     }
+}
+
+/// The Auto-detect scan's worker handoff (CLN-17): the result lands once, and `finished` is set
+/// after it is stored, so the UI thread never blocks.
+struct ScanShared {
+    finished: AtomicBool,
+    result: Mutex<Option<Result<Findings, String>>>,
+}
+
+/// Where the dock's scan stands (CLN-17..CLN-19).
+enum CleanupScan {
+    /// Not started, or the dock is closed.
+    Idle,
+    Running(Arc<ScanShared>),
+    Done(Findings),
+    /// The scan could not run; Start from falls back to the presets and the dock never blocks.
+    Failed(String),
 }
 
 /// The sampled before/after preview, reused until the settings, window or take change
@@ -1517,6 +1539,8 @@ impl State {
             cleanup_expanded: Some(CleanupPass::Noise),
             cleanup_fine_open: false,
             cleanup_preset_menu: false,
+            cleanup_scan: CleanupScan::Idle,
+            cleanup_draft_initial: CleanupDraft::default(),
             cleanup_backend: aura_ai::selection(),
             model_menu_open: false,
             model_download: None,
@@ -3002,8 +3026,9 @@ impl State {
         let deadline = Instant::now() + SETTLE_TIMEOUT;
         loop {
             self.finalize_render_job();
+            self.poll_cleanup_scan();
             self.maybe_start_preview(0.0);
-            if self.render_job.is_none() {
+            if self.render_job.is_none() && !self.cleanup_scan_running() {
                 return;
             }
             if Instant::now() >= deadline {
@@ -3188,6 +3213,8 @@ impl State {
         self.cleanup_preview_due = None;
         self.cleanup_preview_error = None;
         self.stop_cleanup_audition();
+        self.cleanup_draft_initial = self.cleanup_draft;
+        self.start_cleanup_scan();
     }
 
     /// Close the sheet and discard pending changes (CLN-01). A running apply or preview is
@@ -3195,6 +3222,7 @@ impl State {
     pub fn close_cleanup(&mut self) {
         self.cancel_cleanup_job();
         self.cleanup_open = false;
+        self.cleanup_scan = CleanupScan::Idle;
         self.cleanup_fine_open = false;
         self.cleanup_preset_menu = false;
         self.model_menu_open = false;
@@ -3224,6 +3252,152 @@ impl State {
     /// Move the Strength macro (CLN-14): every repair follower moves with it.
     fn set_cleanup_strength(&mut self, strength: f32) {
         apply_strength(&mut self.cleanup_draft, strength);
+    }
+
+    /// Start the Auto-detect scan of the take on a worker (CLN-17). It reads at most twelve
+    /// 5 s slices, so it is quick, but it still never runs on the UI thread. Closing the dock
+    /// drops the handle: the worker finishes harmlessly and nobody reads its result.
+    fn start_cleanup_scan(&mut self) {
+        let Ok(loaded) = &self.loaded else {
+            self.cleanup_scan = CleanupScan::Idle;
+            return;
+        };
+        let rendered = Arc::clone(&loaded.rendered);
+        let shared = Arc::new(ScanShared {
+            finished: AtomicBool::new(false),
+            result: Mutex::new(None),
+        });
+        let worker = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                analyze(mono_samples(&rendered).as_ref(), rendered.sample_rate)
+            }))
+            .map_err(|payload| format!("The scan stopped: {}", panic_payload_text(payload)));
+            *worker
+                .result
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+            worker.finished.store(true, Ordering::Release);
+        });
+        self.cleanup_scan = CleanupScan::Running(shared);
+    }
+
+    fn cleanup_scan_running(&self) -> bool {
+        matches!(self.cleanup_scan, CleanupScan::Running(_))
+    }
+
+    /// Adopt a finished scan; returns whether the UI changed (CLN-17).
+    fn poll_cleanup_scan(&mut self) -> bool {
+        if !self.cleanup_open {
+            self.cleanup_scan = CleanupScan::Idle;
+            return false;
+        }
+        let CleanupScan::Running(shared) = &self.cleanup_scan else {
+            return false;
+        };
+        if !shared.finished.load(Ordering::Acquire) {
+            return false;
+        }
+        let result = shared
+            .result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        match result {
+            Some(Ok(findings)) => {
+                self.cleanup_scan = CleanupScan::Done(findings);
+                self.propose_from_scan();
+            }
+            Some(Err(message)) => self.cleanup_scan = CleanupScan::Failed(message),
+            None => {
+                self.cleanup_scan =
+                    CleanupScan::Failed("The scan ended without a result".to_owned());
+            }
+        }
+        true
+    }
+
+    /// A finished scan sets the draft to its proposal and starts the cleaned loop by itself
+    /// (CLN-17, Q1), but only while the user has not touched the draft: a change made during the
+    /// scan wins. A clean take stays on Original, with nothing to play.
+    fn propose_from_scan(&mut self) {
+        // A take that already has cleanup keeps its draft: the scan only informs the chips.
+        if self.cleanup_applying
+            || self.cleanup_draft != self.cleanup_draft_initial
+            || !self.cleanup_draft.to_settings().is_empty()
+        {
+            return;
+        }
+        let CleanupScan::Done(findings) = &self.cleanup_scan else {
+            return;
+        };
+        let proposal = suggest(findings);
+        if proposal.is_empty() {
+            self.cleanup_preview_side = CleanupSide::Original;
+            return;
+        }
+        // The proposal is only a draft: Export's loudness target follows it once the user
+        // applies it or picks it from Start from, never from merely opening the dock.
+        self.cleanup_draft = CleanupDraft::from_settings(proposal);
+        self.cleanup_preview_side = CleanupSide::Cleaned;
+        self.cleanup_listen = true;
+    }
+
+    /// The scan's findings, once it has finished.
+    fn cleanup_findings(&self) -> Option<&Findings> {
+        match &self.cleanup_scan {
+            CleanupScan::Done(findings) => Some(findings),
+            _ => None,
+        }
+    }
+
+    /// Whether the scan has something to propose (CLN-18: `Suggested` only then).
+    fn cleanup_has_suggestion(&self) -> bool {
+        self.cleanup_findings()
+            .is_some_and(|findings| !suggest(findings).is_empty())
+    }
+
+    /// Which Start from choice the draft currently equals, if any (CLN-18).
+    fn cleanup_start_selected(&self) -> Option<StartFrom> {
+        let settings = self.cleanup_draft.to_settings();
+        if settings.is_empty() {
+            return Some(StartFrom::Nothing);
+        }
+        if let Some(findings) = self.cleanup_findings()
+            && suggest(findings) == settings
+        {
+            return Some(StartFrom::Suggested);
+        }
+        self.active_cleanup_preset()
+            .and_then(|index| CleanupPreset::ALL.get(index).copied())
+            .map(StartFrom::Preset)
+    }
+
+    /// Fill the draft from a Start from choice (CLN-18).
+    fn start_cleanup_from(&mut self, from: StartFrom) {
+        match from {
+            StartFrom::Suggested => {
+                let Some(findings) = self.cleanup_findings() else {
+                    return;
+                };
+                let proposal = suggest(findings);
+                self.cleanup_draft = CleanupDraft::from_settings(proposal);
+                // D-06: the Export target mirrors Cleanup's loudness row.
+                self.export_loudness = proposal.loudness;
+            }
+            StartFrom::Preset(preset) => self.apply_cleanup_preset(preset),
+            StartFrom::Nothing => {
+                self.cleanup_draft = CleanupDraft::default();
+                self.export_loudness = None;
+            }
+        }
+    }
+
+    /// A Found chip turns its pass on or off (CLN-19), keeping the pass's values.
+    fn toggle_cleanup_found(&mut self, kind: FindingKind) {
+        let pass = found_pass(kind);
+        let next = !self.cleanup_draft.pass_on(pass);
+        self.set_cleanup_pass(pass, next);
     }
 
     /// Toggle one pass, keeping its parameters for the next toggle-on (CLN-03).
@@ -4420,6 +4594,12 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         // The apply bumped the edit-list version inside poll; arm its own autosave deadline.
         tx.wake_after(AUTOSAVE_WAKE);
         changed = true;
+    }
+    if state.poll_cleanup_scan() {
+        changed = true;
+    }
+    if state.cleanup_scan_running() {
+        tx.wake_after(RENDER_POLL_INTERVAL);
     }
     state.maybe_start_preview(now);
     if state.cleanup_preview_due.is_some() {
@@ -6510,13 +6690,52 @@ fn cleanup_preset_scrim<S: Host>(t: &Theme) -> El {
         })
 }
 
-/// The preset menu (the narrow form of the preset control): one row per preset, the active one
-/// ticked, opening upward from the dock.
+/// One Found chip (CLN-19): the finding's name, a toggle for its pass. On is the inverse fill, so
+/// it reads without colour; the hit area is 32 pt tall.
+fn found_chip<S: Host>(t: &Theme, kind: FindingKind, severity: Severity, on: bool) -> El {
+    let label = found_label(kind);
+    let (fill, ink) = if on {
+        (t.text, t.canvas)
+    } else {
+        (t.surface_subtle, t.text)
+    };
+    row()
+        .key(format!("cleanup-found-{label}"))
+        .h(32.0)
+        .px(space::SM + 4.0)
+        .center_y()
+        .radius(radius::FULL)
+        .fill(fill)
+        .role("button")
+        .label(format!(
+            "{label}, {severity:?}: {}",
+            if on { "on" } else { "off" }
+        ))
+        .help(format!(
+            "{severity:?} {label}: click to turn its pass on or off"
+        ))
+        .child(text(label).nowrap().font(t.ui(13.0, 500.0)).color(ink))
+        .hover_motion(MOTION, MOTION)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.text)
+        .on_press(move |s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.toggle_cleanup_found(kind);
+            }
+        })
+}
+
+/// The Start from menu (the narrow form of the control): `Suggested` when the scan found
+/// something, the presets, then `Nothing`; the current one ticked, opening upward from the dock.
 fn cleanup_preset_popover<S: Host>(state: &State, t: &Theme) -> El {
-    let active = state.active_cleanup_preset();
+    let active = state.cleanup_start_selected();
     let mut list = col().w(200.0).gap(2.0);
-    for (index, preset) in CleanupPreset::ALL.iter().copied().enumerate() {
-        let on = active == Some(index);
+    for (index, from) in start_options(state.cleanup_has_suggestion())
+        .into_iter()
+        .enumerate()
+    {
+        let on = active == Some(from);
+        let preset_label = from.label();
         list = list.child(
             row()
                 .key(format!("cleanup-preset-{index}"))
@@ -6528,9 +6747,9 @@ fn cleanup_preset_popover<S: Host>(state: &State, t: &Theme) -> El {
                 .radius(radius::SM)
                 .fill(t.surface.alpha(0.0))
                 .role("button")
-                .label(preset.label())
+                .label(preset_label)
                 .child(
-                    text(preset.label())
+                    text(preset_label)
                         .nowrap()
                         .grow(1.0)
                         .font(t.ui(14.0, 500.0))
@@ -6548,7 +6767,7 @@ fn cleanup_preset_popover<S: Host>(state: &State, t: &Theme) -> El {
                 .on_press(move |s: &mut S| {
                     if let Some(state) = s.edit_state_mut() {
                         state.cleanup_preset_menu = false;
-                        state.apply_cleanup_preset(preset);
+                        state.start_cleanup_from(from);
                     }
                 }),
         );
@@ -7396,14 +7615,24 @@ fn cleanup_dock_status(state: &State) -> (String, bool) {
     if let Some(message) = &state.cleanup_preview_error {
         return (message.clone(), true);
     }
+    if state.cleanup_scan_running() {
+        return ("Scanning on this device…".to_owned(), false);
+    }
     if state.cleanup_draft.to_settings().is_empty() {
-        return ("Turn on a pass to preview it".to_owned(), false);
+        return match state.cleanup_findings() {
+            Some(findings) if findings.is_clean() => (coverage_caption(findings), false),
+            _ => ("Turn on a pass to preview it".to_owned(), false),
+        };
     }
     if state.preview_failed_for_current() {
         return ("Preview failed".to_owned(), true);
     }
     if !state.cleanup_preview_ready() && state.preview_is_processing() {
         return ("Preparing preview…".to_owned(), false);
+    }
+    // D5: say how much of the take the scan read, since Apply cleans all of it.
+    if let Some(findings) = state.cleanup_findings() {
+        return (coverage_caption(findings), false);
     }
     match state.cleanup_window_secs() {
         Some((start, end)) => (
@@ -7447,6 +7676,46 @@ fn cleanup_dock<S: Host>(state: &State, t: &Theme, tier: DockTier) -> El {
             format!("Applied ×{passes}")
         };
         title_row = title_row.child(chip(t, ChipTone::Ready, &label, true));
+    }
+    // The scan's state and its findings (CLN-17, CLN-19): one toggle chip per finding.
+    match &state.cleanup_scan {
+        CleanupScan::Running(_) => {
+            title_row = title_row.child(
+                text("Scanning on this device…")
+                    .nowrap()
+                    .key("cleanup-scan-state")
+                    .font(t.mono(12.0, 500.0))
+                    .color(t.text_muted),
+            );
+        }
+        CleanupScan::Failed(message) => {
+            title_row = title_row.child(
+                text("Scan unavailable · pick a preset")
+                    .nowrap()
+                    .help(message.clone())
+                    .key("cleanup-scan-state")
+                    .font(t.mono(12.0, 500.0))
+                    .color(t.text_muted),
+            );
+        }
+        CleanupScan::Done(findings) => {
+            title_row = title_row.child(
+                text(found_summary(findings))
+                    .nowrap()
+                    .key("cleanup-scan-state")
+                    .font(t.mono(12.0, 500.0))
+                    .color(t.text_muted),
+            );
+            for (kind, severity) in findings.items() {
+                title_row = title_row.child(found_chip::<S>(
+                    t,
+                    kind,
+                    severity,
+                    state.cleanup_draft.pass_on(found_pass(kind)),
+                ));
+            }
+        }
+        CleanupScan::Idle => {}
     }
     title_row = title_row.child(el().grow(1.0)).child(
         button_icon(t, Glyph::Close, "Close cleanup", Some("Esc"), false).on_press(|s: &mut S| {
@@ -7527,23 +7796,22 @@ fn cleanup_dock<S: Host>(state: &State, t: &Theme, tier: DockTier) -> El {
             },
         ));
 
-    // Presets: a chip row when wide, a menu when not (CLN-18).
-    let active_preset = state.active_cleanup_preset();
+    // Start from: a chip row when wide, a menu when not (CLN-18).
+    let options = start_options(state.cleanup_has_suggestion());
+    let selected = state.cleanup_start_selected();
     let presets = if tier.start_from_is_menu() {
-        let label = active_preset
-            .and_then(|index| CleanupPreset::ALL.get(index))
-            .map_or("Preset", |preset| preset.label());
+        let label = selected.map_or("Custom", StartFrom::label);
         row()
             .key("cleanup-preset-trigger")
             .w(150.0)
-            .h(40.0)
+            .h(34.0)
             .px(space::SM + 4.0)
             .gap(space::SM)
             .items_center()
             .radius(radius::MD)
             .fill(t.surface_subtle)
             .role("button")
-            .label(format!("Preset: {label}"))
+            .label(format!("Start from: {label}"))
             .child(
                 text(label)
                     .nowrap()
@@ -7567,27 +7835,33 @@ fn cleanup_dock<S: Host>(state: &State, t: &Theme, tier: DockTier) -> El {
                 }
             })
     } else {
-        let labels: Vec<&str> = CleanupPreset::ALL
-            .iter()
-            .map(|preset| preset.label())
-            .collect();
+        let labels: Vec<&str> = options.iter().map(|option| option.label()).collect();
+        let picks = options.clone();
         segmented_compact::<S>(
             t,
             &labels,
-            active_preset.unwrap_or(usize::MAX),
-            "Cleanup preset",
+            options
+                .iter()
+                .position(|option| Some(*option) == selected)
+                .unwrap_or(usize::MAX),
+            "Start from",
             false,
-            |s: &mut S, index| {
+            move |s: &mut S, index| {
                 if let Some(state) = s.edit_state_mut()
-                    && let Some(preset) = CleanupPreset::ALL.get(index).copied()
+                    && let Some(from) = picks.get(index).copied()
                 {
-                    state.apply_cleanup_preset(preset);
+                    state.start_cleanup_from(from);
                 }
             },
         )
-        .w(340.0)
+        .w(labels.len() as f32 * 84.0 + 8.0)
         .key("cleanup-presets")
     };
+    let start_from = row()
+        .gap(space::SM)
+        .items_center()
+        .child(control_label(t, "Start from"))
+        .child(presets);
 
     let controls = row()
         .w_full()
@@ -7596,9 +7870,8 @@ fn cleanup_dock<S: Host>(state: &State, t: &Theme, tier: DockTier) -> El {
         .gap(space::MD)
         .child(monitor)
         .child(listen)
-        .child(strength)
         .child(el().grow(1.0))
-        .child(presets);
+        .child(strength);
 
     // Fine-tune toggle, the status line and the commit actions.
     let fine_open = state.cleanup_fine_open;
@@ -7623,12 +7896,14 @@ fn cleanup_dock<S: Host>(state: &State, t: &Theme, tier: DockTier) -> El {
         .items_center()
         .gap(space::SM)
         .child(fine)
+        .child(start_from)
         .child(
             row()
                 .grow(1.0)
                 .min_w(0.0)
                 .role(if is_error { "alert" } else { "status" })
                 .label(&status)
+                .help("Apply cleans the whole take; the scan reads a spread of spots")
                 .child(
                     text(status)
                         .nowrap()
@@ -13691,6 +13966,155 @@ mod tests {
         state.close_cleanup();
         assert!(!state.cleanup_listen, "closing ends the listen request");
         assert!(state.cleanup_audition.is_none());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Voice-like bursts over steady white noise: a hissy take for the Auto-detect scan.
+    fn hissy_take(seconds: usize, rate: u32) -> Vec<f32> {
+        let mut seed = 0x2545_f491_u32;
+        (0..seconds * rate as usize)
+            .map(|index| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (seed >> 8) as f32 / (1 << 24) as f32 - 0.5;
+                let time = index as f32 / rate as f32;
+                let voiced = if time.fract() < 0.5 {
+                    (std::f32::consts::TAU * 140.0 * time).sin() * 0.3
+                } else {
+                    0.0
+                };
+                voiced + noise * 0.04
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dock_runs_scan_on_open_and_cancels_on_close() {
+        let (mut state, path) = edit_state(hissy_take(6, 16_000), 16_000, "scan-lifecycle");
+        state.open_cleanup();
+        assert!(
+            state.cleanup_scan_running(),
+            "opening starts the scan (CLN-17)"
+        );
+        assert_eq!(cleanup_dock_status(&state).0, "Scanning on this device…");
+        state.settle_render();
+        assert!(state.cleanup_findings().is_some(), "the scan finishes");
+
+        state.open_cleanup();
+        assert!(state.cleanup_scan_running(), "reopening scans afresh");
+        state.close_cleanup();
+        assert!(
+            matches!(state.cleanup_scan, CleanupScan::Idle),
+            "closing drops the scan"
+        );
+        assert!(!state.poll_cleanup_scan());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn suggested_draft_starts_cleaned_loop() {
+        let (mut state, path) = edit_state(hissy_take(6, 16_000), 16_000, "scan-suggested");
+        state.open_cleanup();
+        state.settle_render();
+        let findings = state.cleanup_findings().expect("scan done");
+        assert!(findings.hiss > Severity::None, "the fixture is hissy");
+        assert!(state.cleanup_draft.noise_on, "noise reduction is proposed");
+        assert_eq!(state.cleanup_preview_side, CleanupSide::Cleaned);
+        assert!(
+            state.cleanup_listen,
+            "the cleaned loop starts by itself (D-29)"
+        );
+        assert_eq!(state.cleanup_start_selected(), Some(StartFrom::Suggested));
+        assert!(
+            !state.cleanup_draft.tone_on,
+            "the scan never proposes tone (CLN-17)"
+        );
+        assert_eq!(
+            state.export_loudness, None,
+            "opening the dock does not move Export's target"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clean_take_says_nothing_to_fix() {
+        let (mut state, path) = edit_state(vec![0.0; 16_000], 16_000, "scan-clean");
+        state.open_cleanup();
+        state.settle_render();
+        let findings = state.cleanup_findings().expect("scan done");
+        assert!(findings.is_clean());
+        assert_eq!(found_summary(findings), "Nothing to fix");
+        assert_eq!(state.cleanup_preview_side, CleanupSide::Original);
+        assert!(!state.cleanup_listen, "nothing to play");
+        assert!(state.cleanup_draft.to_settings().is_empty());
+        assert!(!state.cleanup_has_suggestion());
+        assert!(
+            start_options(state.cleanup_has_suggestion()).first() != Some(&StartFrom::Suggested)
+        );
+        assert!(cleanup_dock_status(&state).0.starts_with("Scanned "));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn start_from_falls_back_to_presets_when_scan_fails() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000], 8_000, "scan-failed");
+        state.open_cleanup();
+        state.cleanup_scan = CleanupScan::Failed("no".to_owned());
+        assert!(!state.cleanup_has_suggestion());
+        state.start_cleanup_from(StartFrom::Suggested);
+        assert!(
+            state.cleanup_draft.to_settings().is_empty(),
+            "without a scan Suggested does nothing"
+        );
+        let preset = CleanupPreset::ALL[0];
+        state.start_cleanup_from(StartFrom::Preset(preset));
+        assert_eq!(
+            state.cleanup_start_selected(),
+            Some(StartFrom::Preset(preset))
+        );
+        state.start_cleanup_from(StartFrom::Nothing);
+        assert!(state.cleanup_draft.to_settings().is_empty());
+        assert_eq!(state.cleanup_start_selected(), Some(StartFrom::Nothing));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_hand_edit_during_the_scan_wins_over_the_proposal() {
+        let (mut state, path) = edit_state(hissy_take(6, 16_000), 16_000, "scan-edit-wins");
+        state.open_cleanup();
+        state.cleanup_draft.tone_on = true;
+        state.cleanup_draft.tone_warmth_db = 2.0;
+        let mine = state.cleanup_draft;
+        state.settle_render();
+        assert!(state.cleanup_findings().is_some());
+        assert_eq!(state.cleanup_draft, mine, "the user's draft is kept");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn found_row_toggle_flips_its_pass() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000], 8_000, "scan-found-toggle");
+        state.open_cleanup();
+        for kind in [
+            FindingKind::Hiss,
+            FindingKind::Hum,
+            FindingKind::Rumble,
+            FindingKind::Sibilance,
+            FindingKind::Levels,
+            FindingKind::Loudness,
+        ] {
+            let pass = found_pass(kind);
+            let before = state.cleanup_draft.pass_on(pass);
+            state.toggle_cleanup_found(kind);
+            assert_eq!(state.cleanup_draft.pass_on(pass), !before, "{kind:?} on");
+            state.toggle_cleanup_found(kind);
+            assert_eq!(state.cleanup_draft.pass_on(pass), before, "{kind:?} off");
+        }
 
         let _ = std::fs::remove_file(&path);
     }

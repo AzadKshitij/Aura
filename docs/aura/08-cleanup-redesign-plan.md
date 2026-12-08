@@ -481,6 +481,14 @@ Synthesised speech-like signal (shaped noise bursts) with known additions: clean
 
 D1–D5 pass, C1 passes, S6 passes, the five-recording manual check is recorded. Launch check passes (fourth landed slice).
 
+### 8.7 Status as landed
+
+Shipped: `aura_dsp::analyze` / `suggest` (bounded scan: whole take up to 60 s, otherwise up to twelve 5 s slices; hum probed on the first 2 s at 50 and 60 Hz) with the thresholds in `analyze.rs`; a scan worker that starts when the dock opens and is dropped when it closes (CLN-17). A finished scan sets the draft to the proposal and starts the Cleaned loop only while the draft is untouched and the take has no cleanup yet; a hand edit during the scan wins, and a clean take stays on Original. The proposal does not move Export's loudness target until the user applies it or picks `Suggested` from Start from (D-06). Found chips (one per finding, toggling its pass, CLN-19) sit in the dock's title row beside `Found N things` / `Scanning on this device…` / `Scan unavailable · pick a preset`. Start from (CLN-18) is a chip row above 1180 pt and a menu at or below it, `Suggested` first only when the scan has a proposal, then the four presets, then `Nothing`; the preset control left the Strength row. The status line reads `Scanned 12 spots · 1 min of 38 min` with the help `Apply cleans the whole take`.
+
+Proven by tests: the fifteen `analyze` tests in `aura-dsp` (D1–D5 on synthetic fixtures), and in `aura-ui` `dock_runs_scan_on_open_and_cancels_on_close`, `suggested_draft_starts_cleaned_loop`, `clean_take_says_nothing_to_fix`, `start_from_falls_back_to_presets_when_scan_fails`, `a_hand_edit_during_the_scan_wins_over_the_proposal`, `found_row_toggle_flips_its_pass`; the caption wording is in `cleanup_dock::tests::scan_caption_states_coverage`. Snapshots checked at 1024×640 and 1440×900; launch check passed.
+
+Not yet done: the five real-recording manual check (C1 on real audio), severity bars at wide and tall (chips only for now), and the sample band's own label on the lane. Pins on the timeline are Slice 15.
+
 ---
 
 ## 9. Slice 15 — Timeline pins and the issue band

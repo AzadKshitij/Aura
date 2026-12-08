@@ -285,6 +285,104 @@ pub(crate) fn strength_knob(draft: &crate::edit::CleanupDraft) -> f32 {
     }
 }
 
+/// Where the draft starts from (CLN-18): the scan's proposal, one of the voice presets, or
+/// nothing at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartFrom {
+    Suggested,
+    Preset(crate::edit::CleanupPreset),
+    Nothing,
+}
+
+impl StartFrom {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Suggested => "Suggested",
+            Self::Preset(preset) => preset.label(),
+            Self::Nothing => "Nothing",
+        }
+    }
+}
+
+/// The Start from choices in order: `Suggested` first when the scan found something to propose,
+/// then the voice presets, then `Nothing` (CLN-18).
+pub(crate) fn start_options(has_suggestion: bool) -> Vec<StartFrom> {
+    let mut options = Vec::with_capacity(6);
+    if has_suggestion {
+        options.push(StartFrom::Suggested);
+    }
+    options.extend(crate::edit::CleanupPreset::ALL.map(StartFrom::Preset));
+    options.push(StartFrom::Nothing);
+    options
+}
+
+/// The cleanup pass a finding turns on (CLN-19).
+pub(crate) fn found_pass(kind: aura_dsp::FindingKind) -> crate::edit::CleanupPass {
+    use crate::edit::CleanupPass;
+    use aura_dsp::FindingKind;
+    match kind {
+        FindingKind::Hiss => CleanupPass::Noise,
+        FindingKind::Hum => CleanupPass::Hum,
+        FindingKind::Rumble => CleanupPass::HighPass,
+        FindingKind::Sibilance => CleanupPass::DeEss,
+        FindingKind::Levels => CleanupPass::Leveler,
+        FindingKind::Loudness => CleanupPass::Loudness,
+    }
+}
+
+/// A finding's chip label. Short, so six of them fit one row at the minimum width.
+pub(crate) fn found_label(kind: aura_dsp::FindingKind) -> &'static str {
+    use aura_dsp::FindingKind;
+    match kind {
+        FindingKind::Hiss => "Hiss",
+        FindingKind::Hum => "Hum",
+        FindingKind::Rumble => "Rumble",
+        FindingKind::Sibilance => "Sibilance",
+        FindingKind::Levels => "Levels",
+        FindingKind::Loudness => "Loudness",
+    }
+}
+
+/// `20 s`, `1 min`, `38 min`, `1 h 5 min`: coarse on purpose, it is a coverage readout.
+pub(crate) fn human_duration(secs: f32) -> String {
+    let secs = secs.max(0.0).round() as u32;
+    if secs < 60 {
+        return format!("{secs} s");
+    }
+    let minutes = (secs + 30) / 60;
+    if minutes < 60 {
+        format!("{minutes} min")
+    } else if minutes.is_multiple_of(60) {
+        format!("{} h", minutes / 60)
+    } else {
+        format!("{} h {} min", minutes / 60, minutes % 60)
+    }
+}
+
+/// The honest coverage line (D5): how much of the take the scan read.
+pub(crate) fn coverage_caption(findings: &aura_dsp::Findings) -> String {
+    format!(
+        "Scanned {} {} · {} of {}",
+        findings.slices,
+        if findings.slices == 1 {
+            "spot"
+        } else {
+            "spots"
+        },
+        human_duration(findings.scanned_secs),
+        human_duration(findings.take_secs)
+    )
+}
+
+/// The dock's one-line summary of a finished scan.
+pub(crate) fn found_summary(findings: &aura_dsp::Findings) -> String {
+    match findings.items().len() {
+        0 => "Nothing to fix".to_owned(),
+        1 => "Found 1 thing".to_owned(),
+        count => format!("Found {count} things"),
+    }
+}
+
 /// The dedicated output that loops the audition buffer, so the main transport and playhead stay
 /// untouched (CLN-08).
 pub(crate) struct LiveAudition {
@@ -588,6 +686,57 @@ mod tests {
                 other => panic!("{percent}%: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn start_options_lead_with_suggested_only_when_there_is_one() {
+        let with = start_options(true);
+        assert_eq!(with.first(), Some(&StartFrom::Suggested));
+        assert_eq!(with.last(), Some(&StartFrom::Nothing));
+        assert_eq!(with.len(), 6);
+        let without = start_options(false);
+        assert_eq!(
+            without.first(),
+            Some(&StartFrom::Preset(crate::edit::CleanupPreset::Podcast))
+        );
+        assert_eq!(without.len(), 5);
+    }
+
+    #[test]
+    fn every_finding_maps_to_its_own_pass() {
+        use aura_dsp::FindingKind::*;
+        let passes: Vec<_> = [Hiss, Hum, Rumble, Sibilance, Levels, Loudness]
+            .into_iter()
+            .map(found_pass)
+            .collect();
+        for (i, a) in passes.iter().enumerate() {
+            for b in &passes[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn durations_read_coarsely() {
+        assert_eq!(human_duration(0.0), "0 s");
+        assert_eq!(human_duration(20.0), "20 s");
+        assert_eq!(human_duration(60.0), "1 min");
+        assert_eq!(human_duration(38.0 * 60.0), "38 min");
+        assert_eq!(human_duration(3_600.0), "1 h");
+        assert_eq!(human_duration(3_900.0), "1 h 5 min");
+    }
+
+    #[test]
+    fn scan_caption_states_coverage() {
+        // D5: the caption says how much was read, never implies the whole take.
+        let findings = aura_dsp::analyze(&vec![0.0_f32; 8_000 * 600], 8_000);
+        assert_eq!(
+            coverage_caption(&findings),
+            "Scanned 12 spots · 1 min of 10 min"
+        );
+        let short = aura_dsp::analyze(&vec![0.0_f32; 8_000 * 3], 8_000);
+        assert_eq!(coverage_caption(&short), "Scanned 1 spot · 3 s of 3 s");
+        assert_eq!(found_summary(&short), "Nothing to fix");
     }
 
     #[test]

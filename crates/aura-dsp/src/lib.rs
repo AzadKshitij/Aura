@@ -16,6 +16,7 @@
 //!   (`-14 / -16 / -23 LUFS`) with a `-1.0 dBTP` true-peak lookahead limiter.
 //! * [`apply_cleanup`] with [`CleanupSettings`] — run the enabled passes in the
 //!   order the sheet lists them.
+//! * [`analyze`] / [`suggest`] — CLN-17 bounded scan of a take and the settings it proposes.
 //! * [`resample`] — the app's single resampler: [`resample::resample_to`] and
 //!   [`resample::scaled_len`], deterministic and exact-length.
 //! * [`time_scale_speech`] — natural-pitch playback speed ([`PLAYBACK_RATES`]).
@@ -44,6 +45,7 @@
 
 #![forbid(unsafe_code)]
 
+mod analyze;
 mod biquad;
 mod deess;
 mod dehum;
@@ -56,6 +58,7 @@ mod timescale;
 mod tone;
 mod util;
 
+pub use analyze::{FindingKind, Findings, HumFinding, Severity, Spot, analyze, suggest};
 pub use deess::{DeEssSettings, de_ess};
 pub use dehum::{DeHumSettings, HumTarget, de_hum, resolve_hum_target};
 pub use leveler::{DEFAULT_LEVELER_AMOUNT, LevelerSettings, voice_leveler};
