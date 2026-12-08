@@ -46,6 +46,136 @@ pub(crate) fn retarget_position(
     to_start + offset
 }
 
+/// The window width above which the dock is `wide` (CLN-20, D-31). It is the toolbar's own
+/// threshold (`COMPACT_READOUT_AT`), so the whole Edit screen changes form at one width.
+pub(crate) const WIDE_ABOVE: f32 = 1_180.0;
+
+/// The window height at and above which the dock is `tall` (CLN-20, D-31): the height at which
+/// the Fine-tune drawer still leaves a 140 pt lane.
+#[allow(dead_code, reason = "wired in by the dock view later in Slice 12")]
+pub(crate) const TALL_AT: f32 = 800.0;
+
+/// The dock's two layout axes. One pure function of the window size decides every layout
+/// choice, so no layout state is cached and a resize cannot lose anything (R4, R5).
+#[allow(dead_code, reason = "wired in by the dock view later in Slice 12")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DockTier {
+    /// Window width is above [`WIDE_ABOVE`].
+    pub(crate) wide: bool,
+    /// Window height is at least [`TALL_AT`].
+    pub(crate) tall: bool,
+}
+
+#[allow(dead_code, reason = "wired in by the dock view later in Slice 12")]
+impl DockTier {
+    pub(crate) fn from_window(width: f32, height: f32) -> Self {
+        Self {
+            wide: width > WIDE_ABOVE,
+            tall: height >= TALL_AT,
+        }
+    }
+
+    /// Wide and tall: the only tier with room for the Fine-tune drawer.
+    pub(crate) fn is_full(self) -> bool {
+        self.wide && self.tall
+    }
+
+    /// The 152 pt compact strip instead of the full dock: always when short, and also when a
+    /// Fine-tune sheet is docked beside the lane in a tier that has no drawer.
+    pub(crate) fn compact_dock(self, fine_tune_open: bool) -> bool {
+        !self.tall || (fine_tune_open && !self.is_full())
+    }
+
+    /// Fine-tune opens as a drawer that pushes the dock wider at the full tier; everywhere
+    /// else it is a docked 360 pt sheet beside the lane (CLN-21).
+    pub(crate) fn fine_tune_is_drawer(self) -> bool {
+        self.is_full()
+    }
+
+    /// The Start from control is a chip row when wide and a menu when not (CLN-18).
+    pub(crate) fn start_from_is_menu(self) -> bool {
+        !self.wide
+    }
+}
+
+/// The follower values the Strength macro drives (CLN-14). Tone, high-pass and loudness are
+/// taste and delivery, not repair, so Strength never touches them.
+#[allow(dead_code, reason = "wired in by the dock view later in Slice 12")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StrengthValues {
+    /// Noise removal in dB, `-30..=-6`; a larger magnitude removes more.
+    pub(crate) noise_db: f32,
+    /// De-hum amount, `0..=100`.
+    pub(crate) hum_amount: f32,
+    /// De-ess amount, `0..=100`.
+    pub(crate) deess_amount: f32,
+    /// Voice leveler amount, `0..=100`.
+    pub(crate) leveler_amount: f32,
+}
+
+/// Where the macro sits when it equals the Podcast preset's repair values (CLN-14).
+#[allow(dead_code, reason = "wired in by the dock view later in Slice 12")]
+pub(crate) const STRENGTH_PODCAST: f32 = 0.6;
+
+/// Piecewise-linear through `(0, at_zero)`, `(STRENGTH_PODCAST, at_preset)`, `(1, at_full)`.
+#[allow(dead_code, reason = "wired in by the dock view later in Slice 12")]
+fn anchored(strength: f32, at_zero: f32, at_preset: f32, at_full: f32) -> f32 {
+    let strength = strength.clamp(0.0, 1.0);
+    if strength <= STRENGTH_PODCAST {
+        at_zero + (at_preset - at_zero) * (strength / STRENGTH_PODCAST)
+    } else {
+        at_preset
+            + (at_full - at_preset) * ((strength - STRENGTH_PODCAST) / (1.0 - STRENGTH_PODCAST))
+    }
+}
+
+/// The follower values for `strength` in `0.0..=1.0`. At [`STRENGTH_PODCAST`] they equal the
+/// Podcast preset's repair values exactly (A4); the endpoints are the CLN-04..CLN-06 ranges.
+#[allow(dead_code, reason = "wired in by the dock view later in Slice 12")]
+pub(crate) fn values_for_strength(strength: f32) -> StrengthValues {
+    use crate::edit::{
+        CLEANUP_DEESS_DEFAULT_AMOUNT, CLEANUP_NOISE_DEFAULT_DB, CLEANUP_NOISE_MAX_DB,
+        CLEANUP_NOISE_MIN_DB,
+    };
+    StrengthValues {
+        noise_db: anchored(
+            strength,
+            CLEANUP_NOISE_MAX_DB,
+            CLEANUP_NOISE_DEFAULT_DB,
+            CLEANUP_NOISE_MIN_DB,
+        ),
+        hum_amount: anchored(strength, 0.0, 100.0, 100.0),
+        deess_amount: anchored(strength, 0.0, CLEANUP_DEESS_DEFAULT_AMOUNT, 70.0),
+        leveler_amount: anchored(strength, 0.0, aura_dsp::DEFAULT_LEVELER_AMOUNT, 80.0),
+    }
+}
+
+/// The strength that produces `values`, or `None` when they were edited by hand and no single
+/// strength reproduces them (the control then reads `Custom`, CLN-14).
+#[allow(dead_code, reason = "wired in by the dock view later in Slice 12")]
+pub(crate) fn strength_for_values(values: StrengthValues) -> Option<f32> {
+    use crate::edit::{CLEANUP_NOISE_DEFAULT_DB, CLEANUP_NOISE_MAX_DB, CLEANUP_NOISE_MIN_DB};
+    // Noise is strictly monotonic over the whole range, so it identifies the strength.
+    let noise = values
+        .noise_db
+        .clamp(CLEANUP_NOISE_MIN_DB, CLEANUP_NOISE_MAX_DB);
+    let strength = if noise >= CLEANUP_NOISE_DEFAULT_DB {
+        (CLEANUP_NOISE_MAX_DB - noise) / (CLEANUP_NOISE_MAX_DB - CLEANUP_NOISE_DEFAULT_DB)
+            * STRENGTH_PODCAST
+    } else {
+        STRENGTH_PODCAST
+            + (CLEANUP_NOISE_DEFAULT_DB - noise) / (CLEANUP_NOISE_DEFAULT_DB - CLEANUP_NOISE_MIN_DB)
+                * (1.0 - STRENGTH_PODCAST)
+    };
+    let expected = values_for_strength(strength);
+    let close = |a: f32, b: f32| (a - b).abs() < 0.5;
+    (close(values.noise_db, expected.noise_db)
+        && close(values.hum_amount, expected.hum_amount)
+        && close(values.deess_amount, expected.deess_amount)
+        && close(values.leveler_amount, expected.leveler_amount))
+    .then_some(strength.clamp(0.0, 1.0))
+}
+
 /// The dedicated output that loops the audition buffer, so the main transport and playhead stay
 /// untouched (CLN-08).
 pub(crate) struct LiveAudition {
@@ -148,6 +278,122 @@ impl LiveAudition {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_tier_table() {
+        // R4: the breakpoints sit exactly at `width > 1180` and `height >= 800`.
+        let cases = [
+            (1_023.0, 639.0, false, false),
+            (1_024.0, 640.0, false, false),
+            (1_024.0, 799.0, false, false),
+            (1_024.0, 800.0, false, true),
+            (1_180.0, 799.0, false, false),
+            (1_180.0, 800.0, false, true),
+            (1_181.0, 799.0, true, false),
+            (1_181.0, 800.0, true, true),
+            (1_280.0, 720.0, true, false),
+            (1_280.0, 900.0, true, true),
+        ];
+        for (width, height, wide, tall) in cases {
+            let tier = DockTier::from_window(width, height);
+            assert_eq!((tier.wide, tier.tall), (wide, tall), "{width} x {height}");
+        }
+    }
+
+    #[test]
+    fn compact_dock_below_800_height_and_with_a_docked_sheet() {
+        let short = DockTier::from_window(1_280.0, 720.0);
+        assert!(short.compact_dock(false));
+        assert!(short.compact_dock(true));
+
+        let narrow_tall = DockTier::from_window(1_024.0, 900.0);
+        assert!(!narrow_tall.compact_dock(false), "264 pt dock when closed");
+        assert!(
+            narrow_tall.compact_dock(true),
+            "compact beside a docked sheet"
+        );
+
+        let full = DockTier::from_window(1_440.0, 900.0);
+        assert!(!full.compact_dock(false));
+        assert!(!full.compact_dock(true), "the drawer keeps the full dock");
+    }
+
+    #[test]
+    fn fine_tune_is_drawer_only_when_wide_and_tall() {
+        for (width, height, drawer) in [
+            (1_280.0, 900.0, true),
+            (1_280.0, 720.0, false),
+            (1_024.0, 900.0, false),
+            (1_024.0, 640.0, false),
+        ] {
+            assert_eq!(
+                DockTier::from_window(width, height).fine_tune_is_drawer(),
+                drawer,
+                "{width} x {height}"
+            );
+        }
+    }
+
+    #[test]
+    fn start_from_is_a_menu_when_not_wide() {
+        assert!(DockTier::from_window(1_180.0, 900.0).start_from_is_menu());
+        assert!(!DockTier::from_window(1_181.0, 900.0).start_from_is_menu());
+    }
+
+    #[test]
+    fn the_wide_breakpoint_is_the_toolbars() {
+        assert_eq!(WIDE_ABOVE, crate::edit::COMPACT_READOUT_AT);
+    }
+
+    #[test]
+    fn strength_60_equals_the_podcast_preset() {
+        // A4: the repair values of the Podcast preset, exactly.
+        let podcast = crate::edit::CleanupPreset::Podcast.draft();
+        let values = values_for_strength(STRENGTH_PODCAST);
+        assert_eq!(values.noise_db, podcast.noise_db);
+        assert_eq!(values.leveler_amount, podcast.leveler_amount);
+        assert_eq!(values.deess_amount, podcast.deess_amount);
+        assert_eq!(values.hum_amount, podcast.hum_amount);
+    }
+
+    #[test]
+    fn strength_endpoints_match_the_ranges() {
+        let none = values_for_strength(0.0);
+        assert_eq!(none.noise_db, crate::edit::CLEANUP_NOISE_MAX_DB);
+        assert_eq!(none.hum_amount, 0.0);
+        assert_eq!(none.deess_amount, 0.0);
+        assert_eq!(none.leveler_amount, 0.0);
+
+        let full = values_for_strength(1.0);
+        assert_eq!(full.noise_db, crate::edit::CLEANUP_NOISE_MIN_DB);
+        assert_eq!(full.deess_amount, 70.0);
+        assert_eq!(full.leveler_amount, 80.0);
+    }
+
+    #[test]
+    fn strength_is_monotonic_and_clamped() {
+        let mut last = values_for_strength(0.0);
+        for step in 1..=20 {
+            let now = values_for_strength(step as f32 / 20.0);
+            assert!(now.noise_db <= last.noise_db, "noise grows stronger");
+            assert!(now.deess_amount >= last.deess_amount);
+            assert!(now.leveler_amount >= last.leveler_amount);
+            last = now;
+        }
+        assert_eq!(values_for_strength(-1.0), values_for_strength(0.0));
+        assert_eq!(values_for_strength(2.0), values_for_strength(1.0));
+    }
+
+    #[test]
+    fn strength_round_trips_and_hand_edits_read_custom() {
+        for strength in [0.0, 0.2, 0.45, 0.6, 0.8, 1.0] {
+            let found = strength_for_values(values_for_strength(strength)).expect("a strength");
+            assert!((found - strength).abs() < 0.01, "{strength} -> {found}");
+        }
+        let mut edited = values_for_strength(0.6);
+        edited.leveler_amount = 75.0;
+        assert_eq!(strength_for_values(edited), None, "hand edit is Custom");
+    }
 
     #[test]
     fn side_ranges_are_the_two_halves() {

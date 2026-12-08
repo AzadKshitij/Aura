@@ -5549,7 +5549,7 @@ pub enum ReadoutForm {
 
 /// At or below this window width the selection readout uses [`ReadoutForm::Compact`]. Buttons
 /// never shrink or drop; only the readout changes form.
-const COMPACT_READOUT_AT: f32 = 1_180.0;
+pub(crate) const COMPACT_READOUT_AT: f32 = crate::cleanup_dock::WIDE_ABOVE;
 /// The readout's widest allowed box, in both forms; it truncates before it can push a button.
 const READOUT_MAX_WIDTH: f32 = 360.0;
 
