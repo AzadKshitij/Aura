@@ -586,7 +586,7 @@ The lane is at least 220 pt tall and, with Fine-tune open at 1024, 616 pt wide (
 | C1, C2 | pass | real keys: `C` starts the loop, `C` then `Enter` applies |
 | C3 | pass | the loop follows the draft (CLN-13) |
 | C4, C5 | pass | real keys `1`, `2`, `3`, `\` |
-| C6 | partial | the lane stays interactive by mouse and the toolbar rests; a mouse scrub with the dock open was not exercised by hand |
+| C6 | pass | real mouse: with the dock open and Fine-tune open, a click on the lane moved the playhead to 0:05.4 and the dock kept its state (`sweep.ps1`) |
 | D1–D5 | pass on synthetic fixtures | 17 `analyze` tests; the five real recordings are not checked (gap) |
 | A1 | pass | `the_live_preview_equals_a_plain_cleanup_after_a_late_stage_change` |
 | A2 | pass | `removed_plus_cleaned_equals_original…` |
@@ -596,11 +596,13 @@ The lane is at least 220 pt tall and, with Fine-tune open at 1024, 616 pt wide (
 | R1, R2 | pass | matrix above |
 | R3 | not applicable | the drawer is deferred |
 | R4 | pass | `dock_tier_table` |
-| R5 | partial | layout is recomputed from `DockTier` every frame and the dock state lives in `State`, never in layout; a live resize sweep was not run |
+| R5 | pass | live resize sweep on a real window with the dock open, Cleaned selected and Fine-tune open: 1200×780 → 1024×640 → 1500×900 → 1181×720 → 1180×800 → 1024×768 → 1200×780. Monitor, Fine-tune, Start from and the draft were unchanged at every step, and `Esc` then closed Fine-tune before the dock. (At the smallest sizes the OS window frame crops a few points from the capture; the layout itself is measured in the matrix.) |
 | R6 | gap | display scaling at 125% and 150% needs a real display |
-| Regressions | pass, one gap | `cargo test --workspace` green, fmt and clippy clean; idle CPU with the dock closed not measured |
+| Regressions | pass | `cargo test --workspace` green, fmt and clippy clean. Idle CPU of the debug build on the Edit screen is about 100% of one core with the dock closed (99.8–100%), with the dock open and the loop stopped (99.8%) and after closing it (99.4%); the build of the commit before Slice 11 measures the same (99.8–100%), so the redesign adds nothing. See the finding below. |
 
-**Named gaps accepted for now:** the five-recording detection check (D1–D5 on real audio), S3 with the external backend, S5 stopwatch, C6 and R5 by hand on a live window, R6 on a real display, idle CPU, the full dock and drawer for wide and tall windows (`§ 6.8`), and the GLM-5.3 review pass of the whole diff (the AGENTS.md rule names OpenCode Go models, which this session cannot dispatch to; run it before release).
+**Finding, not caused by this redesign:** the debug build of `aura-app` keeps one core at about 100% while idle on the Edit screen, and the pre-redesign build does the same. It was measured on debug builds only (`Process.TotalProcessorTime` over 10 s, `idle.ps1`); whether a release build does it too, and what keeps the frame loop busy, is not yet known. It is worth its own investigation before release.
+
+**Named gaps accepted for now:** the five-recording detection check (D1–D5 on real audio), S3 with the external backend, the S5 stopwatch, R6 on a real display, the idle-CPU finding above (cause and release behaviour), the full dock and drawer for wide and tall windows (`§ 6.8`), and the GLM-5.3 review pass of the whole diff (the AGENTS.md rule names OpenCode Go models, which this session cannot dispatch to; run it before release).
 
 ---
 
@@ -656,11 +658,11 @@ Status 2026-12-08, with evidence in section 10.1. `[x]` is done, `[~]` is done w
 
 - [~] Baseline numbers recorded before Slice 11 (step 11.0): no "before" figures were kept; the old path needed a `Preview` press per change.
 - [~] S1–S7 pass with evidence (S3 and S5 have gaps).
-- [~] C1–C6 pass (C6 by mouse not exercised by hand).
+- [x] C1–C6 pass.
 - [~] D1–D5 pass on synthetic fixtures; the five-recording check is not done.
 - [~] A1–A5 pass (A3 has no 100-change random run).
-- [~] R1–R6 pass at every size in the matrix; screenshots are in the session scratchpad, not the repo (R3 not applicable, R5 and R6 gaps).
-- [~] Section 2.6 regressions: none seen; idle CPU not measured.
+- [~] R1–R6 pass at every size in the matrix; screenshots are in the session scratchpad, not the repo (R3 not applicable, R6 gap).
+- [x] Section 2.6 regressions: none; idle CPU is unchanged from before the redesign (but see the finding in 10.1).
 - [x] D-28..D-31 recorded in `05`; CLN-13..24 and the amendments recorded in `03`; README and `06` updated.
 - [x] `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` green; launch check passed after Slices 12, 14 and 16.
 - [ ] GLM-5.3 review of the full diff done and its findings resolved.
