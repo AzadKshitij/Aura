@@ -32,9 +32,11 @@
 //!
 //! # Certificates
 //!
-//! [`Downloader::new`] verifies servers against the Mozilla root store bundled
-//! through `webpki-roots` in `rustls`, using the `ring` provider (no C
-//! toolchain or NASM is needed to build it). Verification is never disabled.
+//! [`Downloader::new`] verifies servers against the operating system's
+//! certificate store (`rustls-platform-verifier`), using the `ring` provider (no C
+//! toolchain or NASM is needed to build it). That is what lets it work behind a
+//! company network that re-signs HTTPS traffic with its own root. Verification is
+//! never disabled.
 //! [`Downloader::with_agent`] exists so a caller — in practice a test — can
 //! supply an agent that trusts one extra certificate instead of the world.
 //!
@@ -56,7 +58,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use ureq::tls::TlsConfig;
+use ureq::tls::{RootCerts, TlsConfig};
 
 /// How long a whole download may take before it fails.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -313,13 +315,17 @@ impl Default for Downloader {
     }
 }
 
-/// A verifying agent: bundled Mozilla roots, the `ring` provider, statuses left
-/// for the caller to inspect.
+/// A verifying agent: the operating system's roots, the `ring` provider, statuses
+/// left for the caller to inspect.
 fn build_agent(timeout: Duration) -> ureq::Agent {
     let tls = TlsConfig::builder()
         // `rustls-no-provider` means nothing installs a provider for us, so it
         // is passed explicitly here.
         .unversioned_rustls_crypto_provider(crypto_provider())
+        // The operating system's trust store, so a network that re-signs HTTPS with a
+        // company root (already trusted by Windows) does not fail with `UnknownIssuer`.
+        // Verification itself stays on.
+        .root_certs(RootCerts::PlatformVerifier)
         .build();
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))

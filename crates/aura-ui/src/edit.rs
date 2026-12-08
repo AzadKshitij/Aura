@@ -44,6 +44,7 @@ use rune::{
     Align, Cursor, Cx, El, FileDialogOptions, Key, KeyEvent, Phase, ScrollSpec, Shadow, Shape,
     Side, TextEdit, Tx, canvas, col, el, memo, row, text,
 };
+use rune_kit::{ScrollBar, ScrollBarStyle};
 
 use crate::autosave::{self, Autosave, SaveState};
 use crate::components::{
@@ -100,7 +101,7 @@ pub const GAIN_STEP_DB: f32 = 0.5;
 /// Normalize's default peak target, -1.0 dBFS (EDT-14).
 const NORMALIZE_TARGET_DB: f32 = -1.0;
 /// The Cleanup sheet's width (CLN-01, design contract § Components).
-pub const CLEANUP_SHEET_WIDTH: f32 = 360.0;
+pub const CLEANUP_SHEET_WIDTH: f32 = 440.0;
 /// The sheet's inner width: its width less the 24 pt padding on each side.
 const CLEANUP_INNER_WIDTH: f32 = CLEANUP_SHEET_WIDTH - 2.0 * space::LG;
 /// How tall the before/after waveform preview is.
@@ -338,6 +339,8 @@ pub struct State {
     /// The denoiser backend chosen for this run (D-19, D-20); mirrors
     /// [`aura_ai::selection`].
     cleanup_backend: BackendSelection,
+    /// Whether the model dropdown in the noise row is open.
+    model_menu_open: bool,
     /// The explicit model download running now, if any (D-20).
     model_download: Option<ModelDownloadRun>,
     /// The last download result, shown under the backend picker (D-20).
@@ -1561,6 +1564,7 @@ impl State {
             cleanup_draft: CleanupDraft::default(),
             cleanup_expanded: Some(CleanupPass::Noise),
             cleanup_backend: aura_ai::selection(),
+            model_menu_open: false,
             model_download: None,
             model_status: ModelDownloadStatus::Idle,
             cleanup_fallback: None,
@@ -2850,14 +2854,6 @@ impl State {
         }
     }
 
-    /// The `On device` chip's text (CLN-02, D-17): the embedded model's name, version and size,
-    /// e.g. `On device · RNNoise 0.5.2 · 85 KB`.
-    pub fn model_chip_label() -> String {
-        let info = aura_ai::registry().default_model().info();
-        let kb = info.size_bytes / 1024;
-        format!("On device · {} {} · {} KB", info.name, info.version, kb)
-    }
-
     /// Choose the denoise backend from the Cleanup sheet's model list (D-19, D-20).
     ///
     /// The switch is immediate and remembered for the next launch. An external backend whose
@@ -2911,6 +2907,16 @@ impl State {
             selection: model.selection,
         });
         tx.wake_after(MODEL_POLL_INTERVAL);
+    }
+
+    /// `Download` on one row of the model dropdown: make that model the choice, then start its
+    /// explicit download (D-20). Nothing downloads without this press.
+    fn download_model(&mut self, selection: BackendSelection, tx: &mut Tx) {
+        if self.model_download.is_some() {
+            return;
+        }
+        self.choose_backend(selection);
+        self.start_model_download(tx);
     }
 
     /// `Cancel`: the worker removes its `.part` and reports `Cancelled`.
@@ -3150,6 +3156,7 @@ impl State {
             self.cleanup_draft.loudness_target = target;
         }
         self.cleanup_expanded = Some(CleanupPass::Noise);
+        self.model_menu_open = false;
         self.cleanup_preview.borrow_mut().take();
         self.cleanup_window = self.cleanup_sample_window();
         self.cleanup_preview_side = CleanupSide::Cleaned;
@@ -3163,6 +3170,7 @@ impl State {
     pub fn close_cleanup(&mut self) {
         self.cancel_cleanup_job();
         self.cleanup_open = false;
+        self.model_menu_open = false;
         self.cleanup_applying = false;
         self.cleanup_error = None;
         self.cleanup_preview_due = None;
@@ -3181,6 +3189,14 @@ impl State {
     /// Expand one pass row, or collapse it when it is already open (CLN-03: one at a time).
     fn toggle_cleanup_row(&mut self, pass: CleanupPass) {
         self.cleanup_expanded = (self.cleanup_expanded != Some(pass)).then_some(pass);
+    }
+
+    /// The index in [`CleanupPreset::ALL`] of the preset the draft still equals, if any. A hand
+    /// edit to any row makes the draft differ, which clears the highlight.
+    fn active_cleanup_preset(&self) -> Option<usize> {
+        CleanupPreset::ALL
+            .iter()
+            .position(|preset| preset.draft() == self.cleanup_draft)
     }
 
     /// Fill the whole draft from a one-click preset (Slice 9). The debounced preview then
@@ -3809,7 +3825,8 @@ impl State {
         let Ok(loaded) = &mut self.loaded else {
             return None;
         };
-        let index = loaded.project.add_marker(frame, "");
+        // A marker already at the playhead is left alone: no duplicate, no undo step.
+        let index = loaded.project.add_marker(frame, "")?;
         self.edit_version = self.edit_version.wrapping_add(1);
         Some(index)
     }
@@ -4793,7 +4810,7 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
     if state.export_open {
         root = root
             .child(export_scrim())
-            .child(export_layer::<S>(state, &theme));
+            .child(export_layer::<S>(state, &theme, cx.window_size()));
     }
     if state.shortcuts_shown() {
         root = root
@@ -5032,7 +5049,7 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
                 .clamp(0.0, (width - 1.0).max(0.0));
             let active = state.editing_marker == Some(index);
             lane = lane.child(
-                el().key(format!("marker-line-{index}"))
+                el().key(format!("marker-line-{}", marker.frame))
                     .w(1.0)
                     .h_full()
                     .absolute(x, 0.0)
@@ -5367,7 +5384,9 @@ fn ruler_with_markers<S: Host>(state: &State, t: &Theme, ruler: El, view: View, 
             .rect([0.0, 2.0, 1.5, 16.0], pin_color)
             .fill(vec![[1.5, 2.0], [11.5, 6.0], [1.5, 10.0]], pin_color);
         let pin = el()
-            .key(format!("marker-pin-{index}"))
+            // Keyed by frame, not list index: a marker added earlier in the take shifts every
+            // later index, and an index key makes Rune glide the old pin toward the new spot.
+            .key(format!("marker-pin-{}", marker.frame))
             .size(16.0, RULER_HEIGHT)
             .absolute(x, 0.0)
             .cursor(Cursor::Pointer)
@@ -6013,8 +6032,10 @@ fn marker_popover<S: Host>(state: &State, t: &Theme, index: usize) -> El {
                 ),
         );
 
+    // Must match the pin's key in `ruler_with_markers`, which is the marker's frame.
+    let pin_frame = state.markers().get(index).map_or(0, |marker| marker.frame);
     popover(t, body).w(240.0).anchored(
-        format!("marker-pin-{index}"),
+        format!("marker-pin-{pin_frame}"),
         Side::Bottom,
         Align::Center,
         4.0,
@@ -6378,12 +6399,16 @@ fn export_scrim() -> El {
         .fill(Color::BLACK.alpha(0.20))
 }
 
-/// A full-window layer that centers the 440 pt Export sheet (EXP-02).
-fn export_layer<S: Host>(state: &State, t: &Theme) -> El {
+/// A full-window layer that centers the 440 pt Export sheet (EXP-02). The sheet is capped to the
+/// window (one `LG` margin on every side) so a small window never pushes the options or the
+/// footer buttons off screen: the body scrolls instead.
+fn export_layer<S: Host>(state: &State, t: &Theme, window: (f32, f32)) -> El {
+    let max_width = (window.0 - 2.0 * space::LG).max(0.0);
+    let max_height = (window.1 - 2.0 * space::LG).max(0.0);
     col()
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
-        .child(export_sheet::<S>(state, t))
+        .child(export_sheet::<S>(state, t, max_width, max_height))
 }
 
 /// The 20% dim under the shortcuts sheet. Like the Export sheet it leaves the top bar and
@@ -6500,7 +6525,7 @@ fn shortcut_row(t: &Theme, keys: &str, label: &str) -> El {
 
 /// The Export sheet: 440 pt, centered, the standard header close control, and one body per
 /// state (EXP-02, EXP-09/10/11).
-fn export_sheet<S: Host>(state: &State, t: &Theme) -> El {
+fn export_sheet<S: Host>(state: &State, t: &Theme, max_width: f32, max_height: f32) -> El {
     let running = state.export_is_running();
     let mut close = button_icon(t, Glyph::Close, "Close export", None, running);
     if !running {
@@ -6524,7 +6549,8 @@ fn export_sheet<S: Host>(state: &State, t: &Theme) -> El {
         .child(close);
 
     col()
-        .w(EXPORT_SHEET_WIDTH)
+        .w(EXPORT_SHEET_WIDTH.min(max_width))
+        .max_h(max_height)
         .padding(space::LG)
         .gap(space::MD)
         .radius(radius::LG)
@@ -6545,8 +6571,34 @@ fn export_sheet<S: Host>(state: &State, t: &Theme) -> El {
             }
         })
         .child(header)
-        .child(export_content::<S>(state, t))
+        .child(export_body::<S>(state, t, max_height))
         .child(export_footer::<S>(state, t))
+}
+
+/// The scrolling body of the Export sheet, with an always-visible scroll bar so the lower
+/// options and the footer stay reachable in a short window. The content keeps a few points of
+/// padding inside the viewport: the viewport clips its children, and without it the focus ring
+/// of the file name field and the quiet buttons is cut off at the edges.
+fn export_body<S: Host>(state: &State, t: &Theme, max_height: f32) -> El {
+    let style = ScrollBarStyle::native(t.text_muted.alpha(0.55), t.text_muted)
+        .inside()
+        .always_visible()
+        .width(6.0)
+        .hover_width(8.0);
+    let content = col()
+        .w_full()
+        .padding(space::XS)
+        .pr(space::XS + style.strip())
+        .child(export_content::<S>(state, t));
+    col()
+        .key("export-body")
+        .w_full()
+        .min_h(0.0)
+        .shrink()
+        .max_h(max_height)
+        .scroll(ScrollSpec::default())
+        .child(content)
+        .scroll_bar_styled(style)
 }
 
 /// What the sheet shows for its current phase.
@@ -7175,13 +7227,6 @@ fn export_action_button<S: Host>(state: &State, t: &Theme, label: &str) -> El {
 fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
     let passes = state.cleanup_pass_count();
     let applied = passes > 0;
-    let chip_label = State::model_chip_label();
-    let chips =
-        row()
-            .gap(space::SM)
-            .items_center()
-            .child(chip(t, ChipTone::Ready, &chip_label, true));
-
     let mut title_row = row()
         .w_full()
         .items_center()
@@ -7194,8 +7239,7 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
         )
         .child(el().grow(1.0));
     if applied {
-        // The Applied chip lives beside the title: the model chip can be as
-        // wide as the sheet on its own row, and the two never overflow.
+        // The Applied chip lives beside the title.
         let label = if passes == 1 {
             "Applied".to_owned()
         } else {
@@ -7211,10 +7255,10 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
         }),
     );
 
-    let header = col().w_full().gap(space::SM).child(title_row).child(chips);
+    let header = col().w_full().gap(space::SM).child(title_row);
 
-    // Slice 9: one-click voice presets fill the whole draft. The selected index is
-    // `usize::MAX` so no preset ever shows as active: the bar is an action, not a mode.
+    // Slice 9: one-click voice presets fill the whole draft. The preset whose values the draft
+    // still matches is highlighted; any hand edit to a row clears the highlight.
     let preset_labels: Vec<&str> = CleanupPreset::ALL
         .iter()
         .map(|preset| preset.label())
@@ -7227,7 +7271,7 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
             segmented_compact::<S>(
                 t,
                 &preset_labels,
-                usize::MAX,
+                state.active_cleanup_preset().unwrap_or(usize::MAX),
                 "Cleanup preset",
                 false,
                 |s: &mut S, index| {
@@ -7310,20 +7354,26 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
         ));
 
     let mut footer = col().w_full().gap(space::SM);
-    if applied {
-        let remove_label = if passes > 1 {
-            "Remove last cleanup"
-        } else {
-            "Remove cleanup"
-        };
-        let mut remove = row()
-            .h(28.0)
+    // `Remove last` sits in the same row as Cancel and Apply, at the left edge.
+    let remove = applied.then(|| {
+        let remove_label = if passes > 1 { "Remove last" } else { "Remove" };
+        row()
+            .h(40.0)
             .px(space::SM)
             .gap(space::XS)
             .center_y()
-            .radius(radius::SM)
+            .radius(radius::MD)
             .role("button")
-            .label(remove_label)
+            .label(if passes > 1 {
+                "Remove last cleanup"
+            } else {
+                "Remove cleanup"
+            })
+            .help(if passes > 1 {
+                "Removes the most recent cleanup pass; earlier passes stay"
+            } else {
+                "Removes the applied cleanup"
+            })
             .child(icon(Glyph::Delete, t.text_muted))
             .child(
                 text(remove_label)
@@ -7341,12 +7391,8 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
                     tx.wake_after(Duration::from_secs(6));
                     tx.wake_after(RENDER_POLL_INTERVAL);
                 }
-            });
-        if passes > 1 {
-            remove = remove.help("Removes the most recent pass; earlier passes stay");
-        }
-        footer = footer.child(remove);
-    }
+            })
+    });
     let cancel = if state.cleanup_applying {
         // CLN-10: Cancel discards the pending change without touching the project.
         button_with_icon(t, Glyph::Close, "Cancel", false).on_press(|s: &mut S| {
@@ -7392,14 +7438,11 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
                 .child(text(message).wrap().font(t.ui(13.0, 400.0)).color(t.error)),
         );
     }
-    footer = footer.child(
-        row()
-            .w_full()
-            .gap(space::SM)
-            .justify_end()
-            .child(cancel)
-            .child(apply),
-    );
+    let mut actions = row().w_full().gap(space::SM).items_center();
+    if let Some(remove) = remove {
+        actions = actions.child(remove);
+    }
+    footer = footer.child(actions.child(el().grow(1.0)).child(cancel).child(apply));
 
     let mut sheet = col()
         .w(CLEANUP_SHEET_WIDTH)
@@ -7552,52 +7595,58 @@ fn cleanup_noise_controls<S: Host>(t: &Theme, state: &State) -> El {
         .w_full()
         .gap(space::SM)
         .child(control_label(t, "Amount"))
-        .child(slider(
-            t,
-            draft.noise_db,
-            SliderSpec {
-                min: CLEANUP_NOISE_MIN_DB,
-                max: CLEANUP_NOISE_MAX_DB,
-                step: 1.0,
-                display: &display,
-                label: "Noise reduction amount",
-                disabled: !draft.noise_on,
-            },
-            |s: &mut S, value| {
-                if let Some(state) = s.edit_state_mut() {
-                    state.cleanup_draft.noise_db = value;
-                }
-            },
-        ))
         .child(
-            row().w_full().justify_end().child(
-                // CLN-04: Reset returns the amount to the default. `Learn noise` stays deferred.
-                row()
-                    .h(24.0)
-                    .px(space::SM)
-                    .gap(space::XS)
-                    .center()
-                    .radius(radius::SM)
-                    .role("button")
-                    .label("Reset noise removal")
-                    .help("Reset noise removal")
-                    .child(icon_at(Glyph::Retry, t.text_muted, 0.875))
-                    .child(
-                        text("Reset")
-                            .nowrap()
-                            .font(t.ui(12.0, 500.0))
-                            .color(t.text_muted),
-                    )
-                    .hover_fill(t.surface_subtle)
-                    .hover_motion(MOTION, MOTION)
-                    .focusable(true)
-                    .focus_ring(2.0, 2.0, t.text)
-                    .on_press(|s: &mut S| {
+            // The slider, its value and Reset share one row (CLN-04): Reset returns the amount
+            // to the default. `Learn noise` stays deferred.
+            row()
+                .w_full()
+                .items_center()
+                .gap(space::SM)
+                .child(slider(
+                    t,
+                    draft.noise_db,
+                    SliderSpec {
+                        min: CLEANUP_NOISE_MIN_DB,
+                        max: CLEANUP_NOISE_MAX_DB,
+                        step: 1.0,
+                        display: &display,
+                        label: "Noise reduction amount",
+                        disabled: !draft.noise_on,
+                    },
+                    |s: &mut S, value| {
                         if let Some(state) = s.edit_state_mut() {
-                            state.cleanup_draft.noise_db = CLEANUP_NOISE_DEFAULT_DB;
+                            state.cleanup_draft.noise_db = value;
                         }
-                    }),
-            ),
+                    },
+                ))
+                .child(el().grow(1.0))
+                .child(
+                    row()
+                        .h(24.0)
+                        .px(space::SM)
+                        .gap(space::XS)
+                        .center()
+                        .radius(radius::SM)
+                        .role("button")
+                        .label("Reset noise removal")
+                        .help("Reset noise removal")
+                        .child(icon_at(Glyph::Retry, t.text_muted, 0.875))
+                        .child(
+                            text("Reset")
+                                .nowrap()
+                                .font(t.ui(12.0, 500.0))
+                                .color(t.text_muted),
+                        )
+                        .hover_fill(t.surface_subtle)
+                        .hover_motion(MOTION, MOTION)
+                        .focusable(true)
+                        .focus_ring(2.0, 2.0, t.text)
+                        .on_press(|s: &mut S| {
+                            if let Some(state) = s.edit_state_mut() {
+                                state.cleanup_draft.noise_db = CLEANUP_NOISE_DEFAULT_DB;
+                            }
+                        }),
+                ),
         )
         .child(cleanup_model_controls::<S>(t, state));
     if let Some((backend, error)) = &state.cleanup_fallback
@@ -7616,123 +7665,177 @@ fn cleanup_noise_controls<S: Host>(t: &Theme, state: &State) -> El {
     body
 }
 
-/// The model list in the noise row (D-19, D-20): the embedded model first, then the two external
-/// backends. An external model that is not installed offers `Download`; a running download shows
-/// real progress and `Cancel`. Nothing downloads without a press, and a failure is reported here
-/// with a retry that is another explicit press.
+/// The model dropdown in the noise row (D-19, D-20). The closed control shows the chosen model
+/// and its state; opened, it lists the embedded model first, then every external backend, each
+/// with its own state. An external model that is not installed has its own `Download` button; a
+/// running download shows real progress and `Cancel` on its row. Nothing downloads without a
+/// press, and a failure is reported under the control with a retry that is another press.
 fn cleanup_model_controls<S: Host>(t: &Theme, state: &State) -> El {
-    let mut list = col().w_full().gap(space::XS);
-    for selection in BackendSelection::all() {
-        let active = state.cleanup_backend == selection;
-        let ready = aura_ai::backend_ready(selection);
-        let status = match (selection, ready) {
+    let status_of =
+        |selection: BackendSelection| match (selection, aura_ai::backend_ready(selection)) {
             (BackendSelection::Embedded, _) => "Built in",
             (_, true) => "Installed",
             (_, false) => "Not installed",
         };
-        let mut dot = el()
-            .size(14.0, 14.0)
-            .radius(radius::FULL)
-            .border(1.0, if active { t.text } else { t.hairline });
-        if active {
-            dot = dot.child(
-                el().size(6.0, 6.0)
-                    .absolute(4.0, 4.0)
-                    .radius(radius::FULL)
-                    .fill(t.text),
-            );
-        }
-        let mut option = row()
-            .w_full()
-            .h(40.0)
-            .px(space::SM)
-            .gap(space::SM)
-            .items_center()
-            .radius(radius::SM)
-            .role("radio")
-            .label(format!("{}, {status}", selection.display_name()))
-            .checked(active)
-            .child(dot)
-            .child(
-                col()
-                    .gap(1.0)
-                    .child(
-                        text(selection.display_name())
-                            .nowrap()
-                            .font(t.ui(13.0, 500.0))
-                            .color(t.text),
-                    )
-                    .child(
-                        text(status)
-                            .nowrap()
-                            .font(t.ui(11.0, 400.0))
-                            .color(t.text_muted),
-                    ),
-            );
-        if active {
-            option = option.fill(t.surface_subtle);
-        }
-        option = option
-            .hover_fill(t.surface_subtle)
-            .hover_motion(MOTION, MOTION)
-            .focusable(true)
-            .focus_ring(2.0, 2.0, t.text)
-            .on_press(move |s: &mut S| {
-                if let Some(state) = s.edit_state_mut() {
-                    state.choose_backend(selection);
-                }
-            });
-        list = list.child(option);
-    }
+    let open = state.model_menu_open;
+    let chosen = state.cleanup_backend;
+    let chevron = icon(Glyph::ChevronDown, t.text_muted).rotate(if open {
+        std::f32::consts::PI
+    } else {
+        0.0
+    });
+    let trigger = row()
+        .key("cleanup-model-trigger")
+        .w_full()
+        .h(48.0)
+        .px(space::SM + 4.0)
+        .gap(space::SM)
+        .items_center()
+        .radius(radius::MD)
+        .fill(t.surface_subtle)
+        .role("button")
+        .label(format!(
+            "Model: {}, {}",
+            chosen.display_name(),
+            status_of(chosen)
+        ))
+        .child(
+            col()
+                .grow(1.0)
+                .gap(1.0)
+                .child(
+                    text(chosen.display_name())
+                        .nowrap()
+                        .font(t.ui(14.0, 500.0))
+                        .color(t.text),
+                )
+                .child(
+                    text(status_of(chosen))
+                        .nowrap()
+                        .font(t.ui(11.0, 400.0))
+                        .color(t.text_muted),
+                ),
+        )
+        .child(chevron)
+        .hover_motion(MOTION, MOTION)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.text)
+        .on_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.model_menu_open = !state.model_menu_open;
+            }
+        });
 
     let mut body = col()
         .w_full()
         .gap(space::SM)
         .child(control_label(t, "Model"))
-        .child(list);
+        .child(trigger);
 
-    if let Some(fraction) = state.model_download_progress() {
-        let percent = (fraction * 100.0).round().clamp(0.0, 100.0) as i32;
-        body = body.child(export_progress_bar(t, fraction)).child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(space::SM)
-                .child(
+    if open {
+        let mut list = col()
+            .w_full()
+            .gap(2.0)
+            .padding(space::XS)
+            .radius(radius::MD)
+            .border(1.0, t.hairline)
+            .role("listbox")
+            .label("Noise removal model");
+        for selection in BackendSelection::all() {
+            let active = chosen == selection;
+            let status = status_of(selection);
+            let downloading = state
+                .model_download
+                .as_ref()
+                .filter(|run| run.selection == selection);
+            let can_download = aura_ai::models::for_selection(selection).is_some()
+                && !aura_ai::backend_ready(selection)
+                && state.model_download.is_none();
+
+            let mut detail = col().grow(1.0).min_w(0.0).gap(1.0).child(
+                text(selection.display_name())
+                    .nowrap()
+                    .font(t.ui(13.0, 500.0))
+                    .color(t.text),
+            );
+            if let Some(run) = downloading {
+                let percent = (run.shared.progress() * 100.0).round().clamp(0.0, 100.0) as i32;
+                detail = detail.child(
                     text(format!("Downloading… {percent}%"))
                         .nowrap()
-                        .grow(1.0)
-                        .font(t.ui(12.0, 400.0))
+                        .font(t.ui(11.0, 400.0))
                         .color(t.text_muted),
-                )
-                .child(button_secondary(t, "Cancel", false).on_press(|s: &mut S| {
+                );
+            } else {
+                detail = detail.child(
+                    text(status)
+                        .nowrap()
+                        .font(t.ui(11.0, 400.0))
+                        .color(t.text_muted),
+                );
+            }
+
+            let mut pick = row()
+                .grow(1.0)
+                .min_w(0.0)
+                .h(44.0)
+                .px(space::SM)
+                .gap(space::SM)
+                .items_center()
+                .radius(radius::SM)
+                .role("option")
+                .label(format!("{}, {status}", selection.display_name()))
+                .checked(active)
+                .child(icon(Glyph::Check, if active { t.ready } else { t.clear() }))
+                .child(detail)
+                .hover_fill(t.surface_subtle)
+                .hover_motion(MOTION, MOTION)
+                .focusable(true)
+                .focus_ring(2.0, 2.0, t.text)
+                .on_press(move |s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.choose_backend(selection);
+                        state.model_menu_open = false;
+                    }
+                });
+            if active {
+                pick = pick.fill(t.surface_subtle);
+            }
+
+            let mut line = row().w_full().items_center().gap(space::SM).child(pick);
+            if downloading.is_some() {
+                line = line.child(button_secondary(t, "Cancel", false).on_press(|s: &mut S| {
                     if let Some(state) = s.edit_state_mut() {
                         state.cancel_model_download();
                     }
-                })),
-        );
-    } else if aura_ai::models::for_selection(state.cleanup_backend).is_some()
-        && !aura_ai::backend_ready(state.cleanup_backend)
+                }));
+            } else if can_download {
+                line = line.child(
+                    button_secondary(t, "Download", false)
+                        .key(format!("model-download-{}", selection.display_name()))
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            if let Some(state) = s.edit_state_mut() {
+                                state.download_model(selection, tx);
+                            }
+                        }),
+                );
+            }
+            list = list.child(line);
+        }
+        body = body.child(list);
+    }
+
+    if let Some(fraction) = state.model_download_progress() {
+        body = body.child(export_progress_bar(t, fraction));
+    } else if !open
+        && aura_ai::models::for_selection(chosen).is_some()
+        && !aura_ai::backend_ready(chosen)
     {
         body = body.child(
-            row()
-                .w_full()
-                .gap(space::SM)
-                .items_center()
-                .child(
-                    text("Not installed — the take uses RNNoise until you download it.")
-                        .wrap()
-                        .grow(1.0)
-                        .font(t.ui(12.0, 400.0))
-                        .color(t.text_muted),
-                )
-                .child(
-                    button_secondary(t, "Download", false).on_press_tx(|s: &mut S, tx| {
-                        if let Some(state) = s.edit_state_mut() {
-                            state.start_model_download(tx);
-                        }
-                    }),
-                ),
+            text("Not installed — the take uses RNNoise until you download it.")
+                .wrap()
+                .font(t.ui(12.0, 400.0))
+                .color(t.text_muted),
         );
     }
 
@@ -8189,7 +8292,7 @@ fn cleanup_preview_controls<S: Host>(state: &State, t: &Theme) -> El {
     body
 }
 
-/// The before/after preview of the 7 s sample: Original at 30% under a ghost, Cleaned in ink,
+/// The before/after preview of the 7 s sample: Original in full-strength white/ink, Cleaned in the signal accent,
 /// split by a 24 pt draggable divider (CLN-08/CLN-09). Both sides are the sampled window only.
 fn cleanup_preview<S: Host>(state: &State, t: &Theme) -> El {
     let width = CLEANUP_INNER_WIDTH;
@@ -8233,11 +8336,10 @@ fn cleanup_preview<S: Host>(state: &State, t: &Theme) -> El {
                             view,
                             width,
                             height,
-                            t.waveform_ghost,
+                            t.waveform,
                             t.hairline,
                         ))
-                        .size(width, height)
-                        .opacity(0.30),
+                        .size(width, height),
                     ),
             );
         }
@@ -8255,7 +8357,7 @@ fn cleanup_preview<S: Host>(state: &State, t: &Theme) -> El {
                                     sample_view,
                                     width,
                                     height,
-                                    t.waveform,
+                                    t.signal,
                                     t.hairline,
                                 ))
                                 .size(width, height)
@@ -13036,14 +13138,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    #[test]
-    fn the_chip_names_the_model_version_and_size() {
-        let label = State::model_chip_label();
-        assert!(label.contains("RNNoise"), "the model name is in the chip");
-        assert!(label.contains("0.5.2"), "the version is in the chip");
-        assert!(label.contains("85 KB"), "the size is whole KB, got {label}");
-    }
-
     /// A finished download whose worker stored `outcome`.
     fn finished_download(
         selection: BackendSelection,
@@ -14712,6 +14806,20 @@ mod tests {
     }
 
     #[test]
+    fn the_preset_bar_highlights_the_preset_the_draft_still_matches() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000], 8_000, "edit-preset-highlight");
+        state.open_cleanup();
+        for (index, preset) in CleanupPreset::ALL.iter().copied().enumerate() {
+            state.apply_cleanup_preset(preset);
+            assert_eq!(state.active_cleanup_preset(), Some(index));
+        }
+        // Editing a row by hand no longer matches any preset.
+        state.cleanup_draft.noise_db -= 1.0;
+        assert_eq!(state.active_cleanup_preset(), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn dropping_a_marker_between_two_keeps_positions() {
         let (mut state, path) = edit_state(vec![0.1; 8_000 * 3], 8_000, "edit-marker-between");
 
@@ -14731,11 +14839,15 @@ mod tests {
             pins,
             vec![
                 (8_000, "Marker 1"),
-                (16_000, "Marker 2"),
-                (24_000, "Marker 3"),
+                (16_000, "Marker 3"),
+                (24_000, "Marker 2"),
             ],
-            "existing pins keep their frames and default labels read in time order"
+            "existing pins keep their frames and labels; only the new pin appears"
         );
+
+        // Dropping again on the same spot is refused.
+        assert_eq!(state.drop_marker(), None);
+        assert_eq!(state.markers().len(), 3);
 
         let _ = std::fs::remove_file(&path);
     }

@@ -12,8 +12,10 @@ hex = "0.4"
 nnnoiseless = { version = "0.5.2", default-features = false }
 # TLS for the explicit model download. `rustls` is pinned to the `ring`
 # provider on purpose: ureq's own `rustls` feature pulls `aws-lc-rs`, which
-# needs NASM on Windows. `rustls-no-provider` keeps the choice ours, and the
-# bundled Mozilla roots mean no system certificate store is required.
+# needs NASM on Windows. `rustls-no-provider` keeps the choice ours. The
+# `platform-verifier` feature checks servers against the operating system's
+# certificate store, so a company network that re-signs HTTPS traffic with its own
+# trusted root works; the bundled Mozilla roots stay as a feature for the tests.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.11"
 tempfile = "3"
@@ -21,6 +23,7 @@ thiserror = { workspace = true }
 ureq = { version = "3.6", default-features = false, features = [
     "rustls-no-provider",
     "rustls-webpki-roots",
+    "platform-verifier",
 ] }
 
 [dev-dependencies]

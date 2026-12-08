@@ -253,10 +253,17 @@ impl Project {
     }
 
     /// Add a marker at `frame` (clamped to the current rendered length), recording one undo step.
-    /// Returns the sorted index of the newly inserted marker.
-    pub fn add_marker(&mut self, frame: usize, label: impl Into<String>) -> usize {
+    /// Returns the sorted index of the newly inserted marker, or `None` when a marker already
+    /// sits at that frame (no undo step is recorded then).
+    ///
+    /// A blank label becomes the next unused `"Marker N"`. Existing labels never change, so a
+    /// marker keeps its name when earlier ones are added around it.
+    pub fn add_marker(&mut self, frame: usize, label: impl Into<String>) -> Option<usize> {
         let clamped = frame.min(self.rendered_frames());
-        let label = sanitize_marker_label(label.into(), self.markers.len() + 1);
+        if self.markers.iter().any(|marker| marker.frame == clamped) {
+            return None;
+        }
+        let label = sanitize_marker_label(label.into(), &self.markers);
         self.record_undo();
         let insert_at = self
             .markers
@@ -268,9 +275,8 @@ impl Project {
                 label,
             },
         );
-        renumber_default_markers(&mut self.markers);
         self.redo.clear();
-        insert_at
+        Some(insert_at)
     }
 
     /// Rename the marker at `index`. Returns whether the label changed.
@@ -278,7 +284,7 @@ impl Project {
         let Some(current) = self.markers.get(index) else {
             return false;
         };
-        let next = sanitize_marker_label(label.into(), index + 1);
+        let next = sanitize_marker_label(label.into(), &self.markers);
         if current.label == next {
             return false;
         }
@@ -295,7 +301,6 @@ impl Project {
         }
         self.record_undo();
         self.markers.remove(index);
-        renumber_default_markers(&mut self.markers);
         self.redo.clear();
         true
     }
@@ -351,7 +356,6 @@ impl Project {
                 }
             }
         }
-        renumber_default_markers(&mut self.markers);
         self.edits.extend_from_slice(edits);
         self.redo.clear();
     }
@@ -514,37 +518,22 @@ impl Project {
     }
 }
 
-/// Normalize a marker label: trim whitespace, cap at 60 chars, fall back to `"Marker N"`.
-fn sanitize_marker_label(raw: String, fallback_number: usize) -> String {
+/// Normalize a marker label: trim whitespace, cap at 60 chars, fall back to the next unused
+/// `"Marker N"` among `existing`.
+fn sanitize_marker_label(raw: String, existing: &[Marker]) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        format!("Marker {fallback_number}")
+        let highest = existing
+            .iter()
+            .filter_map(|marker| marker.label.strip_prefix("Marker "))
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .filter_map(|digits| digits.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0);
+        format!("Marker {}", highest + 1)
     } else {
         trimmed.chars().take(60).collect()
     }
-}
-
-/// Rewrite generated `"Marker N"` labels so they read in time order after a structural
-/// change. Only labels that are exactly a generated default are renumbered; custom labels
-/// stay untouched (and still count as a position, so defaults after them keep their index).
-fn renumber_default_markers(markers: &mut [Marker]) {
-    for (index, marker) in markers.iter_mut().enumerate() {
-        if is_default_marker_label(&marker.label) {
-            marker.label = format!("Marker {}", index + 1);
-        }
-    }
-}
-
-/// Whether `label` is exactly a generated default: `"Marker "` followed by one or more
-/// ASCII digits.
-fn is_default_marker_label(label: &str) -> bool {
-    if let Some(digits) = label.strip_prefix("Marker ")
-        && !digits.is_empty()
-        && digits.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return true;
-    }
-    false
 }
 
 /// Shift downstream markers left when `r` is ripple-deleted, dropping any markers strictly
@@ -564,6 +553,8 @@ fn remap_markers_for_delete(markers: &mut Vec<Marker>, r: Range) {
             false
         }
     });
+    // A marker on each edge of the cut lands on the same frame; keep the earlier one.
+    markers.dedup_by_key(|marker| marker.frame);
 }
 
 /// Run one cleanup pass over an already-rendered take, without re-applying the
@@ -2068,12 +2059,12 @@ mod tests {
     fn markers_sort_rename_remove_and_undo() {
         let mut project = mono(&[0.0; 1000]);
         let i_late = project.add_marker(800, "Outro");
-        assert_eq!(i_late, 0);
+        assert_eq!(i_late, Some(0));
         let i_early = project.add_marker(200, "  ");
-        assert_eq!(i_early, 0);
+        assert_eq!(i_early, Some(0));
         assert_eq!(project.markers().len(), 2);
         assert_eq!(project.markers()[0].frame, 200);
-        // The early insert is a default label, so it renumbers to the first time slot.
+        // "Outro" is custom, so the first default is still Marker 1.
         assert_eq!(project.markers()[0].label, "Marker 1");
         assert_eq!(project.markers()[1].frame, 800);
         assert_eq!(project.markers()[1].label, "Outro");
@@ -2099,10 +2090,10 @@ mod tests {
     }
 
     #[test]
-    fn inserting_a_marker_between_keeps_frames_and_renumbers_defaults() {
+    fn inserting_an_earlier_marker_never_relabels_existing_ones() {
         let mut project = mono(&[0.0; 1000]);
-        project.add_marker(200, "");
         project.add_marker(800, "");
+        project.add_marker(200, "");
         project.add_marker(500, "");
         let pins: Vec<(usize, &str)> = project
             .markers()
@@ -2111,30 +2102,13 @@ mod tests {
             .collect();
         assert_eq!(
             pins,
-            vec![(200, "Marker 1"), (500, "Marker 2"), (800, "Marker 3")],
-            "each marker stays at its frame and only the new pin appears"
-        );
-
-        // A custom label is kept verbatim; only the generated defaults renumber.
-        project.add_marker(300, "Intro");
-        let pins: Vec<(usize, &str)> = project
-            .markers()
-            .iter()
-            .map(|marker| (marker.frame, marker.label.as_str()))
-            .collect();
-        assert_eq!(
-            pins,
-            vec![
-                (200, "Marker 1"),
-                (300, "Intro"),
-                (500, "Marker 3"),
-                (800, "Marker 4"),
-            ]
+            vec![(200, "Marker 2"), (500, "Marker 3"), (800, "Marker 1")],
+            "each marker keeps its label and the new pin takes the next unused number"
         );
     }
 
     #[test]
-    fn removing_a_marker_renumbers_remaining_defaults() {
+    fn removing_a_marker_keeps_remaining_labels_and_never_reuses_a_number_in_use() {
         let mut project = mono(&[0.0; 1000]);
         project.add_marker(200, "");
         project.add_marker(500, "");
@@ -2145,11 +2119,28 @@ mod tests {
             .iter()
             .map(|marker| (marker.frame, marker.label.as_str()))
             .collect();
-        assert_eq!(pins, vec![(200, "Marker 1"), (800, "Marker 2")]);
+        assert_eq!(pins, vec![(200, "Marker 1"), (800, "Marker 3")]);
+        project.add_marker(600, "");
+        assert_eq!(project.markers()[1].label, "Marker 4");
     }
 
     #[test]
-    fn ripple_delete_keeps_default_labels_in_time_order() {
+    fn a_second_marker_at_the_same_frame_is_refused() {
+        let mut project = mono(&[0.0; 1000]);
+        assert_eq!(project.add_marker(300, ""), Some(0));
+        assert_eq!(project.add_marker(300, "Again"), None);
+        assert_eq!(project.markers().len(), 1);
+        // Frames past the end clamp, so two of them collide too.
+        assert_eq!(project.add_marker(5_000, ""), Some(1));
+        assert_eq!(project.add_marker(9_000, ""), None);
+        assert_eq!(project.markers().len(), 2);
+        // The refused add recorded no undo step: one undo removes only the last real marker.
+        assert!(project.undo());
+        assert_eq!(project.markers().len(), 1);
+    }
+
+    #[test]
+    fn ripple_delete_keeps_labels_and_merges_markers_that_collide() {
         let mut project = mono(&[0.0; 1000]);
         project.add_marker(100, "");
         project.add_marker(500, "");
@@ -2163,7 +2154,17 @@ mod tests {
             .iter()
             .map(|marker| (marker.frame, marker.label.as_str()))
             .collect();
-        assert_eq!(pins, vec![(100, "Marker 1"), (700, "Marker 2")]);
+        assert_eq!(pins, vec![(100, "Marker 1"), (700, "Marker 3")]);
+
+        // Markers on both edges of a cut land on one frame and collapse into one.
+        let mut project = mono(&[0.0; 1000]);
+        project.add_marker(400, "");
+        project.add_marker(600, "");
+        project.push(Edit::Delete {
+            range: Range::new(400, 600),
+        });
+        assert_eq!(project.markers().len(), 1);
+        assert_eq!(project.markers()[0].frame, 400);
     }
 
     #[test]
@@ -2191,7 +2192,8 @@ mod tests {
             },
         ]);
 
-        // Delete [200, 400): removes 200 frames, drops "Inside", shifts "AtEnd" and "After" left by 200.
+        // Delete [200, 400): removes 200 frames, drops "Inside", shifts "After" left by 200.
+        // "AtEnd" would land on "AtStart"'s frame, so the two merge into the earlier one.
         project.push(Edit::Delete {
             range: Range::new(200, 400),
         });
@@ -2202,12 +2204,7 @@ mod tests {
             .collect();
         assert_eq!(
             frames_and_labels,
-            vec![
-                (100, "Before"),
-                (200, "AtStart"),
-                (200, "AtEnd"),
-                (500, "After"),
-            ]
+            vec![(100, "Before"), (200, "AtStart"), (500, "After")]
         );
 
         // Undo restores all 5 original marker frames.

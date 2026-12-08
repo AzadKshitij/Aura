@@ -273,23 +273,28 @@ pub fn drawing(glyph: Glyph) -> Drawing {
             .stroke(vec![[5.8, 8.0], [10.2, 8.0]])
             .stroke(vec![[12.6, 5.8], [12.6, 10.2]]),
         Glyph::Undo => {
-            // A 270° arc open at the right, with a solid head just outside its leading end.
-            let start = 45.0_f32.to_radians();
-            let radial = [start.cos(), -start.sin()];
-            let base = [
-                8.0 + 5.0 * radial[0] + radial[0] * 0.9,
-                8.0 + 5.0 * radial[1] + radial[1] * 0.9,
-            ];
+            // A chevron pointing back, a line that turns through a half circle and returns:
+            // one stroke weight throughout, so the head is as crisp as the body.
+            let mut turn = vec![[2.8, 6.0]];
+            turn.extend(arc(9.0, 9.5, 3.5, 90.0, -180.0));
+            turn.push([6.0, 13.0]);
             Drawing::new()
-                .stroke(arc(8.0, 8.0, 5.0, 45.0, 270.0))
-                .fill(arrowhead(base, [-start.sin(), -start.cos()], 2.8, 1.9))
+                .stroke(vec![[5.6, 3.2], [2.8, 6.0], [5.6, 8.8]])
+                .stroke(turn)
         }
-        // The mirror of undo: the same arc and head turned the other way.
+        // The mirror of undo: the same turn and head, facing the other way.
         Glyph::Redo => return drawing(Glyph::Undo).mirrored(),
-        Glyph::Export => Drawing::new()
-            .stroke(vec![[8.0, 11.6], [8.0, 3.6]])
-            .fill(arrowhead([8.0, 3.6], [0.0, -1.0], 2.4, 1.6))
-            .stroke(vec![[3.4, 9.8], [3.4, 13.0], [12.6, 13.0], [12.6, 9.8]]),
+        Glyph::Export => {
+            // An upward arrow with a chevron head, rising out of an open tray with soft corners.
+            let mut tray = vec![[2.8, 9.8], [2.8, 12.0]];
+            tray.extend(arc(4.0, 12.0, 1.2, 180.0, 90.0));
+            tray.extend(arc(12.0, 12.0, 1.2, 270.0, 90.0));
+            tray.push([13.2, 9.8]);
+            Drawing::new()
+                .stroke(vec![[8.0, 10.4], [8.0, 2.8]])
+                .stroke(vec![[4.9, 5.9], [8.0, 2.8], [11.1, 5.9]])
+                .stroke(tray)
+        }
         Glyph::ZoomIn => Drawing::new()
             .stroke(circle(7.2, 7.2, 4.0))
             .stroke(vec![[10.0, 10.0], [13.3, 13.3]])
@@ -316,24 +321,24 @@ pub fn drawing(glyph: Glyph) -> Drawing {
             .fill(circle(8.0, 8.0, 1.15))
             .fill(circle(12.5, 8.0, 1.15)),
         Glyph::Mic => {
-            // Capsule, cradle and base all share x = 8, so the glyph sits on the axis.
+            // Capsule, cradle and stem all share x = 8, so the glyph sits on the axis. The cradle
+            // keeps a clear gap from the capsule and there is no base bar to clot at 16 px.
+            let mut cradle = vec![[3.4, 6.0]];
+            cradle.extend(arc(8.0, 7.6, 4.6, 180.0, 180.0));
             Drawing::new()
-                .stroke(capsule(8.0, 5.2, 7.8, 2.0))
-                .stroke(arc(8.0, 9.0, 3.4, 180.0, 180.0))
-                .stroke(vec![[8.0, 12.4], [8.0, 13.4]])
-                .stroke(vec![[6.2, 13.4], [9.8, 13.4]])
+                .stroke(capsule(8.0, 4.4, 7.0, 2.0))
+                .stroke(cradle)
+                .stroke(vec![[8.0, 12.2], [8.0, 13.8]])
         }
-        Glyph::Help => Drawing::new()
-            .stroke(circle(8.0, 8.0, 6.4))
-            .stroke(vec![
-                [5.9, 6.4],
-                [7.0, 5.2],
-                [9.0, 5.2],
-                [10.1, 6.4],
-                [8.0, 8.6],
-                [8.0, 9.7],
-            ])
-            .fill(circle(8.0, 11.6, 0.85)),
+        Glyph::Help => {
+            // A ring with a real question mark: a round hook that eases into its stem, then a dot.
+            let mut mark = arc(8.0, 6.4, 2.0, 180.0, -225.0);
+            mark.push([8.0, 9.2]);
+            Drawing::new()
+                .stroke(circle(8.0, 8.0, 6.4))
+                .stroke(mark)
+                .fill(circle(8.0, 11.6, 0.9))
+        }
         Glyph::Plus => Drawing::new()
             .stroke(vec![[2.9, 8.0], [13.1, 8.0]])
             .stroke(vec![[8.0, 2.9], [8.0, 13.1]]),
@@ -408,7 +413,15 @@ pub fn drawing(glyph: Glyph) -> Drawing {
         Glyph::Check => Drawing::new()
             // One tick, drawn wide enough to sit level with the set.
             .stroke(vec![[2.9, 8.6], [6.6, 12.4], [13.1, 3.6]]),
-        Glyph::Retry => circular_arrow(90.0),
+        Glyph::Retry => {
+            // A clockwise ring that runs almost all the way round, ending in an L-shaped head
+            // at the upper right; the gap at the right is wide enough to read at 16 px.
+            let mut ring = arc(8.0, 8.0, 5.4, -15.0, -302.0);
+            ring.push([13.4, 5.6]);
+            Drawing::new()
+                .stroke(ring)
+                .stroke(vec![[13.4, 2.8], [13.4, 5.6], [10.6, 5.6]])
+        }
         Glyph::ChevronDown => Drawing::new()
             // A downward chevron for the menus that open in place.
             .stroke(vec![[2.9, 5.4], [8.0, 10.6], [13.1, 5.4]]),
@@ -467,25 +480,6 @@ fn bar(cx: f32, half_width: f32, half_height: f32) -> Vec<[f32; 2]> {
     ]
 }
 
-/// A solid triangular head whose base sits at `base`, pointing along the unit `direction`.
-fn arrowhead(base: [f32; 2], direction: [f32; 2], length: f32, half_width: f32) -> Vec<[f32; 2]> {
-    let normal = [-direction[1], direction[0]];
-    vec![
-        [
-            base[0] + direction[0] * length,
-            base[1] + direction[1] * length,
-        ],
-        [
-            base[0] + normal[0] * half_width,
-            base[1] + normal[1] * half_width,
-        ],
-        [
-            base[0] - normal[0] * half_width,
-            base[1] - normal[1] * half_width,
-        ],
-    ]
-}
-
 /// The outline of a microphone capsule: a rounded rectangle with semicircular ends. `top` and
 /// `bottom` are the end caps' centres, so the outline reaches `radius` beyond each.
 fn capsule(cx: f32, top: f32, bottom: f32, radius: f32) -> Vec<[f32; 2]> {
@@ -521,20 +515,6 @@ fn star(cx: f32, cy: f32, outer: f32, inner: f32) -> Vec<[f32; 2]> {
             [cx + radius * angle.cos(), cy + radius * angle.sin()]
         })
         .collect()
-}
-
-/// A 270° circular arrow whose gap is centred on `gap` degrees, with a solid head at the arc's
-/// end, pointing along the sweep. Undo is the same construction with its gap on the right; this
-/// one exists so the set has a refresh arrow that is not just Redo.
-fn circular_arrow(gap: f32) -> Drawing {
-    let start = gap + 45.0;
-    let sweep = 270.0;
-    let end = (start + sweep).to_radians();
-    let radial = [end.cos(), -end.sin()];
-    let base = [8.0 + 5.9 * radial[0], 8.0 + 5.9 * radial[1]];
-    Drawing::new()
-        .stroke(arc(8.0, 8.0, 5.0, start, sweep))
-        .fill(arrowhead(base, [-end.sin(), -end.cos()], 2.8, 1.2))
 }
 
 #[cfg(test)]

@@ -605,6 +605,9 @@ impl State {
             return;
         };
         let frame = take.writer.frames_written();
+        if take.markers.iter().any(|marker| marker.frame == frame) {
+            return;
+        }
         let label = format!("Marker {}", take.markers.len() + 1);
         take.markers.push(aura_doc::Marker { frame, label });
     }
