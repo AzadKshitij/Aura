@@ -124,6 +124,12 @@ impl Preview {
         self.wav = playback_wav;
     }
 
+    /// Replace the cached playback buffer and hand the old one back, so the caller can drop it
+    /// (and free its memory) outside the player lock.
+    pub(crate) fn swap_playback_wav(&mut self, playback_wav: Arc<Wav>) -> Arc<Wav> {
+        std::mem::replace(&mut self.wav, playback_wav)
+    }
+
     /// Whether `project` no longer matches the cache. Callers refresh on `true`.
     pub fn is_stale(&self, project: &Project) -> bool {
         project.edits() != self.edits.as_slice()

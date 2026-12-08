@@ -119,7 +119,7 @@ The redesign is a success only if **every** row below passes on the reference ma
 ### 3.1 Proposed decisions — to be added to `05-decisions.md`
 
 - **D-28 · The Cleanup UI is a non-modal dock, not a modal sheet.** Supersedes CLN-01 (360 px sheet, scrim, focus trap) for cleanup only. The timeline stays interactive; `Esc` closes the dock and reverts the draft; `↵` applies. Cost: the transport and timeline share keys with the dock, so shortcuts need the conflict audit in Slice 12.
-- **D-29 · Audition is a live loop that follows the draft.** Supersedes the manual Preview button in CLN-08. The loop restarts from the start of the sample on a settings change and keeps its position on a side switch. Old audio keeps playing until the new buffer is ready. The loop starts by itself when the scan finishes (owner decision, 2026-12-08); `Space` stops it.
+- **D-29 · Audition is a live loop that follows the draft.** Supersedes the manual Preview button in CLN-08. The loop keeps playing on a settings change: the new audio crossfades in over 8 ms at the playhead (a restart would click), and it keeps its position on a side switch. Old audio keeps playing until the new buffer is ready. The loop starts by itself when the scan finishes (owner decision, 2026-12-08); `Space` stops it.
 - **D-30 · Auto-detect is a local, deterministic analysis, not a model.** No network, no ML, bounded cost (D3), reproducible (D4). The scan only proposes; the user can always override in Fine-tune.
 - **D-31 · Cleanup layout follows a two-axis tier contract** (section 4). Amends GLB-05's width rule; it does not change the 1024 × 640 minimum.
 
@@ -127,7 +127,7 @@ The redesign is a success only if **every** row below passes on the reference ma
 
 | ID | Requirement | Slice |
 | :--- | :--- | :--- |
-| CLN-13 | Live audition: the loop follows the draft; restart on change; gapless side switch; old audio plays until the new is ready | 11 |
+| CLN-13 | Live audition: the loop follows the draft; new audio crossfades in at the playhead; gapless side switch; old audio plays until the new is ready | 11 |
 | CLN-14 | Strength: one macro; 60% equals the Podcast preset; drives noise, de-hum amount, de-ess and leveler amounts only | 12 |
 | CLN-15 | Monitor: Original / Cleaned / Removed; `1` `2` `3` | 11, 13 |
 | CLN-16 | Peek: `\` flips to Original and back | 13 |

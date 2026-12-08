@@ -84,6 +84,9 @@ pub const MIN_PLAYBACK_RATE: f32 = PLAYBACK_RATES[0];
 /// Fastest playback speed: double time, the last rung of the Slice 7 ladder (`2×`).
 pub const MAX_PLAYBACK_RATE: f32 = PLAYBACK_RATES[PLAYBACK_RATES.len() - 1];
 
+/// How long the Cleanup audition blends the old audio into a swapped-in buffer (CLN-13).
+pub const AUDITION_CROSSFADE_SECS: f64 = 0.008;
+
 /// The gain a muted/unmuted monitor applies to the samples it writes.
 fn monitor_gain(muted: bool) -> f32 {
     if muted { MONITOR_MUTED } else { MONITOR_UNITY }
@@ -100,6 +103,12 @@ enum Command {
     StopAt(Option<usize>),
     /// A loop range in device frames (Slice 7).
     SetLoopRange(Option<(usize, usize)>),
+    /// Move the loop to `range` and the playhead to `frame` in one step (CLN-13), so the
+    /// device callback can never see the new loop with the old playhead.
+    Retarget {
+        frame: usize,
+        range: (usize, usize),
+    },
 }
 
 /// Apply one UI command to the player's transport.
@@ -107,6 +116,10 @@ enum Command {
 /// Split out from [`Output`] so command handling can be tested without opening
 /// a device.
 fn apply_command(player: &mut Player, command: Command) {
+    // A seek moves the playhead off the frames a running audition crossfade was copied for.
+    if matches!(command, Command::SeekFrames(_) | Command::Retarget { .. }) {
+        player.cancel_fade();
+    }
     let transport = player.transport_mut();
     match command {
         Command::Play => transport.play(),
@@ -116,6 +129,10 @@ fn apply_command(player: &mut Player, command: Command) {
         Command::SeekFrames(frame) => transport.seek_frames(frame),
         Command::StopAt(frame) => transport.set_stop_at(frame),
         Command::SetLoopRange(range) => transport.set_loop_range(range),
+        Command::Retarget { frame, range } => {
+            transport.set_loop_range(Some(range));
+            transport.seek_frames(frame);
+        }
     }
 }
 
@@ -1129,6 +1146,38 @@ impl Output {
             )
         });
         self.run(Command::SetLoopRange(device_range));
+    }
+
+    /// Replace the playing audition buffer with `buffer`, keeping the play state, the position
+    /// and the loop range, and crossfading over [`AUDITION_CROSSFADE_SECS`] so the swap never
+    /// clicks (CLN-13, D-29).
+    ///
+    /// `buffer` must have the same layout as the one it replaces (the Cleanup audition keeps
+    /// `Original | Cleaned | Removed` segments of fixed length), so a frame index means the same
+    /// thing before and after. The buffer is resampled to the device rate here, on the calling
+    /// thread, never in the device callback.
+    pub fn swap_buffer(&self, buffer: Arc<Wav>) {
+        let playback = resample_wav(&buffer, self.sample_rate);
+        let frames = (f64::from(self.sample_rate) * AUDITION_CROSSFADE_SECS).round() as usize;
+        // Take the replaced buffer out under the lock and free it after: the device callback
+        // only `try_lock`s and writes silence when it loses, so the lock must stay short.
+        let previous = self.lock_player().swap_audition(playback, frames);
+        drop(previous);
+    }
+
+    /// Move the loop to `range` and the playhead to `frame` (take frames) in one step
+    /// (CLN-13). Used to flip the audition between its halves without a callback landing
+    /// between a separate loop change and seek.
+    pub fn retarget(&self, range: (usize, usize), frame: usize) {
+        let device_range = (
+            self.take_to_device_frame(range.0),
+            self.take_to_device_frame(range.1),
+        );
+        let device_frame = self.take_to_device_frame(frame);
+        self.run(Command::Retarget {
+            frame: device_frame,
+            range: device_range,
+        });
     }
 
     /// Change the playback speed (`1×`–`2×`, natural pitch, Slice 7).

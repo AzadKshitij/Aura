@@ -57,9 +57,11 @@ use aura_io::Wav;
 
 mod import;
 mod project_file;
+mod stages;
 
 pub use import::{ImportError, Imported, import_audio, import_audio_limited};
 pub use project_file::{FORMAT_ID, FORMAT_VERSION, ProjectError, read_origin};
+pub use stages::{Cancelled, StageCache, StagedRender, cleanup_wav_staged};
 
 /// The most committed states undo can step back through (MOD-05, EDT-28).
 pub const UNDO_LIMIT: usize = 100;

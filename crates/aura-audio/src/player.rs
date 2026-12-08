@@ -12,6 +12,51 @@ use aura_io::Wav;
 use crate::preview::Preview;
 use crate::transport::Transport;
 
+/// A short transient crossfade from the audio a swapped buffer replaced into the new audio
+/// (CLN-13). It lives beside the buffer, never in it: baking the blend into the stored buffer
+/// would put a discontinuity at the same frame on every later pass of a loop.
+///
+/// `old` holds only the replaced frames, copied when the swap was requested, so the device
+/// callback reads it and never allocates or frees anything.
+#[derive(Debug, Clone, Default)]
+struct Fade {
+    old: Vec<f32>,
+    channels: usize,
+    frames: usize,
+    done: usize,
+}
+
+impl Fade {
+    fn is_active(&self) -> bool {
+        self.done < self.frames
+    }
+
+    /// Blend the old audio into `out` (just pulled, `n` samples), advancing the fade.
+    fn apply(&mut self, out: &mut [f32]) {
+        if !self.is_active() || self.channels == 0 {
+            return;
+        }
+        for frame in out.chunks_exact_mut(self.channels) {
+            if !self.is_active() {
+                break;
+            }
+            let weight = (self.done + 1) as f32 / (self.frames + 1) as f32;
+            let base = self.done * self.channels;
+            for (channel, sample) in frame.iter_mut().enumerate() {
+                *sample = self.old[base + channel] * (1.0 - weight) + *sample * weight;
+            }
+            self.done += 1;
+        }
+    }
+
+    /// Abandon the fade, keeping its allocation.
+    fn cancel(&mut self) {
+        self.old.clear();
+        self.frames = 0;
+        self.done = 0;
+    }
+}
+
 /// A transport playing from a cached render of one project.
 #[derive(Debug, Clone)]
 pub struct Player {
@@ -21,6 +66,8 @@ pub struct Player {
     /// resampling or playback-speed stretch (Slice 7). A speed change rebuilds
     /// the playback buffer from this and nothing else.
     source: Arc<Wav>,
+    /// The crossfade after an audition swap, if one is still running (CLN-13).
+    fade: Fade,
 }
 
 impl Player {
@@ -33,6 +80,7 @@ impl Player {
             transport,
             preview,
             source,
+            fade: Fade::default(),
         }
     }
 
@@ -46,6 +94,7 @@ impl Player {
             transport,
             preview,
             source: rendered,
+            fade: Fade::default(),
         }
     }
 
@@ -58,6 +107,7 @@ impl Player {
             transport,
             preview,
             source: wav,
+            fade: Fade::default(),
         }
     }
 
@@ -106,7 +156,15 @@ impl Player {
     /// of samples written. Allocation-free; see [`Transport::pull_from`] for the
     /// pause, partial-frame and end-of-take rules.
     pub fn pull(&mut self, out: &mut [f32]) -> usize {
-        self.transport.pull_from(self.preview.samples(), out)
+        let written = self.transport.pull_from(self.preview.samples(), out);
+        self.fade.apply(&mut out[..written]);
+        written
+    }
+
+    /// Drop any running crossfade. A seek or a loop retarget moves the playhead away from the
+    /// frames the fade was copied for, so it must not keep blending.
+    pub(crate) fn cancel_fade(&mut self) {
+        self.fade.cancel();
     }
 
     /// Adopt an already-rendered take without rendering (D-18). The new transport starts
@@ -169,6 +227,52 @@ impl Player {
             transport.play();
         }
         self.transport = transport;
+    }
+
+    /// Swap the playing audition buffer for `next` (already at the playback rate) without
+    /// stopping (CLN-13, D-29), and return the buffer it replaced so the caller can free it
+    /// outside the player lock.
+    ///
+    /// The play state, the position and the loop range are kept. When `next` has the same
+    /// channel layout as the buffer it replaces, the next `crossfade_frames` frames from the
+    /// current position (stopping at the loop end, so the blend never straddles a wrap) are
+    /// blended from the old audio into the new by [`Player::pull`]. Only that short stretch of
+    /// old audio is copied here, so the lock is held for a few hundred samples, not a buffer.
+    pub(crate) fn swap_audition(&mut self, next: Arc<Wav>, crossfade_frames: usize) -> Arc<Wav> {
+        let position = self.transport.position_frames();
+        let playing = self.transport.is_playing();
+        let loop_range = self.transport.loop_range();
+        let channels = usize::from(next.channels).max(1);
+
+        self.fade.cancel();
+        if next.channels == self.preview.channels() && crossfade_frames > 0 {
+            let old = self.preview.samples();
+            let old_frames = old.len() / channels;
+            let run_end = match loop_range {
+                Some((start, end)) if position >= start && position < end => end,
+                _ => old_frames,
+            };
+            let end_frame = run_end.min(old_frames).min(next.frames());
+            let span = end_frame.saturating_sub(position).min(crossfade_frames);
+            if span > 0 {
+                self.fade
+                    .old
+                    .extend_from_slice(&old[position * channels..(position + span) * channels]);
+                self.fade.channels = channels;
+                self.fade.frames = span;
+                self.fade.done = 0;
+            }
+        }
+
+        let previous = self.preview.swap_playback_wav(next);
+        let mut transport = Transport::new(self.preview.frames(), self.preview.channels());
+        transport.seek_frames(position);
+        transport.set_loop_range(loop_range);
+        if playing {
+            transport.play();
+        }
+        self.transport = transport;
+        previous
     }
 
     /// Adopt a playback-rate buffer rendered from `project`, preserving the device-rate
@@ -241,6 +345,141 @@ mod tests {
         assert_eq!(player.pull(&mut out), 2);
         assert_eq!(out, [0.1, 0.2]);
         assert_eq!(player.transport().position_frames(), 2);
+    }
+
+    fn constant(value: f32, frames: usize) -> Arc<Wav> {
+        Arc::new(Wav {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![value; frames],
+        })
+    }
+
+    fn pull_frames(player: &mut Player, frames: usize) -> Vec<f32> {
+        let mut out = vec![0.0; frames];
+        let written = player.pull(&mut out);
+        out.truncate(written);
+        out
+    }
+
+    fn largest_step(samples: &[f32]) -> f32 {
+        samples
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0_f32, f32::max)
+    }
+
+    #[test]
+    fn swap_keeps_position_play_state_and_loop() {
+        let mut player = Player::from_buffer(constant(0.5, 1_000));
+        player.transport_mut().set_loop_range(Some((100, 900)));
+        player.transport_mut().seek_frames(300);
+        player.transport_mut().play();
+
+        player.swap_audition(constant(-0.5, 1_000), 48);
+
+        assert_eq!(player.transport().position_frames(), 300);
+        assert!(player.transport().is_playing());
+        assert_eq!(player.transport().loop_range(), Some((100, 900)));
+    }
+
+    #[test]
+    fn swap_crossfade_has_no_click_on_the_first_pass() {
+        let mut player = Player::from_buffer(constant(0.5, 2_000));
+        player.transport_mut().play();
+        let mut heard = pull_frames(&mut player, 500);
+        player.swap_audition(constant(-0.5, 2_000), 384);
+        heard.extend(pull_frames(&mut player, 1_000));
+
+        // A hard swap would step by 1.0 at the swap; the 384-frame blend spreads it.
+        assert!(largest_step(&heard) < 0.01, "step {}", largest_step(&heard));
+        assert_eq!(
+            *heard.last().expect("audio"),
+            -0.5,
+            "ends on pure new audio"
+        );
+    }
+
+    #[test]
+    fn swap_crossfade_does_not_leave_a_click_in_later_loop_passes() {
+        // The blend is transient, so wrapping back over the swap point on the next pass plays
+        // the new audio only: no jump at the loop wrap.
+        let mut player = Player::from_buffer(constant(0.5, 1_000));
+        player.transport_mut().set_loop_range(Some((0, 1_000)));
+        player.transport_mut().play();
+        let mut heard = pull_frames(&mut player, 300);
+        player.swap_audition(constant(-0.5, 1_000), 128);
+        heard.extend(pull_frames(&mut player, 3_000));
+
+        assert!(largest_step(&heard) < 0.02, "step {}", largest_step(&heard));
+        let tail = &heard[heard.len() - 1_500..];
+        assert!(
+            tail.iter().all(|s| *s == -0.5),
+            "later passes are pure new audio"
+        );
+    }
+
+    #[test]
+    fn swap_crossfade_stops_at_the_loop_end() {
+        // The loop ends 40 frames after the playhead, inside the 384-frame fade window.
+        let mut player = Player::from_buffer(constant(0.5, 1_000));
+        player.transport_mut().set_loop_range(Some((100, 340)));
+        player.transport_mut().seek_frames(300);
+        player.transport_mut().play();
+        player.swap_audition(constant(-0.5, 1_000), 384);
+
+        let heard = pull_frames(&mut player, 200);
+        // Frames 300..340 are the fade; after the wrap to 100 it is pure new audio.
+        assert!(heard[40..].iter().all(|s| *s == -0.5));
+        assert_eq!(player.transport().position_frames(), 100 + 160);
+    }
+
+    #[test]
+    fn swap_without_crossfade_is_a_plain_replace() {
+        let mut player = Player::from_buffer(constant(0.5, 100));
+        player.swap_audition(constant(-0.5, 100), 0);
+        assert!(player.preview().samples().iter().all(|s| *s == -0.5));
+    }
+
+    #[test]
+    fn swap_to_a_different_length_clamps_the_position() {
+        let mut player = Player::from_buffer(constant(0.5, 1_000));
+        player.transport_mut().seek_frames(900);
+        player.swap_audition(constant(-0.5, 400), 48);
+        assert!(player.transport().position_frames() <= 400);
+        assert_eq!(player.preview().frames(), 400);
+    }
+
+    #[test]
+    fn swap_to_a_different_channel_count_does_not_blend() {
+        let mut player = Player::from_buffer(constant(0.5, 1_000));
+        player.transport_mut().play();
+        let stereo = Arc::new(Wav {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![-0.5; 2_000],
+        });
+        player.swap_audition(stereo, 64);
+        let mut out = vec![0.0; 8];
+        assert_eq!(player.pull(&mut out), 8);
+        assert!(out.iter().all(|s| *s == -0.5), "no blend across layouts");
+    }
+
+    #[test]
+    fn swap_returns_the_replaced_buffer() {
+        let mut player = Player::from_buffer(constant(0.5, 100));
+        let old = player.swap_audition(constant(-0.5, 100), 8);
+        assert!(old.samples.iter().all(|s| *s == 0.5));
+    }
+
+    #[test]
+    fn a_seek_cancels_the_running_crossfade() {
+        let mut player = Player::from_buffer(constant(0.5, 1_000));
+        player.transport_mut().play();
+        player.swap_audition(constant(-0.5, 1_000), 256);
+        player.cancel_fade();
+        let out = pull_frames(&mut player, 64);
+        assert!(out.iter().all(|s| *s == -0.5));
     }
 
     #[test]

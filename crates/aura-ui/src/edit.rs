@@ -27,7 +27,7 @@ use aura_ai::config::BackendSelection;
 use aura_ai::download::DownloadError;
 use aura_ai::models::ModelDownload;
 use aura_audio::{Output, Player, list_output_devices};
-use aura_doc::{Edit, Marker, Project, Range};
+use aura_doc::{Edit, Marker, Project, Range, StageCache};
 use aura_dsp::resample::{resample_to, scaled_len};
 use aura_dsp::{
     CleanupSettings, DEFAULT_HIGH_PASS_HZ, DEFAULT_LEVELER_AMOUNT, DeEssSettings, DeHumSettings,
@@ -47,6 +47,7 @@ use rune::{
 use rune_kit::{ScrollBar, ScrollBarStyle};
 
 use crate::autosave::{self, Autosave, SaveState};
+use crate::cleanup_dock::{CleanupSide, LiveAudition};
 use crate::components::{
     ChipTone, SliderSpec, button_icon, button_primary, button_primary_toolbar, button_quiet,
     button_secondary, button_toolbar, button_with_icon, chip, input_field, menu_row, popover,
@@ -109,7 +110,7 @@ const CLEANUP_PREVIEW_HEIGHT: f32 = 132.0;
 /// The sampled preview's length, in seconds (CLN-08). A selection shorter than this is used whole.
 pub const CLEANUP_SAMPLE_SECS: f64 = 7.0;
 /// How long the sheet waits after the last control change before rendering the sample (CLN-08).
-const CLEANUP_PREVIEW_DEBOUNCE: f64 = 0.15;
+const CLEANUP_PREVIEW_DEBOUNCE: f64 = 0.03;
 /// The divider's hit area, and the round handle drawn inside it (CLN-09).
 const CLEANUP_DIVIDER_HIT: f32 = 24.0;
 /// Dragging the divider this close to an end snaps it to 0 or 100% (CLN-09).
@@ -362,8 +363,19 @@ pub struct State {
     cleanup_preview_side: CleanupSide,
     /// A pending debounce: the key that will need a render and when it may start.
     cleanup_preview_due: Option<(CleanupPreviewKey, f64)>,
-    /// The dedicated audition output; the main transport is untouched.
-    cleanup_audition: Option<CleanupAudition>,
+    /// The dedicated audition output; the main transport is untouched. It loops the chosen side
+    /// and takes each new render without stopping (CLN-13, D-29).
+    cleanup_audition: Option<LiveAudition>,
+    /// The user asked to listen: the loop starts as soon as a sample is ready and survives
+    /// every settings change. Cleared by `Stop`, closing the sheet and opening it afresh.
+    cleanup_listen: bool,
+    /// Per-stage outputs of the sample render, shared with the preview worker, so a change to a
+    /// late stage does not re-run the denoiser (CLN-13). Keyed on the input audio, so a take or
+    /// window change invalidates it by itself.
+    cleanup_stage_cache: Arc<Mutex<StageCache>>,
+    /// The Original half's peaks and loudness for the current sample, kept across renders: a
+    /// settings change never alters them, so only the first render pays for them (S1).
+    cleanup_original: Arc<Mutex<Option<OriginalReadouts>>>,
     /// An output-device failure while starting the audition, shown inline.
     cleanup_preview_error: Option<String>,
     /// Whether the Edit overflow menu is open (EXP-01).
@@ -792,13 +804,6 @@ fn hum_target_code(target: HumTarget) -> u8 {
     }
 }
 
-/// Which side of the sampled preview the Preview button plays.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CleanupSide {
-    Original,
-    Cleaned,
-}
-
 /// The sampled before/after preview, reused until the settings, window or take change
 /// (CLN-08/CLN-09).
 struct CleanupPreview {
@@ -821,69 +826,6 @@ struct CleanupPreviewData {
     half_frames: usize,
     original_loudness: Option<LoudnessMeasurement>,
     cleaned_loudness: Option<LoudnessMeasurement>,
-}
-
-/// The dedicated output that plays the audition buffer, so the main transport and
-/// playhead stay untouched (CLN-08).
-struct CleanupAudition {
-    output: Output,
-    half_frames: usize,
-    playing: Option<CleanupSide>,
-}
-
-impl CleanupAudition {
-    fn new(audition: Arc<Wav>, half_frames: usize) -> Result<Self, String> {
-        let output =
-            Output::new(Player::from_buffer(audition)).map_err(|error| error.to_string())?;
-        Ok(Self {
-            output,
-            half_frames,
-            playing: None,
-        })
-    }
-
-    /// Play one half from its start, stopping at its end.
-    fn play(&mut self, side: CleanupSide) {
-        let (start, end) = match side {
-            CleanupSide::Original => (0, self.half_frames),
-            CleanupSide::Cleaned => (self.half_frames, self.half_frames * 2),
-        };
-        self.output.set_stop_at(Some(end));
-        self.output.seek_frames(start);
-        self.output.play();
-        self.playing = Some(side);
-    }
-
-    fn pause(&mut self) {
-        self.output.pause();
-        self.playing = None;
-    }
-
-    fn is_playing(&self) -> bool {
-        self.playing.is_some()
-    }
-
-    /// Stop at the end of the half if the transport somehow ran past it; returns whether
-    /// anything changed.
-    fn poll(&mut self) -> bool {
-        let Some(side) = self.playing else {
-            return false;
-        };
-        let end = match side {
-            CleanupSide::Original => self.half_frames,
-            CleanupSide::Cleaned => self.half_frames * 2,
-        };
-        if self.output.position_frames() < end && self.output.is_playing() {
-            return false;
-        }
-        self.output.pause();
-        self.output.seek_frames(match side {
-            CleanupSide::Original => 0,
-            CleanupSide::Cleaned => self.half_frames,
-        });
-        self.playing = None;
-        true
-    }
 }
 
 /// The bottom-left notice after an edit (GLB-02, EDT-12).
@@ -1575,6 +1517,9 @@ impl State {
             cleanup_preview_side: CleanupSide::Cleaned,
             cleanup_preview_due: None,
             cleanup_audition: None,
+            cleanup_listen: false,
+            cleanup_stage_cache: Arc::new(Mutex::new(StageCache::new())),
+            cleanup_original: Arc::new(Mutex::new(None)),
             cleanup_preview_error: None,
             menu_open: false,
             export_open: false,
@@ -2618,16 +2563,23 @@ impl State {
                         original_loudness,
                         cleaned_loudness,
                     } = data;
+                    let audition = Arc::new(audition);
+                    // D-29: a playing loop takes the new render at once, crossfaded at the
+                    // playhead, instead of stopping and waiting for another press.
+                    if let Some(live) = &mut self.cleanup_audition {
+                        live.install(Arc::clone(&audition), half_frames);
+                    }
                     *self.cleanup_preview.borrow_mut() = Some(CleanupPreview {
                         key,
                         original_peaks: Rc::new(original_peaks),
                         cleaned_peaks: Rc::new(cleaned_peaks),
-                        audition: Arc::new(audition),
+                        audition,
                         half_frames,
                         original_loudness,
                         cleaned_loudness,
                     });
                     self.preview_failed = None;
+                    self.start_listening_if_wanted();
                 }
                 // A failed (or empty) preview is latched so `maybe_start_preview` stops
                 // respawning it every poll; the lane shows a caption instead (CLN-12).
@@ -2641,7 +2593,7 @@ impl State {
     /// Start a sampled preview render when the sheet is open, a pass is on and the cached key is
     /// stale (CLN-08, D-18). The job processes only the fixed 7 s window, never the whole take.
     fn maybe_start_preview(&mut self, now: f64) {
-        if !self.cleanup_open || self.cleanup_applying || self.render_job.is_some() {
+        if !self.cleanup_open || self.cleanup_applying {
             return;
         }
         if self.loaded.is_err() {
@@ -2656,11 +2608,22 @@ impl State {
             return;
         }
         let key = CleanupPreviewKey::new(settings, self.take_version, window);
+        // Only one render runs at a time. A running preview for a different key is superseded
+        // (its cancel flag is read between stages); any other job is left alone (CLN-13, S4).
+        if let Some(job) = &self.render_job {
+            match job.kind {
+                RenderKind::Preview { key: running } if running != key => {
+                    if let Some(job) = self.render_job.take() {
+                        job.shared.request_cancel();
+                    }
+                }
+                _ => return,
+            }
+        }
         if self.cached_preview_matches(key) {
             return;
         }
-        // The settings or window moved: the cached A/B audio is stale.
-        self.stop_cleanup_audition();
+        // The loop keeps playing the last render until the new one is ready (D-29).
         if self.preview_failed == Some(key) {
             // Already failed for this exact key; do not respawn on every poll (CLN-12).
             return;
@@ -2680,12 +2643,17 @@ impl State {
             }
         }
         self.cleanup_preview_due = None;
-        self.stop_cleanup_audition();
         let rendered = match &self.loaded {
             Ok(loaded) => Arc::clone(&loaded.rendered),
             Err(_) => return,
         };
-        let shared = spawn_cleanup_preview(rendered, settings, window);
+        let shared = spawn_cleanup_preview(
+            rendered,
+            settings,
+            window,
+            Arc::clone(&self.cleanup_stage_cache),
+            Arc::clone(&self.cleanup_original),
+        );
         self.start_render(RenderKind::Preview { key }, shared, now);
     }
 
@@ -2754,17 +2722,33 @@ impl State {
     fn cleanup_audition_is_playing(&self) -> bool {
         self.cleanup_audition
             .as_ref()
-            .is_some_and(CleanupAudition::is_playing)
+            .is_some_and(LiveAudition::is_playing)
     }
 
-    /// Play or stop the sampled audition (CLN-08). The main transport stays untouched.
+    /// Start or stop the looping audition (CLN-08, CLN-13). The main transport stays untouched.
     fn toggle_cleanup_preview(&mut self, tx: &mut Tx) {
         if self.silent {
             self.cleanup_preview_error = Some("Preview needs the app window".to_owned());
             return;
         }
         if self.cleanup_audition_is_playing() {
+            self.cleanup_listen = false;
             self.stop_cleanup_audition();
+            return;
+        }
+        self.cleanup_listen = true;
+        self.start_listening_if_wanted();
+        tx.wake_after(RENDER_POLL_INTERVAL);
+    }
+
+    /// Open the audition output and loop the chosen side when the user asked to listen and a
+    /// sample matching the draft is cached.
+    fn start_listening_if_wanted(&mut self) {
+        if !self.cleanup_listen
+            || self.silent
+            || !self.cleanup_open
+            || self.cleanup_audition_is_playing()
+        {
             return;
         }
         let Some((buffer, half_frames)) = self.cleanup_audition_buffer() else {
@@ -2772,13 +2756,14 @@ impl State {
         };
         self.stop_playback();
         if self.cleanup_audition.is_none() {
-            match CleanupAudition::new(buffer, half_frames) {
+            match LiveAudition::new(buffer, half_frames) {
                 Ok(audition) => {
-                    audition.output.set_monitor_muted(self.monitor_muted);
+                    audition.set_monitor_muted(self.monitor_muted);
                     self.cleanup_audition = Some(audition);
                     self.cleanup_preview_error = None;
                 }
                 Err(message) => {
+                    self.cleanup_listen = false;
                     self.cleanup_preview_error = Some(format!("Preview unavailable: {message}"));
                     return;
                 }
@@ -2787,16 +2772,14 @@ impl State {
         if let Some(audition) = &mut self.cleanup_audition {
             audition.play(self.cleanup_preview_side);
         }
-        tx.wake_after(RENDER_POLL_INTERVAL);
     }
 
-    /// Switch the A/B side. While the audition is playing, keep playing the other half.
+    /// Switch the A/B side. While the loop plays it flips to the other half at the same place in
+    /// the sample, with no gap (S5).
     fn set_cleanup_preview_side(&mut self, side: CleanupSide) {
         self.cleanup_preview_side = side;
-        if let Some(audition) = &mut self.cleanup_audition
-            && audition.is_playing()
-        {
-            audition.play(side);
+        if let Some(audition) = &mut self.cleanup_audition {
+            audition.set_side(side);
         }
     }
 
@@ -2807,11 +2790,11 @@ impl State {
         }
     }
 
-    /// Poll the audition's boundary; returns whether the UI changed.
+    /// Poll the audition; returns whether the UI changed.
     fn poll_cleanup_audition(&mut self) -> bool {
         self.cleanup_audition
             .as_mut()
-            .is_some_and(CleanupAudition::poll)
+            .is_some_and(LiveAudition::poll)
     }
 
     /// Cancel the running Preview or Apply job (CLN-10 `Cancel`, closing the sheet). An edit
@@ -2827,7 +2810,19 @@ impl State {
             job.shared.request_cancel();
         }
         self.cleanup_preview_due = None;
+        self.cleanup_listen = false;
         self.stop_cleanup_audition();
+        // The worker holds this lock for a whole stage, denoiser included, so the UI thread
+        // never waits on it. A busy cache is simply left alone: it is keyed on the input audio,
+        // so a stale entry can never be served, it only keeps its memory until the next clear.
+        match self.cleanup_stage_cache.try_lock() {
+            Ok(mut cache) => cache.clear(),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner().clear(),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if let Ok(mut original) = self.cleanup_original.try_lock() {
+            original.take();
+        }
     }
 
     /// `Cancel` during a Cleanup apply: drop the job's result and leave the project and the sheet
@@ -8232,18 +8227,21 @@ fn cleanup_preview_controls<S: Host>(state: &State, t: &Theme) -> El {
     )
     .grow(1.0);
 
-    let label = if playing { "Stop" } else { "Preview" };
+    // While the loop plays, the button stays live even as a change re-renders the sample, so it
+    // never flickers disabled under the user's hand (CLN-13).
+    let usable = ready || playing;
+    let label = if playing { "Stop" } else { "Listen" };
     let glyph = if playing { Glyph::Stop } else { Glyph::Play };
-    let mut button = button_with_icon(t, glyph, label, !ready)
+    let mut button = button_with_icon(t, glyph, label, !usable)
         .key("cleanup-preview-play")
-        .help(if !ready {
+        .help(if !usable {
             "Turn on a pass and wait for the sample"
         } else if playing {
-            "Stop the sampled preview"
+            "Stop the looping sample"
         } else {
-            "Play the sampled preview"
+            "Loop the sample; every change is heard live"
         });
-    if ready {
+    if usable {
         button = button.on_press_tx(|s: &mut S, tx: &mut Tx| {
             if let Some(state) = s.edit_state_mut() {
                 state.toggle_cleanup_preview(tx);
@@ -9422,14 +9420,26 @@ fn spawn_cleanup_apply(rendered: Arc<Wav>, settings: CleanupSettings) -> Arc<Ren
     })
 }
 
+/// What the Original half of the sample contributes to every preview render, memoised on the
+/// window and the exact rendered take it was sliced from (CLN-13).
+struct OriginalReadouts {
+    window: (usize, usize),
+    source: usize,
+    wav: Wav,
+    peaks: Peaks,
+    loudness: Option<LoudnessMeasurement>,
+}
+
 /// Start a sampled Cleanup preview: only `window` is cleaned, and its Original and Cleaned halves
 /// are packed into one audition buffer (CLN-08, D-18).
 fn spawn_cleanup_preview(
     rendered: Arc<Wav>,
     settings: CleanupSettings,
     window: (usize, usize),
+    stage_cache: Arc<Mutex<StageCache>>,
+    original_cache: Arc<Mutex<Option<OriginalReadouts>>>,
 ) -> Arc<RenderShared> {
-    spawn_worker(move || {
+    spawn_worker_cancellable(move |cancel| {
         // Resolve `Auto` hum on the take's first 2 s, not on the sample, so the preview uses the
         // same mains frequency as the whole-take Apply (CLN-05, D-25).
         let mut settings = settings;
@@ -9437,19 +9447,48 @@ fn spawn_cleanup_preview(
             let probe = hum_probe(&rendered);
             hum.target = aura_dsp::resolve_hum_target(&probe, rendered.sample_rate, hum.target);
         }
-        let original = slice_wav(&rendered, window);
-        let report = aura_doc::cleanup_wav(&original, settings);
-        let cleaned = report.wav;
+        // The Original half never changes while the window and take are fixed, so its slice, peaks
+        // and loudness are computed once and reused by every later render.
+        let source = Arc::as_ptr(&rendered) as usize;
+        let (original, original_peaks, original_loudness) = {
+            let mut memo = original_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let fresh = memo
+                .as_ref()
+                .is_none_or(|memo| memo.window != window || memo.source != source);
+            if fresh {
+                let wav = slice_wav(&rendered, window);
+                let mono = mono_samples(&wav);
+                *memo = Some(OriginalReadouts {
+                    window,
+                    source,
+                    peaks: Peaks::build(mono.as_ref(), wav.sample_rate),
+                    loudness: measure_loudness(mono.as_ref(), wav.sample_rate),
+                    wav,
+                });
+            }
+            let memo = memo.as_ref().expect("memo was just filled");
+            (memo.wav.clone(), memo.peaks.clone(), memo.loudness)
+        };
+        // The stage cache re-runs only the stages from the first changed one, and gives up between
+        // stages when a newer change supersedes this render (CLN-13, S1, S4).
+        let report = {
+            let mut cache = stage_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            aura_doc::cleanup_wav_staged(&original, settings, &mut cache, cancel)
+                .map_err(|_| String::from("render cancelled"))?
+        };
+        let cleaned = report.cleaned;
         let half_frames = original.frames();
-        let original_mono = mono_samples(&original);
         let cleaned_mono = mono_samples(&cleaned);
-        let original_loudness = measure_loudness(original_mono.as_ref(), original.sample_rate);
         let cleaned_loudness = measure_loudness(cleaned_mono.as_ref(), cleaned.sample_rate);
         let mut samples = Vec::with_capacity(original.samples.len() + cleaned.samples.len());
         samples.extend_from_slice(&original.samples);
         samples.extend_from_slice(&cleaned.samples);
         Ok(RenderOutcome::Preview(CleanupPreviewData {
-            original_peaks: Peaks::build(original_mono.as_ref(), original.sample_rate),
+            original_peaks,
             cleaned_peaks: Peaks::build(cleaned_mono.as_ref(), cleaned.sample_rate),
             audition: Wav {
                 sample_rate: original.sample_rate,
@@ -9478,13 +9517,21 @@ fn hum_probe(wav: &Wav) -> Vec<f32> {
 fn spawn_worker(
     job: impl FnOnce() -> Result<RenderOutcome, String> + Send + 'static,
 ) -> Arc<RenderShared> {
+    spawn_worker_cancellable(move |_| job())
+}
+
+/// [`spawn_worker`] for a job that can stop early: it is handed the cancel flag, which a newer
+/// request sets when it supersedes this job (CLN-13).
+fn spawn_worker_cancellable(
+    job: impl FnOnce(&AtomicBool) -> Result<RenderOutcome, String> + Send + 'static,
+) -> Arc<RenderShared> {
     let shared = Arc::new(RenderShared::new());
     let worker = Arc::clone(&shared);
     std::thread::spawn(move || {
         let result = if worker.cancel.load(Ordering::Relaxed) {
             Err(String::from("render cancelled"))
         } else {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&worker.cancel)))
                 .map_err(|payload| {
                     format!("Render worker panicked: {}", panic_payload_text(payload))
                 })
@@ -12945,6 +12992,132 @@ mod tests {
         assert_eq!(half_frames, window.1 - window.0, "one half is the sample");
         assert_eq!(buffer.frames(), half_frames * 2, "Original then Cleaned");
         assert_eq!(buffer.sample_rate, state.sample_rate);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_settings_change_supersedes_the_running_preview_and_the_newest_wins() {
+        // CLN-13, S4: a drag never queues stale work. The running preview is cancelled and the
+        // newest key is the one that lands in the cache.
+        let (mut state, path) = edit_state(vec![0.1; 8_000 * 2], 8_000, "preview-supersede");
+        state.open_cleanup();
+        state.cleanup_draft.noise_on = true;
+        state.maybe_start_preview(0.0);
+        let first = state.render_job.as_ref().expect("first preview job");
+        assert!(matches!(first.kind, RenderKind::Preview { .. }));
+        let first_shared = Arc::clone(&first.shared);
+
+        state.cleanup_draft.noise_db = -26.0;
+        state.maybe_start_preview(0.0);
+        assert!(
+            first_shared.cancel.load(Ordering::Relaxed),
+            "the superseded job is told to stop"
+        );
+        state.settle_render();
+
+        let settings = state.cleanup_draft.to_settings();
+        let window = state.cleanup_window.expect("sample window");
+        let newest = CleanupPreviewKey::new(settings, state.take_version, window);
+        assert!(
+            state.cached_preview_matches(newest),
+            "the newest key landed"
+        );
+        assert!(state.render_job.is_none());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_live_preview_equals_a_plain_cleanup_after_a_late_stage_change() {
+        // A1/A3 through the UI path: the second render reuses the cached denoise stage, and
+        // the audition's Cleaned half is still exactly what `cleanup_wav` produces.
+        let (mut state, path) = edit_state(vec![0.1; 8_000 * 2], 8_000, "preview-stage-cache");
+        state.open_cleanup();
+        state.cleanup_draft.noise_on = true;
+        state.settle_render();
+
+        state.cleanup_draft.tone_on = true;
+        state.cleanup_draft.tone_warmth_db = 2.0;
+        state.settle_render();
+
+        let (buffer, half_frames) = state.cleanup_audition_buffer().expect("audition buffer");
+        let window = state.cleanup_window.expect("sample window");
+        let rendered = match &state.loaded {
+            Ok(loaded) => Arc::clone(&loaded.rendered),
+            Err(_) => panic!("take is loaded"),
+        };
+        let sample = slice_wav(&rendered, window);
+        let expected = aura_doc::cleanup_wav(&sample, state.cleanup_draft.to_settings());
+        assert_eq!(
+            &buffer.samples[half_frames..],
+            expected.wav.samples.as_slice(),
+            "the staged render equals cleanup_wav"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Latency probe for S1/S2 (Slice 11): the whole worker path for a changed draft on a 7 s mono
+    /// 48 kHz sample, from `maybe_start_preview` to the cached result, excluding the 60 ms debounce
+    /// and the 16 ms poll. Run with
+    /// `cargo test -p aura-ui preview_latency_probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing probe, not a correctness test"]
+    fn preview_latency_probe() {
+        let frames = 48_000 * 9;
+        let samples: Vec<f32> = (0..frames)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                (t * 220.0 * std::f32::consts::TAU).sin() * 0.3 * (1.0 - (t * 3.0).fract())
+                    + (((i as u32).wrapping_mul(2_654_435_761) >> 12) as f32 / 1_048_576.0 - 0.5)
+                        * 0.02
+            })
+            .collect();
+        let (mut state, path) = edit_state(samples, 48_000, "preview-latency");
+        state.open_cleanup();
+        state.cleanup_draft.noise_on = true;
+        state.cleanup_draft.high_pass_on = true;
+        state.cleanup_draft.deess_on = true;
+        state.cleanup_draft.leveler_on = true;
+        state.cleanup_draft.loudness_on = true;
+        state.settle_render();
+
+        let mut late = Vec::new();
+        let mut denoise = Vec::new();
+        for i in 1..=6 {
+            state.cleanup_draft.tone_on = true;
+            state.cleanup_draft.tone_warmth_db = i as f32 * 0.5;
+            let start = Instant::now();
+            state.settle_render();
+            late.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        for i in 1..=6 {
+            state.cleanup_draft.noise_db = -10.0 - i as f32;
+            let start = Instant::now();
+            state.settle_render();
+            denoise.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        println!(
+            "preview worker path: tone-change median {:.0} ms | denoise-change median {:.0} ms (excl. 60 ms debounce + 16 ms poll)",
+            median(&mut late),
+            median(&mut denoise)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn closing_the_sheet_stops_listening() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000], 8_000, "preview-listen-reset");
+        state.open_cleanup();
+        state.cleanup_listen = true;
+        state.close_cleanup();
+        assert!(!state.cleanup_listen, "closing ends the listen request");
+        assert!(state.cleanup_audition.is_none());
 
         let _ = std::fs::remove_file(&path);
     }

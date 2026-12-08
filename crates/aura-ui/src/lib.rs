@@ -9,6 +9,7 @@
 
 pub mod app;
 pub mod autosave;
+mod cleanup_dock;
 pub mod components;
 pub mod edit;
 pub mod gallery;
