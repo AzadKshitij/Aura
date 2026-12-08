@@ -35,6 +35,7 @@ If two documents disagree, stop and add a decision to `05` before coding.
 - Visuals: four screens exported (Record, Edit, Clean, Export). The component sticker sheets referenced by the design system were not exported.
 - Behavior: specified in `03` with stable IDs.
 - Code: working record → edit → clean → export path on Windows. `aura-record` captures the mic, `aura-doc` holds the edit list and 100-state undo, `aura-wave` builds peaks, `aura-dsp` does hum/de-ess/loudness, `aura-ai` runs an embedded RNNoise-class noise model behind a backend registry as the default and fallback (D-16, D-19), with an optional external DeepFilterNet CLI backend selected in the Cleanup model list and an explicit model downloader with progress and Cancel (D-20), `aura-io` reads WAV/FLAC/MP3 and streams and exports WAV/FLAC, `aura-audio` plays through cpal, and `aura-ui` draws Record, Edit, Cleanup and Export. Long renders run on workers (D-18). Edits autosave to `<take>.aura`; a launch with no arguments starts on Record and does not reopen the last project (D-26).
+- Cleanup redesign (Slices 11–16, `08-cleanup-redesign-plan.md`): Cleanup is a non-modal dock under the timeline (D-28) with a live audition loop that follows the draft (D-29), a three-way monitor (Original, Cleaned, Removed) with Peek, a Strength macro, a local deterministic Auto-detect scan with Found chips, Start from and timeline pins (D-30), and a width/height tier contract (D-31); requirements are CLN-13..CLN-24 in `03`. Known gaps are named in `08` § 10.1.
 - Import: specified in `03` § Import and D-27. Aura opens WAV, FLAC, MP3 and `.aura` projects by drop, `Ctrl+O` or the Record overflow, converting each audio file to a mono 48 kHz working WAV in `%APPDATA%\Aura\imports` beside its `.aura`, with the original path kept as `origin` and 2 h / 4 GiB caps.
 - Kept out of the first-run flow by decision: model setup stays dropped (D-17; the model is embedded). Extra model files are optional and only fetched when the user presses download (D-20).
 
@@ -71,3 +72,6 @@ This set lives at `docs/aura/` in this repository. It is the behavioral contract
 - `03-interaction-spec.md` — every control, state, shortcut and acceptance scenario.
 - `04-engineering.md` — crates, data model, pipelines, budgets, build order.
 - `05-decisions.md` — decisions, open questions, change log.
+- `06-feature-plan.md` — Slices 1–5 (input device, loudness, MP3, click-free cuts, silence and markers).
+- `07-pro-ux-plan.md` — Slices 6–10 (navigation, loop and speed, clip-safe metering, voice cleanup presets, export delivery).
+- `08-cleanup-redesign-plan.md` — Slices 11–16 (the Cleanup dock, live audition, Auto-detect) and its acceptance report.

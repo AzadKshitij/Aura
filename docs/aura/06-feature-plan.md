@@ -24,6 +24,8 @@ Interactive HTML mockups using the exact Quiet Instrument design tokens (`crates
 5. `aura/mockups/05-truncate-silence-and-markers.html`
 6. `aura/mockups/06-final-combined-ui.html` (final combined UI)
 
+Later waves: mockups 07–12 are listed in `07-pro-ux-plan.md` § 2. Mockups 13–16 (`13-cleanup-live-dock`, `14-cleanup-tabs-sheet`, `15-cleanup-model-compare`, `16-cleanup-auto-detect`) are explorations superseded by `17-cleanup-dock-plus-autodetect` and `18-cleanup-responsive-tiers`, the references for `08-cleanup-redesign-plan.md` (Slices 11–16, landed 2026-12-08).
+
 ---
 
 ## Slice 1 — Input Device Switcher + Playback Resampling

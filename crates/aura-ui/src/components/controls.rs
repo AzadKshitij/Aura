@@ -127,9 +127,9 @@ pub fn segmented_with_disabled<S: 'static>(
     )
 }
 
-/// A compact segmented switch with mockup 10's preset bar metrics: a 34 pt track, 2 pt
-/// inset, 30 pt segments with 8 pt side padding and a 12 pt label. The tighter segment
-/// lets four labels share a 312 pt sheet without growing past its edge.
+/// A compact segmented switch for the Cleanup dock's Start from row: a 36 pt track, 2 pt
+/// inset, 32 pt segments (the minimum hit height, 4.5 rule 2) with 8 pt side padding and a
+/// 12 pt label.
 pub fn segmented_compact<S: 'static>(
     t: &Theme,
     options: &[&str],
@@ -142,7 +142,7 @@ pub fn segmented_compact<S: 'static>(
 }
 
 /// The shared body of every segmented switch. `compact` swaps the default 40 pt track
-/// for the 34 pt preset-bar metrics.
+/// for the 36 pt dock metrics.
 #[allow(clippy::too_many_arguments)]
 fn segmented_impl<S: 'static>(
     t: &Theme,
@@ -155,7 +155,7 @@ fn segmented_impl<S: 'static>(
     on_pick: impl Fn(&mut S, usize) + 'static,
 ) -> El {
     let (track_h, track_pad, segment_h, segment_px, label_size) = if compact {
-        (34.0, 2.0, 30.0, 8.0, 12.0)
+        (36.0, 2.0, 32.0, 8.0, 12.0)
     } else {
         (40.0, 3.0, 34.0, space::SM + 4.0, 14.0)
     };
@@ -219,7 +219,8 @@ fn segmented_impl<S: 'static>(
 }
 
 const SLIDER_WIDTH: f32 = 180.0;
-const SLIDER_HEIGHT: f32 = 20.0;
+/// The track is 32 pt tall so the whole row is a hit target; the rail and knob stay centred.
+const SLIDER_HEIGHT: f32 = 32.0;
 const KNOB: f32 = 14.0;
 
 /// A 4 pt rail with an ink fill, a 14 pt knob and a mono value to the right. Dragging, arrow

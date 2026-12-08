@@ -1,8 +1,8 @@
 ---
 title: Aura — Cleanup Redesign Plan (Slices 11–16)
-status: proposed blueprint — decisions D-28..D-31 are not yet recorded in 05-decisions.md
-related: 03-interaction-spec.md (CLN-01..CLN-12, GLB-05, GLB-07), 05-decisions.md, 07-pro-ux-plan.md
-mockups: aura/mockups/17-cleanup-dock-plus-autodetect.html, aura/mockups/18-cleanup-responsive-tiers.html
+status: landed (Slices 11–16, 2026-12-08); decisions D-28..D-31 are recorded in 05-decisions.md and CLN-13..CLN-24 in 03-interaction-spec.md. Named gaps are listed in section 10.1.
+related: 03-interaction-spec.md (CLN-01..CLN-24, GLB-05, GLB-07), 05-decisions.md, 07-pro-ux-plan.md
+mockups: aura/mockups/17-cleanup-dock-plus-autodetect.html, aura/mockups/18-cleanup-responsive-tiers.html (the reference); 13-cleanup-live-dock, 14-cleanup-tabs-sheet, 15-cleanup-model-compare and 16-cleanup-auto-detect are explorations superseded by 17 and 18
 ---
 
 # Cleanup Redesign — Live Dock + Auto-detect (Slices 11–16)
@@ -543,6 +543,65 @@ No new features. This slice is the proof.
 
 Exit criteria: every row in section 2 is checked off with evidence, or listed in the report as a named, accepted gap.
 
+### 10.1 Slice 16 report
+
+Reference machine: AMD Ryzen 7 PRO 8840U, 15 GB RAM, Windows 11. Timings are release builds of the test harness (`cargo test --release -p aura-ui -- preview_latency_probe scan_latency_probe --ignored --nocapture`); the two probes are `#[ignore]`d and live beside the tests in `edit.rs`.
+
+**Latency (S1, S2, S6).** Worker path from a changed draft to the cached sample, a 7 s mono 48 kHz sample, 40 changes each, excluding the 30 ms debounce and the 16 ms poll:
+
+| Change | p50 | p95 | With debounce and poll (p95) | Threshold |
+| :--- | :--- | :--- | :--- | :--- |
+| Tone, de-ess, leveler (S1) | 34 ms | 38 ms | about 85 ms | p50 ≤ 150, p95 ≤ 300 |
+| Noise amount, denoise (S2) | 71 ms | 83 ms | about 130 ms | p95 ≤ 300 |
+
+Scan (D3, S6): `analyze` on a 10 min take at 48 kHz took 80 ms (12 slices, 60 s read). Through the dock on a 2 min take, `open_cleanup` returned in under 1 ms, the scan result landed at 89 ms and the cleaned sample was ready at 138 ms (S6: scan ≤ 1.0 s, cleaned loop ≤ 1.2 s). The probe stops at the cached sample, so the last hop to the device callback (one output buffer plus the 8 ms crossfade) is not measured here.
+
+**Size matrix (R1, R2).** `matrix.py` ran the app at each size in both the `cleanup` and `cleanup-fine` scenes and read the element tree (`--tree`). Every row: no control outside the window, no overlapping controls, no control under 32 pt tall, `Close` and Apply present.
+
+| Size | Tier | Lane (w × h) | Lane with Fine-tune open (w) | Start from |
+| :--- | :--- | :--- | :--- | :--- |
+| 1024 × 640 | narrow + short | 976 × 246 | 616 | menu |
+| 1024 × 768 | narrow + short | 976 × 374 | 616 | menu |
+| 1024 × 900 | narrow + tall | 976 × 506 | 616 | menu |
+| 1180 × 800 | narrow + tall | 1132 × 406 | 772 | menu |
+| 1181 × 720 | wide + short | 1133 × 326 | 773 | chips |
+| 1280 × 720 | wide + short | 1232 × 326 | 872 | chips |
+| 1280 × 800 | wide + tall | 1232 × 406 | 872 | chips |
+| 1440 × 900 | wide + tall | 1392 × 506 | 1032 | chips |
+
+The lane is at least 220 pt tall and, with Fine-tune open at 1024, 616 pt wide (R2). The measurement found three controls under 32 pt (the dock's `Close` at 28, the Strength slider at 20 and the Start from chips at 30); the icon button in the dock is now 32 pt, the shared slider track 32 pt and the compact segmented segments 32 pt, and the matrix then ran clean. The lane figures include a 40 pt import banner that the test take shows ("Saved as take-N.wav…"); a normal take has more room. The 264 pt full dock and the drawer are deferred (`§ 6.8`), so wide and tall windows use the same 152 pt strip and R3 does not apply yet.
+
+**Keyboard (real OS input).** `keys.ps1` started its own Aura process, checked before every key that the foreground window belonged to that process, sent real keys with `SendKeys` and captured the window each time. Verified: `C` opens the dock and the cleaned loop starts by itself (the button reads `Stop`); `2` and `3` pick Cleaned and Removed; `Space` stops the loop; `\` shows the `Peeking at Original` pill and a second `\` returns; `Esc` with a Peek active ends the Peek and leaves the dock open; `Enter` applies (the waveform and the −21.4 → −22.5 LUFS readout change, the dock reopens with `Applied` and `Add cleanup pass`); `Esc` then closes the dock. The pass found one defect: the Peek pill overlapped a pin at the top right of the lane, so it moved to the bottom right. Not covered: a focused text field (the dock has none), and the conflict audit beyond the keys the dock swallows.
+
+**Evidence by row.**
+
+| Row | Result | Evidence |
+| :--- | :--- | :--- |
+| S1, S2 | pass | probe above |
+| S3 | gap | external DeepFilter backend not exercised; the old render keeps playing until `LiveAudition::install` swaps the new one in (code path), no timing required |
+| S4 | pass | `a_settings_change_supersedes_the_running_preview_and_the_newest_wins` |
+| S5 | partial | `side_switch_is_gapless_round_trip` proves the offset and the lack of a gap; click-to-sound ≤ 30 ms was not stopwatch-captured |
+| S6 | pass | scan 89 ms, cleaned sample 138 ms; dock appears on the next frame by construction |
+| S7 | pass | `swap_crossfade_has_no_click_on_the_first_pass` |
+| C1, C2 | pass | real keys: `C` starts the loop, `C` then `Enter` applies |
+| C3 | pass | the loop follows the draft (CLN-13) |
+| C4, C5 | pass | real keys `1`, `2`, `3`, `\` |
+| C6 | partial | the lane stays interactive by mouse and the toolbar rests; a mouse scrub with the dock open was not exercised by hand |
+| D1–D5 | pass on synthetic fixtures | 17 `analyze` tests; the five real recordings are not checked (gap) |
+| A1 | pass | `the_live_preview_equals_a_plain_cleanup_after_a_late_stage_change` |
+| A2 | pass | `removed_plus_cleaned_equals_original…` |
+| A3 | partial | `identical_call_is_fully_cached`, `changing_backend_invalidates_the_cache`, `a_different_input_invalidates_the_cache` and the late-stage test above; no 100-change random run |
+| A4 | pass | `strength_60_equals_the_podcast_preset` |
+| A5 | pass | `applying_cleanup_is_one_undo_step_and_reopening_loads_it`; project-file tests |
+| R1, R2 | pass | matrix above |
+| R3 | not applicable | the drawer is deferred |
+| R4 | pass | `dock_tier_table` |
+| R5 | partial | layout is recomputed from `DockTier` every frame and the dock state lives in `State`, never in layout; a live resize sweep was not run |
+| R6 | gap | display scaling at 125% and 150% needs a real display |
+| Regressions | pass, one gap | `cargo test --workspace` green, fmt and clippy clean; idle CPU with the dock closed not measured |
+
+**Named gaps accepted for now:** the five-recording detection check (D1–D5 on real audio), S3 with the external backend, S5 stopwatch, C6 and R5 by hand on a live window, R6 on a real display, idle CPU, the full dock and drawer for wide and tall windows (`§ 6.8`), and the GLM-5.3 review pass of the whole diff (the AGENTS.md rule names OpenCode Go models, which this session cannot dispatch to; run it before release).
+
 ---
 
 ## 11. Execution order and dependencies
@@ -593,13 +652,15 @@ Stereo or per-channel cleanup (D-10), new DSP stages, a trained detection model,
 
 ## 15. Final acceptance checklist
 
-- [ ] Baseline numbers recorded before Slice 11 (step 11.0).
-- [ ] S1–S7 pass with evidence.
-- [ ] C1–C6 pass.
-- [ ] D1–D5 pass and the five-recording check is recorded.
-- [ ] A1–A5 pass.
-- [ ] R1–R6 pass at every size in the matrix; screenshots attached.
-- [ ] Section 2.6 regressions: none.
-- [ ] D-28..D-31 recorded in `05`; CLN-13..24 and the amendments recorded in `03`; README and `06` updated.
-- [ ] `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` green; launch check passed after Slices 12, 14 and 16.
+Status 2026-12-08, with evidence in section 10.1. `[x]` is done, `[~]` is done with a named gap.
+
+- [~] Baseline numbers recorded before Slice 11 (step 11.0): no "before" figures were kept; the old path needed a `Preview` press per change.
+- [~] S1–S7 pass with evidence (S3 and S5 have gaps).
+- [~] C1–C6 pass (C6 by mouse not exercised by hand).
+- [~] D1–D5 pass on synthetic fixtures; the five-recording check is not done.
+- [~] A1–A5 pass (A3 has no 100-change random run).
+- [~] R1–R6 pass at every size in the matrix; screenshots are in the session scratchpad, not the repo (R3 not applicable, R5 and R6 gaps).
+- [~] Section 2.6 regressions: none seen; idle CPU not measured.
+- [x] D-28..D-31 recorded in `05`; CLN-13..24 and the amendments recorded in `03`; README and `06` updated.
+- [x] `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` green; launch check passed after Slices 12, 14 and 16.
 - [ ] GLM-5.3 review of the full diff done and its findings resolved.

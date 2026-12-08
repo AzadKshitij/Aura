@@ -5308,7 +5308,7 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
             lane = lane.child(divider);
         }
         if state.cleanup_peek_from.is_some() {
-            lane = lane.child(cleanup_peek_pill(t, width));
+            lane = lane.child(cleanup_peek_pill(t, width, height));
         }
         // CLN-22: where the scan found trouble. Display only, and only while the dock is open.
         if let Some(findings) = state.cleanup_findings() {
@@ -7774,11 +7774,13 @@ fn cleanup_dock<S: Host>(state: &State, t: &Theme, tier: DockTier) -> El {
         CleanupScan::Idle => {}
     }
     title_row = title_row.child(el().grow(1.0)).child(
-        button_icon(t, Glyph::Close, "Close cleanup", Some("Esc"), false).on_press(|s: &mut S| {
-            if let Some(state) = s.edit_state_mut() {
-                state.close_cleanup();
-            }
-        }),
+        button_icon(t, Glyph::Close, "Close cleanup", Some("Esc"), false)
+            .size(32.0, 32.0)
+            .on_press(|s: &mut S| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.close_cleanup();
+                }
+            }),
     );
 
     // Monitor: which segment the loop plays (CLN-15). `1`, `2` and `3` pick it from the
@@ -8484,12 +8486,15 @@ fn cleanup_pin_popover<S: Host>(t: &Theme, index: usize, spots: &[aura_dsp::Spot
 }
 
 /// The pill that says the monitor is on Original because of a Peek (CLN-16), so a flipped
-/// monitor is never mistaken for the normal one. Top-right of the lane.
-fn cleanup_peek_pill(t: &Theme, width: f32) -> El {
+/// monitor is never mistaken for the normal one. Bottom-right of the lane, clear of the pins.
+fn cleanup_peek_pill(t: &Theme, width: f32, height: f32) -> El {
     const PILL_W: f32 = 168.0;
     row()
         .key("cleanup-peek-pill")
-        .absolute((width - PILL_W - space::SM).max(0.0), space::SM)
+        .absolute(
+            (width - PILL_W - space::SM).max(0.0),
+            (height - 24.0 - space::SM).max(0.0),
+        )
         .w(PILL_W)
         .h(24.0)
         .center()
@@ -14181,27 +14186,63 @@ mod tests {
 
         let mut late = Vec::new();
         let mut denoise = Vec::new();
-        for i in 1..=6 {
+        for i in 1..=40 {
             state.cleanup_draft.tone_on = true;
-            state.cleanup_draft.tone_warmth_db = i as f32 * 0.5;
+            state.cleanup_draft.tone_warmth_db = (i % 12) as f32 * 0.5 + 0.5;
             let start = Instant::now();
             state.settle_render();
             late.push(start.elapsed().as_secs_f64() * 1000.0);
         }
-        for i in 1..=6 {
-            state.cleanup_draft.noise_db = -10.0 - i as f32;
+        for i in 1..=40 {
+            state.cleanup_draft.noise_db = -10.0 - (i % 14) as f32;
             let start = Instant::now();
             state.settle_render();
             denoise.push(start.elapsed().as_secs_f64() * 1000.0);
         }
-        let median = |v: &mut Vec<f64>| {
+        let quantile = |v: &mut Vec<f64>, q: f64| {
             v.sort_by(|a, b| a.total_cmp(b));
-            v[v.len() / 2]
+            v[((v.len() - 1) as f64 * q).round() as usize]
         };
         println!(
-            "preview worker path: tone-change median {:.0} ms | denoise-change median {:.0} ms (excl. 60 ms debounce + 16 ms poll)",
-            median(&mut late),
-            median(&mut denoise)
+            "preview worker path (excl. 30 ms debounce + 16 ms poll), 40 changes each:\n  tone-change   p50 {:.0} ms  p95 {:.0} ms\n  denoise-change p50 {:.0} ms  p95 {:.0} ms",
+            quantile(&mut late, 0.5),
+            quantile(&mut late, 0.95),
+            quantile(&mut denoise, 0.5),
+            quantile(&mut denoise, 0.95)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Latency probe for S6 and D3: the scan on a long take, and open-to-scan-result through the
+    /// dock. Run with `cargo test -p aura-ui scan_latency_probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing probe, not a correctness test"]
+    fn scan_latency_probe() {
+        let rate = 48_000;
+        let long = hissy_take(600, rate);
+        let start = Instant::now();
+        let findings = analyze(&long, rate);
+        println!(
+            "analyze(10 min @ 48 kHz): {:.0} ms ({} slices, {:.0} s read)",
+            start.elapsed().as_secs_f64() * 1000.0,
+            findings.slices,
+            findings.scanned_secs
+        );
+        drop(long);
+
+        let (mut state, path) = edit_state(hissy_take(120, rate), rate, "scan-latency");
+        let start = Instant::now();
+        state.open_cleanup();
+        let opened = start.elapsed().as_secs_f64() * 1000.0;
+        while state.cleanup_scan_running() {
+            state.poll_cleanup_scan();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let scanned = start.elapsed().as_secs_f64() * 1000.0;
+        state.settle_render();
+        let cleaned = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "open_cleanup returns {opened:.0} ms | scan result {scanned:.0} ms | cleaned sample ready {cleaned:.0} ms (2 min take)"
         );
         let _ = std::fs::remove_file(&path);
     }
