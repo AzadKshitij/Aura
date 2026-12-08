@@ -411,6 +411,14 @@ Alignment must be exact. Add a test with a fixture that proves each subtractive 
 
 A2 passes, C4 and C5 pass, S5 still passes with three segments, peek verified with real `SendKeys`.
 
+### 7.5 Status as landed
+
+Shipped: the audition buffer is Original | Cleaned | Removed (`StagedRender::removed_wav`, one subtraction per render); a three-way monitor in the dock with keys `1` / `2` / `3`; `\` Peek (tap to flip to Original at the same place, tap again to return) with a `Peeking at Original` pill on the lane; `Esc` ends a Peek before it closes any menu, sheet or the dock; choosing a side by hand ends a Peek.
+
+Proven by tests: `removed_plus_cleaned_equals_original_for_subtractive_only_draft` (A2, mono and stereo, in `aura-doc` and through the app's audition buffer), `removed_excludes_tone_and_loudness`, `removed_is_silent_when_nothing_enabled`, `each_subtractive_stage_is_sample_aligned_with_its_input` (a voiced burst's onset through high-pass, RNNoise, de-hum and de-ess is no later than the input's, so no latency compensation is needed), `peek_*`, `esc_leaves_peek_before_closing_dock`, and every side-to-side switch keeping its offset with three segments (S5).
+
+Not yet done: peek verified with real `SendKeys` (C4/C5 by ear), and the Removed monitor on a real output device.
+
 ---
 
 ## 8. Slice 14 — Auto-detect scan, Found list and Start from

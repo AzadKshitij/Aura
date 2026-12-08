@@ -48,8 +48,8 @@ use rune_kit::{ScrollBar, ScrollBarStyle};
 
 use crate::autosave::{self, Autosave, SaveState};
 use crate::cleanup_dock::{
-    CleanupSide, DockTier, LiveAudition, StrengthReadout, apply_strength, strength_knob,
-    strength_readout,
+    CleanupSide, DockTier, LiveAudition, StrengthReadout, apply_strength, peek_toggle,
+    strength_knob, strength_readout,
 };
 use crate::components::{
     ChipTone, SliderSpec, button_icon, button_primary, button_primary_toolbar, button_quiet,
@@ -367,8 +367,10 @@ pub struct State {
     /// The 7 s sample the sheet previews, in frames of the rendered take. Fixed while the sheet is
     /// open so slider changes only redo the sample (CLN-08).
     cleanup_window: Option<(usize, usize)>,
-    /// Which side the Preview button plays (Original or Cleaned).
+    /// Which segment the audition plays (Original, Cleaned or Removed).
     cleanup_preview_side: CleanupSide,
+    /// While Peeking at Original (`\`), the side to return to (CLN-16).
+    cleanup_peek_from: Option<CleanupSide>,
     /// A pending debounce: the key that will need a render and when it may start.
     cleanup_preview_due: Option<(CleanupPreviewKey, f64)>,
     /// The dedicated audition output; the main transport is untouched. It loops the chosen side
@@ -818,7 +820,7 @@ struct CleanupPreview {
     key: CleanupPreviewKey,
     original_peaks: Rc<Peaks>,
     cleaned_peaks: Rc<Peaks>,
-    /// Original then Cleaned, back to back, for the A/B audition.
+    /// Original, Cleaned and Removed, back to back, for the audition.
     audition: Arc<Wav>,
     half_frames: usize,
     /// Measured loudness of the Original and Cleaned 7 s sample, for the Loudness row readout.
@@ -1525,6 +1527,7 @@ impl State {
             preview_failed: None,
             cleanup_window: None,
             cleanup_preview_side: CleanupSide::Cleaned,
+            cleanup_peek_from: None,
             cleanup_preview_due: None,
             cleanup_audition: None,
             cleanup_listen: false,
@@ -2787,10 +2790,24 @@ impl State {
     /// Switch the A/B side. While the loop plays it flips to the other half at the same place in
     /// the sample, with no gap (S5).
     fn set_cleanup_preview_side(&mut self, side: CleanupSide) {
+        // Choosing a side by hand ends a Peek: there is nothing left to return to.
+        self.cleanup_peek_from = None;
+        self.move_cleanup_monitor(side);
+    }
+
+    fn move_cleanup_monitor(&mut self, side: CleanupSide) {
         self.cleanup_preview_side = side;
         if let Some(audition) = &mut self.cleanup_audition {
             audition.set_side(side);
         }
+    }
+
+    /// `\` (Peek, CLN-16): tap to flip to Original at the same place in the sample, tap again to
+    /// go back to the side that was playing. Rune gives no key-up, so this is a toggle, not a hold.
+    fn toggle_cleanup_peek(&mut self) {
+        let (side, from) = peek_toggle(self.cleanup_preview_side, self.cleanup_peek_from);
+        self.cleanup_peek_from = from;
+        self.move_cleanup_monitor(side);
     }
 
     /// Stop and release the audition output, leaving the main transport alone.
@@ -3167,6 +3184,7 @@ impl State {
         self.cleanup_preview.borrow_mut().take();
         self.cleanup_window = self.cleanup_sample_window();
         self.cleanup_preview_side = CleanupSide::Cleaned;
+        self.cleanup_peek_from = None;
         self.cleanup_preview_due = None;
         self.cleanup_preview_error = None;
         self.stop_cleanup_audition();
@@ -3187,10 +3205,12 @@ impl State {
         self.stop_cleanup_audition();
     }
 
-    /// `Esc` in the dock (GLB-01): the innermost layer goes first. The preset menu, then the
-    /// model menu, then the Fine-tune sheet, then the dock itself, which reverts the draft.
+    /// `Esc` in the dock (GLB-01): the innermost layer goes first. A Peek, then the preset menu,
+    /// then the model menu, then the Fine-tune sheet, then the dock itself, which reverts the draft.
     fn dismiss_cleanup_layer(&mut self) {
-        if self.cleanup_preset_menu {
+        if let Some(previous) = self.cleanup_peek_from.take() {
+            self.move_cleanup_monitor(previous);
+        } else if self.cleanup_preset_menu {
             self.cleanup_preset_menu = false;
         } else if self.model_menu_open {
             self.model_menu_open = false;
@@ -4562,6 +4582,10 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 Key::Text(typed) if typed == "2" => {
                     state.set_cleanup_preview_side(CleanupSide::Cleaned);
                 }
+                Key::Text(typed) if typed == "3" => {
+                    state.set_cleanup_preview_side(CleanupSide::Removed);
+                }
+                Key::Text(typed) if typed == "\\" => state.toggle_cleanup_peek(),
                 _ => {}
             }
         }
@@ -5063,6 +5087,9 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
         }
         if let Some(divider) = cleanup_lane_divider::<S>(state, t, view, width, height) {
             lane = lane.child(divider);
+        }
+        if state.cleanup_peek_from.is_some() {
+            lane = lane.child(cleanup_peek_pill(t, width));
         }
     }
 
@@ -7429,25 +7456,18 @@ fn cleanup_dock<S: Host>(state: &State, t: &Theme, tier: DockTier) -> El {
         }),
     );
 
-    // Monitor: which half the loop plays (CLN-15). `1` and `2` flip it from the keyboard.
+    // Monitor: which segment the loop plays (CLN-15). `1`, `2` and `3` pick it from the
+    // keyboard; `\` peeks at Original (CLN-16).
     let side = state.cleanup_preview_side;
-    let monitor = segmented::<S>(
-        t,
-        &["Original", "Cleaned"],
-        if side == CleanupSide::Cleaned { 1 } else { 0 },
-        "Monitor",
-        false,
-        |s, index| {
-            if let Some(state) = s.edit_state_mut() {
-                state.set_cleanup_preview_side(if index == 0 {
-                    CleanupSide::Original
-                } else {
-                    CleanupSide::Cleaned
-                });
-            }
-        },
-    )
-    .w(200.0)
+    let labels = CleanupSide::ALL.map(CleanupSide::label);
+    let monitor = segmented::<S>(t, &labels, side.index(), "Monitor", false, |s, index| {
+        if let Some(state) = s.edit_state_mut()
+            && let Some(side) = CleanupSide::ALL.get(index).copied()
+        {
+            state.set_cleanup_preview_side(side);
+        }
+    })
+    .w(290.0)
     .key("cleanup-monitor");
 
     // While the loop plays, the button stays live even as a change re-renders the sample, so it
@@ -7938,6 +7958,29 @@ fn cleanup_sample_band(
             .inert()
             .child(region),
     )
+}
+
+/// The pill that says the monitor is on Original because of a Peek (CLN-16), so a flipped
+/// monitor is never mistaken for the normal one. Top-right of the lane.
+fn cleanup_peek_pill(t: &Theme, width: f32) -> El {
+    const PILL_W: f32 = 168.0;
+    row()
+        .key("cleanup-peek-pill")
+        .absolute((width - PILL_W - space::SM).max(0.0), space::SM)
+        .w(PILL_W)
+        .h(24.0)
+        .center()
+        .radius(radius::FULL)
+        .fill(t.text)
+        .role("status")
+        .label("Peeking at Original")
+        .inert()
+        .child(
+            text("Peeking at Original")
+                .nowrap()
+                .font(t.ui(12.0, 500.0))
+                .color(t.canvas),
+        )
 }
 
 /// The draggable before/after divider on the sample region (CLN-09): a 24 pt hit target that
@@ -9721,13 +9764,17 @@ fn spawn_cleanup_preview(
             aura_doc::cleanup_wav_staged(&original, settings, &mut cache, cancel)
                 .map_err(|_| String::from("render cancelled"))?
         };
+        // Removed is what the removing passes took out, one more subtraction per render (CLN-15).
+        let removed = report.removed_wav(&original);
         let cleaned = report.cleaned;
         let half_frames = original.frames();
         let cleaned_mono = mono_samples(&cleaned);
         let cleaned_loudness = measure_loudness(cleaned_mono.as_ref(), cleaned.sample_rate);
-        let mut samples = Vec::with_capacity(original.samples.len() + cleaned.samples.len());
+        let mut samples =
+            Vec::with_capacity(original.samples.len() * crate::cleanup_dock::SEGMENTS);
         samples.extend_from_slice(&original.samples);
         samples.extend_from_slice(&cleaned.samples);
+        samples.extend_from_slice(&removed.samples);
         Ok(RenderOutcome::Preview(CleanupPreviewData {
             original_peaks,
             cleaned_peaks: Peaks::build(cleaned_mono.as_ref(), cleaned.sample_rate),
@@ -13404,9 +13451,121 @@ mod tests {
         let (buffer, half_frames) = state.cleanup_audition_buffer().expect("audition buffer");
         let window = state.cleanup_window.expect("sample window");
         assert_eq!(half_frames, window.1 - window.0, "one half is the sample");
-        assert_eq!(buffer.frames(), half_frames * 2, "Original then Cleaned");
+        assert_eq!(
+            buffer.frames(),
+            half_frames * 3,
+            "Original, Cleaned, then Removed"
+        );
         assert_eq!(buffer.sample_rate, state.sample_rate);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_removed_segment_is_what_the_removing_passes_took_out() {
+        // A2 in the app: Cleaned + Removed rebuilds Original for a removing-only draft.
+        let samples: Vec<f32> = (0..8_000 * 2)
+            .map(|i| (i as f32 * 0.07).sin() * 0.3 + (i as f32 * 1.9).sin() * 0.05)
+            .collect();
+        let (mut state, path) = edit_state(samples, 8_000, "removed-segment");
+        state.open_cleanup();
+        state.cleanup_draft.high_pass_on = true;
+        state.cleanup_draft.high_pass_hz = 200.0;
+        state.settle_render();
+
+        let (buffer, half) = state.cleanup_audition_buffer().expect("audition buffer");
+        let original = &buffer.samples[..half];
+        let cleaned = &buffer.samples[half..half * 2];
+        let removed = &buffer.samples[half * 2..];
+        assert!(
+            removed.iter().any(|s| s.abs() > 1e-3),
+            "the high-pass removed something"
+        );
+        for i in 0..half {
+            assert!(
+                (cleaned[i] + removed[i] - original[i]).abs() < 1e-5,
+                "frame {i}"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn peek_flips_and_returns_to_previous_side() {
+        let (mut state, path) = edit_state(vec![0.2; 8_000], 8_000, "dock-peek");
+        let mut tx = Tx::default();
+        state.open_cleanup();
+        state.set_cleanup_preview_side(CleanupSide::Removed);
+
+        assert!(on_key(&mut state, &dock_key("\\"), &mut tx));
+        assert_eq!(state.cleanup_preview_side, CleanupSide::Original);
+        assert_eq!(state.cleanup_peek_from, Some(CleanupSide::Removed));
+
+        assert!(on_key(&mut state, &dock_key("\\"), &mut tx));
+        assert_eq!(
+            state.cleanup_preview_side,
+            CleanupSide::Removed,
+            "back where it was"
+        );
+        assert_eq!(state.cleanup_peek_from, None);
+
+        // Choosing a side by hand while peeking ends the peek.
+        assert!(on_key(&mut state, &dock_key("\\"), &mut tx));
+        assert!(on_key(&mut state, &dock_key("2"), &mut tx));
+        assert_eq!(state.cleanup_preview_side, CleanupSide::Cleaned);
+        assert_eq!(state.cleanup_peek_from, None, "no stale return target");
+
+        // From Original there is nothing to flip to.
+        state.set_cleanup_preview_side(CleanupSide::Original);
+        assert!(on_key(&mut state, &dock_key("\\"), &mut tx));
+        assert_eq!(state.cleanup_preview_side, CleanupSide::Original);
+        assert_eq!(state.cleanup_peek_from, None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn peek_pill_shown_only_while_peeking() {
+        let (mut state, path) = edit_state(vec![0.2; 8_000], 8_000, "dock-peek-pill");
+        let mut tx = Tx::default();
+        state.open_cleanup();
+        assert!(
+            state.cleanup_peek_from.is_none(),
+            "no pill on a normal monitor"
+        );
+        on_key(&mut state, &dock_key("\\"), &mut tx);
+        assert!(state.cleanup_peek_from.is_some(), "the lane draws the pill");
+        on_key(&mut state, &dock_key("\\"), &mut tx);
+        assert!(state.cleanup_peek_from.is_none());
+        // Closing the dock never leaves a peek behind for the next one.
+        on_key(&mut state, &dock_key("\\"), &mut tx);
+        state.close_cleanup();
+        state.open_cleanup();
+        assert!(state.cleanup_peek_from.is_none());
+        assert_eq!(state.cleanup_preview_side, CleanupSide::Cleaned);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn esc_leaves_peek_before_closing_dock() {
+        let (mut state, path) = edit_state(vec![0.2; 8_000], 8_000, "dock-peek-esc");
+        let mut tx = Tx::default();
+        let esc = named_key(Key::Escape);
+        state.open_cleanup();
+        state.set_cleanup_preview_side(CleanupSide::Cleaned);
+        on_key(&mut state, &dock_key("\\"), &mut tx);
+        state.cleanup_fine_open = true;
+
+        assert!(on_key(&mut state, &esc, &mut tx));
+        assert_eq!(
+            state.cleanup_preview_side,
+            CleanupSide::Cleaned,
+            "peek ends first"
+        );
+        assert!(state.cleanup_fine_open && state.cleanup_open);
+        assert!(on_key(&mut state, &esc, &mut tx));
+        assert!(!state.cleanup_fine_open && state.cleanup_open);
+        assert!(on_key(&mut state, &esc, &mut tx));
+        assert!(!state.cleanup_open);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -13464,7 +13623,7 @@ mod tests {
         let sample = slice_wav(&rendered, window);
         let expected = aura_doc::cleanup_wav(&sample, state.cleanup_draft.to_settings());
         assert_eq!(
-            &buffer.samples[half_frames..],
+            &buffer.samples[half_frames..half_frames * 2],
             expected.wav.samples.as_slice(),
             "the staged render equals cleanup_wav"
         );

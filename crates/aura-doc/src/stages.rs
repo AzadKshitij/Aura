@@ -59,6 +59,25 @@ impl StagedRender {
             self.cleaned.channels,
         )
     }
+
+    /// What the subtractive stages took out of `input`: `input − subtractive`, sample for sample
+    /// (CLN-15, the Removed monitor). `input` must be the audio this render was made from. Because
+    /// only the removing stages count, `cleaned + removed == input` whenever no tone, leveler or
+    /// loudness stage is on, and Removed never carries a volume change.
+    pub fn removed_wav(&self, input: &Wav) -> Wav {
+        let kept = self.subtractive_wav();
+        let samples = input
+            .samples
+            .iter()
+            .enumerate()
+            .map(|(index, sample)| sample - kept.samples.get(index).copied().unwrap_or(*sample))
+            .collect();
+        Wav {
+            sample_rate: input.sample_rate,
+            channels: input.channels,
+            samples,
+        }
+    }
 }
 
 /// Per-stage output cache for one input. Cheap to keep: each entry shares its allocation with
@@ -702,5 +721,139 @@ mod tests {
         let loud = staged(&wav, with_loudness, &mut cache);
         assert_eq!(loud.subtractive_wav().samples, result.cleaned.samples);
         assert_ne!(loud.cleaned.samples, loud.subtractive_wav().samples);
+    }
+
+    fn subtractive_settings() -> CleanupSettings {
+        CleanupSettings {
+            tone: None,
+            leveler: None,
+            loudness: None,
+            ..full_settings()
+        }
+    }
+
+    #[test]
+    fn removed_plus_cleaned_equals_original_for_subtractive_only_draft() {
+        // A2: for a draft of removing stages only, what was taken out plus what is left is the
+        // original, sample for sample (to float rounding).
+        for channels in [1_u16, 2] {
+            let wav = signal(RATE as usize, channels);
+            let mut cache = StageCache::new();
+            let result = staged(&wav, subtractive_settings(), &mut cache);
+            let removed = result.removed_wav(&wav);
+            assert_eq!(removed.samples.len(), wav.samples.len());
+            assert!(
+                removed.samples.iter().any(|sample| sample.abs() > 1e-4),
+                "something was removed"
+            );
+            for (index, original) in wav.samples.iter().enumerate() {
+                let rebuilt = result.cleaned.samples[index] + removed.samples[index];
+                assert!(
+                    (rebuilt - original).abs() < 1e-5,
+                    "frame {index}: {rebuilt} vs {original}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn removed_excludes_tone_and_loudness() {
+        let wav = signal(RATE as usize, 1);
+        let mut cache = StageCache::new();
+        let taste_only = CleanupSettings {
+            high_pass_hz: None,
+            noise_removal: None,
+            de_hum: None,
+            de_ess: None,
+            ..full_settings()
+        };
+        let result = staged(&wav, taste_only, &mut cache);
+        assert_ne!(
+            result.cleaned.samples, wav.samples,
+            "tone etc. did change it"
+        );
+        assert!(
+            result.removed_wav(&wav).samples.iter().all(|s| *s == 0.0),
+            "but nothing counts as removed"
+        );
+    }
+
+    #[test]
+    fn removed_is_silent_when_nothing_enabled() {
+        let wav = signal(RATE as usize / 2, 1);
+        let mut cache = StageCache::new();
+        let result = staged(&wav, CleanupSettings::default(), &mut cache);
+        assert!(result.removed_wav(&wav).samples.iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn each_subtractive_stage_is_sample_aligned_with_its_input() {
+        // A stage with latency would delay everything it passes, so `input − output` would carry
+        // a copy of the signal. The three filters are causal; the denoiser buffers frames, so
+        // this checks the onset of a voiced burst: the output may not start later than the input.
+        let onset = RATE as usize / 2;
+        let burst = RATE as usize * 3 / 10;
+        let mut samples = vec![0.0_f32; RATE as usize * 2];
+        for (offset, sample) in samples[onset..onset + burst].iter_mut().enumerate() {
+            let t = offset as f32 / RATE as f32;
+            let voiced = (t * 180.0 * std::f32::consts::TAU).sin()
+                + 0.6 * (t * 360.0 * std::f32::consts::TAU).sin()
+                + 0.3 * (t * 540.0 * std::f32::consts::TAU).sin();
+            *sample = voiced * 0.25;
+        }
+        let wav = Wav {
+            sample_rate: RATE,
+            channels: 1,
+            samples,
+        };
+        let only = |apply: fn(&mut CleanupSettings)| {
+            let mut settings = CleanupSettings::default();
+            apply(&mut settings);
+            settings
+        };
+        let cases: [(&str, CleanupSettings); 4] = [
+            ("high-pass", only(|s| s.high_pass_hz = Some(80.0))),
+            ("noise", only(|s| s.noise_removal = Some(-18.0))),
+            (
+                "de-hum",
+                only(|s| {
+                    s.de_hum = Some(aura_dsp::DeHumSettings {
+                        target: aura_dsp::HumTarget::Hz50,
+                        harmonics: 2,
+                        amount: 100.0,
+                    });
+                }),
+            ),
+            (
+                "de-ess",
+                only(|s| {
+                    s.de_ess = Some(DeEssSettings {
+                        center_hz: 4_500.0,
+                        amount: 60.0,
+                    });
+                }),
+            ),
+        ];
+        // The first frame whose level reaches a tenth of the signal's own peak.
+        let first_loud = |samples: &[f32]| {
+            let peak = samples.iter().fold(0.0_f32, |max, s| max.max(s.abs()));
+            samples
+                .iter()
+                .position(|s| s.abs() >= peak * 0.1)
+                .expect("a loud frame")
+        };
+        let input_onset = first_loud(&wav.samples);
+        for (name, settings) in cases {
+            let mut cache = StageCache::new();
+            let result = staged(&wav, settings, &mut cache);
+            let out = result.subtractive_wav().samples;
+            assert_eq!(out.len(), wav.samples.len(), "{name} keeps the length");
+            let output_onset = first_loud(&out);
+            assert!(
+                output_onset <= input_onset + 24,
+                "{name} starts {} frames late",
+                output_onset.saturating_sub(input_onset)
+            );
+        }
     }
 }

@@ -13,19 +13,57 @@ use std::sync::Arc;
 use aura_audio::{Output, Player};
 use aura_io::Wav;
 
-/// Which half of the audition buffer is monitored (CLN-15).
+/// Which segment of the audition buffer is monitored (CLN-15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CleanupSide {
     Original,
     Cleaned,
+    /// What the removing passes took out: `original − subtractive` (CLN-15).
+    Removed,
 }
 
-/// The `start..end` frames of `side` in an audition buffer made of two `segment_frames` halves,
-/// Original first (CLN-08).
+impl CleanupSide {
+    /// The monitor's segments, in the order the dock shows them.
+    pub(crate) const ALL: [Self; 3] = [Self::Original, Self::Cleaned, Self::Removed];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Cleaned => "Cleaned",
+            Self::Removed => "Removed",
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Original => 0,
+            Self::Cleaned => 1,
+            Self::Removed => 2,
+        }
+    }
+}
+
+/// The `start..end` frames of `side` in an audition buffer made of three `segment_frames`
+/// segments: Original, Cleaned, then Removed (CLN-08, CLN-15).
 pub(crate) fn side_range(side: CleanupSide, segment_frames: usize) -> (usize, usize) {
-    match side {
-        CleanupSide::Original => (0, segment_frames),
-        CleanupSide::Cleaned => (segment_frames, segment_frames * 2),
+    let start = side.index() * segment_frames;
+    (start, start + segment_frames)
+}
+
+/// How many segments an audition buffer holds.
+pub(crate) const SEGMENTS: usize = CleanupSide::ALL.len();
+
+/// The side `\` (Peek) moves the monitor to, and the side it returns to (CLN-16). A tap flips to
+/// Original and a second tap goes back to the side that was playing. Peeking from Original has
+/// nothing to flip to, so it is a no-op there. Pure so the flip is testable without Rune.
+pub(crate) fn peek_toggle(
+    current: CleanupSide,
+    remembered: Option<CleanupSide>,
+) -> (CleanupSide, Option<CleanupSide>) {
+    match remembered {
+        Some(previous) => (previous, None),
+        None if current == CleanupSide::Original => (current, None),
+        None => (CleanupSide::Original, Some(current)),
     }
 }
 
@@ -553,9 +591,44 @@ mod tests {
     }
 
     #[test]
-    fn side_ranges_are_the_two_halves() {
+    fn side_ranges_are_the_three_segments() {
         assert_eq!(side_range(CleanupSide::Original, 100), (0, 100));
         assert_eq!(side_range(CleanupSide::Cleaned, 100), (100, 200));
+        assert_eq!(side_range(CleanupSide::Removed, 100), (200, 300));
+        assert_eq!(SEGMENTS, 3);
+        for (index, side) in CleanupSide::ALL.into_iter().enumerate() {
+            assert_eq!(side.index(), index);
+        }
+    }
+
+    #[test]
+    fn every_side_switch_keeps_the_offset_with_three_segments() {
+        // S5 with a third segment: from any side to any other, the offset into the sample holds.
+        for from in CleanupSide::ALL {
+            for to in CleanupSide::ALL {
+                for offset in [0, 1, 57, 99] {
+                    let (start, _) = side_range(from, 100);
+                    let there = retarget_position(start + offset, from, to, 100);
+                    let (to_start, to_end) = side_range(to, 100);
+                    assert_eq!(there, to_start + offset, "{from:?} -> {to:?}");
+                    assert!(there < to_end);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn peek_toggle_flips_to_original_and_back() {
+        use CleanupSide::{Cleaned, Original, Removed};
+        assert_eq!(peek_toggle(Cleaned, None), (Original, Some(Cleaned)));
+        assert_eq!(peek_toggle(Original, Some(Cleaned)), (Cleaned, None));
+        assert_eq!(peek_toggle(Removed, None), (Original, Some(Removed)));
+        assert_eq!(peek_toggle(Original, Some(Removed)), (Removed, None));
+        assert_eq!(
+            peek_toggle(Original, None),
+            (Original, None),
+            "nothing to flip to"
+        );
     }
 
     #[test]
