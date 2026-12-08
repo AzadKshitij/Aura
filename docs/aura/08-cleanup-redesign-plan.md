@@ -67,7 +67,7 @@ The redesign is a success only if **every** row below passes on the reference ma
 
 | ID | Criterion | Pass threshold |
 | :--- | :--- | :--- |
-| C1 | Open Cleanup → hear the suggested cleaned result | ≤ 1 input (button or `C`); audio starts by itself after the scan (open question Q1) |
+| C1 | Open Cleanup → hear the suggested cleaned result | ≤ 1 input (button or `C`); audio starts by itself after the scan (Q1, decided: autoplay) |
 | C2 | Open Cleanup → apply the suggestion | ≤ 2 inputs (`C`, `↵`), against 4+ today |
 | C3 | Hear the effect of any single change | 0 extra inputs (loop is live); today 1 per change |
 | C4 | Compare Original and Cleaned | 1 input (`1`/`2`, or one `\` press); today 2 |
@@ -119,7 +119,7 @@ The redesign is a success only if **every** row below passes on the reference ma
 ### 3.1 Proposed decisions — to be added to `05-decisions.md`
 
 - **D-28 · The Cleanup UI is a non-modal dock, not a modal sheet.** Supersedes CLN-01 (360 px sheet, scrim, focus trap) for cleanup only. The timeline stays interactive; `Esc` closes the dock and reverts the draft; `↵` applies. Cost: the transport and timeline share keys with the dock, so shortcuts need the conflict audit in Slice 12.
-- **D-29 · Audition is a live loop that follows the draft.** Supersedes the manual Preview button in CLN-08. The loop restarts from the start of the sample on a settings change and keeps its position on a side switch. Old audio keeps playing until the new buffer is ready.
+- **D-29 · Audition is a live loop that follows the draft.** Supersedes the manual Preview button in CLN-08. The loop restarts from the start of the sample on a settings change and keeps its position on a side switch. Old audio keeps playing until the new buffer is ready. The loop starts by itself when the scan finishes (owner decision, 2026-12-08); `Space` stops it.
 - **D-30 · Auto-detect is a local, deterministic analysis, not a model.** No network, no ML, bounded cost (D3), reproducible (D4). The scan only proposes; the user can always override in Fine-tune.
 - **D-31 · Cleanup layout follows a two-axis tier contract** (section 4). Amends GLB-05's width rule; it does not change the 1024 × 640 minimum.
 
@@ -442,7 +442,7 @@ Cost bound (D3): analyse the first 2 s (hum, as `hum_probe` does) plus up to 12 
 ### 8.3 UI
 
 - Opening the dock starts the scan on a worker (cancel on close). While it runs the dock shows `Scanning on this device…`; the loop does not start yet.
-- When it completes, the dock shows `Found N things` with one row per finding (severity bar at wide+tall, chip in compact), each with its pass toggle; and sets the draft to `suggest(...)`. The loop starts playing Cleaned by itself (open question Q1).
+- When it completes, the dock shows `Found N things` with one row per finding (severity bar at wide+tall, chip in compact), each with its pass toggle; and sets the draft to `suggest(...)`. The loop starts playing Cleaned by itself (Q1, decided).
 - `Start from` menu: `Suggested` (first and default when a scan exists), the voice presets from Slice 9, `Nothing`. Chips in wide tiers, a menu at width ≤ 1180 (section 4.3).
 - Clean take: `Nothing to fix` and the loop stays on Original; Tone and Loudness remain optional (Fine-tune).
 - Scan off or failed: Start from falls back to presets; the dock says so and never blocks.
@@ -532,7 +532,7 @@ Slices 13 and 14 touch different files (13: staged subtraction and monitor; 14: 
 | Denoiser latency makes Removed misaligned | Medium | Alignment test; compensate in `cleanup_wav_staged` |
 | Stage cache serves stale audio after a backend download or take change | Medium | Backend token and `ready` in the noise key; `clear()` on take change; A3 test |
 | Detection thresholds wrong on real voices | High | Synthetic corpus plus five-recording manual check; `Suggested` is a starting point and Fine-tune always overrides; thresholds frozen in tests once tuned |
-| Autoplay on open surprises the user | Medium | Q1; one setting-free rule: loop starts only after a user opened Cleanup, and `Space` stops it |
+| Autoplay on open surprises the user | Medium | Decided yes (Q1); the loop starts only after the user opened Cleanup, `Space` stops it, and the dock shows a clear `Playing cleaned` state. Revisit if testers report surprise |
 | New keys collide with Slice 6–7 shortcuts | Medium | Conflict audit in Slice 12; dock-scoped bindings win only while the dock has focus |
 | `edit.rs` (9,500+ lines) grows further | Certain without action | All new code in `cleanup_dock.rs`; `edit.rs` only mounts it |
 | Compact strip too dense at 1024 × 640 | Medium | Section 4.5 rules; capture at the minimum size in every slice, not only in Slice 16 |
@@ -548,7 +548,7 @@ Stereo or per-channel cleanup (D-10), new DSP stages, a trained detection model,
 
 ## 14. Open questions (defaults apply unless the owner says otherwise)
 
-- **Q1 — Autoplay.** Should the cleaned loop start by itself when the scan finishes? Default: yes, because it is what makes C1 one input. If no, C1 becomes two inputs (`C`, `Space`).
+- **Q1 — Autoplay. Decided: yes (product owner, 2026-12-08).** The cleaned loop starts by itself when the scan finishes, which is what makes C1 one input. `Space` stops it; it never starts before the user opened Cleanup. Record this in D-29 when that decision is added to `05`.
 - **Q2 — Fix all vs Apply.** Default: one button, labelled `Fix all` when a suggestion is loaded and `Apply` / `Add cleanup pass` otherwise, same `↵` key and the same code path as today's Apply.
 - **Q3 — Where the scan range comes from.** Default: spread over the whole take. If the user has a selection, should the scan use only the selection? Default: no; the sample window is separate from the selection.
 - **Q4 — Shortcut `C`.** Default: `C` opens the dock when the transport has focus, subject to the conflict audit.
