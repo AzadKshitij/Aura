@@ -600,9 +600,17 @@ The lane is at least 220 pt tall and, with Fine-tune open at 1024, 616 pt wide (
 | R6 | gap | display scaling at 125% and 150% needs a real display |
 | Regressions | pass | `cargo test --workspace` green, fmt and clippy clean. Idle CPU of the debug build on the Edit screen is about 100% of one core with the dock closed (99.8–100%), with the dock open and the loop stopped (99.8%) and after closing it (99.4%); the build of the commit before Slice 11 measures the same (99.8–100%), so the redesign adds nothing. See the finding below. |
 
-**Finding, not caused by this redesign:** the debug build of `aura-app` keeps one core at about 100% while idle on the Edit screen, and the pre-redesign build does the same. It was measured on debug builds only (`Process.TotalProcessorTime` over 10 s, `idle.ps1`); whether a release build does it too, and what keeps the frame loop busy, is not yet known. It is worth its own investigation before release.
+**Finding, not caused by this redesign:** `aura-app` keeps one core at about 100% while idle on the Edit screen, and the pre-redesign build does the same. Investigated afterwards (`Process.TotalProcessorTime` over 5 s windows, a suspended-thread stack sampler through `dbghelp`):
 
-**Named gaps accepted for now:** the five-recording detection check (D1–D5 on real audio), S3 with the external backend, the S5 stopwatch, R6 on a real display, the idle-CPU finding above (cause and release behaviour), the full dock and drawer for wide and tall windows (`§ 6.8`), and the GLM-5.3 review pass of the whole diff (the AGENTS.md rule names OpenCode Go models, which this session cannot dispatch to; run it before release).
+- It is **not Aura's or Rune's frame loop.** Exactly one thread burns the core. Its stack is `RtlUserThreadStart → BaseThreadInitThunk → AmdExtD3DCreateInterface+0x30ce → GetSettingsBlobsAll+… → RtlRunOnceExecuteOnce → RtlDelayExecution → NtWaitForSingleObject`: a worker thread started by the AMD user-mode graphics driver (Radeon Graphics, driver 32.0.22050.4002), sitting in a sleep loop. No Aura or Rune frame is on it. Rune's own idle warnings and stderr stay quiet.
+- It is **release too**, not a debug artefact: the release build is 99.4–100% on the Edit screen. The Record screen idles at about 0–1% in both builds (an earlier note here said Record burned too; re-measured, it does not).
+- It is **backend-independent** (`WGPU_BACKEND=dx12` and `=vulkan` both 99–100%) and **does not need frames**: a minimised window and a one-second take burn the same.
+- It **goes away on the software adapter**: `WGPU_ADAPTER_NAME="Microsoft Basic Render" WGPU_BACKEND=dx12` idles at 0% with the Edit screen open and a take loaded (window alive, responding). So the trigger is something Edit asks of the GPU driver, and the spin is inside the driver.
+- Not found: which Edit-screen GPU resource wakes the driver thread. The Record screen uses the same device and does not. Next bisect: open Edit with parts of the view removed (waveform lane, shadows, dock) until the thread settles, and try a newer or older Radeon driver, or another GPU, to see if it is this driver alone.
+
+Aura cannot fix a driver thread, but it can avoid what provokes it once that is known. Until then, treat it as a known issue on this machine.
+
+**Named gaps accepted for now:** the five-recording detection check (D1–D5 on real audio), S3 with the external backend, the S5 stopwatch, R6 on a real display, the idle-CPU finding above (an AMD driver thread; the Edit-screen trigger is still unfound), the full dock and drawer for wide and tall windows (`§ 6.8`), and the GLM-5.3 review pass of the whole diff (the AGENTS.md rule names OpenCode Go models, which this session cannot dispatch to; run it before release).
 
 ---
 
