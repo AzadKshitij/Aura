@@ -53,6 +53,7 @@ const APP_SCENES: &[Scene] = &[
     ("selection", app::State::scene_selection),
     ("trim", app::State::scene_trim),
     ("cleanup", app::State::scene_cleanup),
+    ("cleanup-fine", app::State::scene_cleanup_fine),
     ("export", app::State::scene_export),
     ("shortcuts", app::State::scene_shortcuts),
     ("menu", app::State::scene_menu),

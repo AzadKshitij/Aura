@@ -47,7 +47,10 @@ use rune::{
 use rune_kit::{ScrollBar, ScrollBarStyle};
 
 use crate::autosave::{self, Autosave, SaveState};
-use crate::cleanup_dock::{CleanupSide, LiveAudition};
+use crate::cleanup_dock::{
+    CleanupSide, DockTier, LiveAudition, StrengthReadout, apply_strength, strength_knob,
+    strength_readout,
+};
 use crate::components::{
     ChipTone, SliderSpec, button_icon, button_primary, button_primary_toolbar, button_quiet,
     button_secondary, button_toolbar, button_with_icon, chip, input_field, menu_row, popover,
@@ -101,12 +104,12 @@ pub const GAIN_MAX_DB: f32 = 12.0;
 pub const GAIN_STEP_DB: f32 = 0.5;
 /// Normalize's default peak target, -1.0 dBFS (EDT-14).
 const NORMALIZE_TARGET_DB: f32 = -1.0;
-/// The Cleanup sheet's width (CLN-01, design contract § Components).
-pub const CLEANUP_SHEET_WIDTH: f32 = 440.0;
-/// The sheet's inner width: its width less the 24 pt padding on each side.
-const CLEANUP_INNER_WIDTH: f32 = CLEANUP_SHEET_WIDTH - 2.0 * space::LG;
-/// How tall the before/after waveform preview is.
-const CLEANUP_PREVIEW_HEIGHT: f32 = 132.0;
+/// The docked Fine-tune sheet's width (CLN-21, D-28).
+pub const CLEANUP_FINE_WIDTH: f32 = 360.0;
+/// The Cleanup dock's height: the compact strip of the small-screen contract (CLN-20, D-31).
+/// The 264 pt full dock arrives with the Found list in Slice 14, so every tier uses the strip
+/// until then.
+pub const CLEANUP_DOCK_HEIGHT: f32 = 152.0;
 /// The sampled preview's length, in seconds (CLN-08). A selection shorter than this is used whole.
 pub const CLEANUP_SAMPLE_SECS: f64 = 7.0;
 /// How long the sheet waits after the last control change before rendering the sample (CLN-08).
@@ -337,6 +340,11 @@ pub struct State {
     cleanup_draft: CleanupDraft,
     /// The one expanded pass row, if any (CLN-03).
     cleanup_expanded: Option<CleanupPass>,
+    /// Whether the docked Fine-tune sheet is open (CLN-21). Layout state only: it survives a
+    /// resize and is cleared with the dock.
+    cleanup_fine_open: bool,
+    /// Whether the preset menu is open (the narrow form of the preset control, CLN-18).
+    cleanup_preset_menu: bool,
     /// The denoiser backend chosen for this run (D-19, D-20); mirrors
     /// [`aura_ai::selection`].
     cleanup_backend: BackendSelection,
@@ -1505,6 +1513,8 @@ impl State {
             cleanup_error: None,
             cleanup_draft: CleanupDraft::default(),
             cleanup_expanded: Some(CleanupPass::Noise),
+            cleanup_fine_open: false,
+            cleanup_preset_menu: false,
             cleanup_backend: aura_ai::selection(),
             model_menu_open: false,
             model_download: None,
@@ -3151,6 +3161,8 @@ impl State {
             self.cleanup_draft.loudness_target = target;
         }
         self.cleanup_expanded = Some(CleanupPass::Noise);
+        self.cleanup_fine_open = false;
+        self.cleanup_preset_menu = false;
         self.model_menu_open = false;
         self.cleanup_preview.borrow_mut().take();
         self.cleanup_window = self.cleanup_sample_window();
@@ -3165,12 +3177,33 @@ impl State {
     pub fn close_cleanup(&mut self) {
         self.cancel_cleanup_job();
         self.cleanup_open = false;
+        self.cleanup_fine_open = false;
+        self.cleanup_preset_menu = false;
         self.model_menu_open = false;
         self.cleanup_applying = false;
         self.cleanup_error = None;
         self.cleanup_preview_due = None;
         self.cleanup_preview_error = None;
         self.stop_cleanup_audition();
+    }
+
+    /// `Esc` in the dock (GLB-01): the innermost layer goes first. The preset menu, then the
+    /// model menu, then the Fine-tune sheet, then the dock itself, which reverts the draft.
+    fn dismiss_cleanup_layer(&mut self) {
+        if self.cleanup_preset_menu {
+            self.cleanup_preset_menu = false;
+        } else if self.model_menu_open {
+            self.model_menu_open = false;
+        } else if self.cleanup_fine_open {
+            self.cleanup_fine_open = false;
+        } else {
+            self.close_cleanup();
+        }
+    }
+
+    /// Move the Strength macro (CLN-14): every repair follower moves with it.
+    fn set_cleanup_strength(&mut self, strength: f32) {
+        apply_strength(&mut self.cleanup_draft, strength);
     }
 
     /// Toggle one pass, keeping its parameters for the next toggle-on (CLN-03).
@@ -3397,6 +3430,18 @@ impl State {
         self.cleanup_expanded = Some(CleanupPass::Noise);
         self.cleanup_divider = 0.44;
         // The snapshot wants the real before/after, so wait for the preview worker (D-18).
+        self.settle_render();
+    }
+
+    /// A `--scene cleanup-fine` hook: the dock with the docked Fine-tune sheet open and the
+    /// Strength macro at 60% (CLN-14, CLN-21).
+    pub fn scene_cleanup_fine(&mut self) {
+        if !self.has_take() {
+            return;
+        }
+        self.scene_cleanup();
+        self.set_cleanup_strength(0.6);
+        self.cleanup_fine_open = true;
         self.settle_render();
     }
 
@@ -4499,11 +4544,26 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.text_focused() {
         return false;
     }
-    // The Cleanup sheet is modal (CLN-01): Esc closes it first and the canvas shortcuts stay
-    // off while it is up (GLB-01).
+    // The Cleanup dock is non-modal (D-28), but its keys win while it is up and every other
+    // shortcut stays off, so no edit key can change the take under a pending draft (GLB-01).
     if state.cleanup_open {
-        if matches!(event.key, Key::Escape) && bare {
-            state.close_cleanup();
+        if bare && !tx.key_repeat() {
+            match &event.key {
+                Key::Escape => state.dismiss_cleanup_layer(),
+                Key::Enter => {
+                    if !state.cleanup_applying && state.cleanup_can_apply() {
+                        state.request_cleanup_apply(tx);
+                    }
+                }
+                Key::Text(typed) if typed == " " => state.toggle_cleanup_preview(tx),
+                Key::Text(typed) if typed == "1" => {
+                    state.set_cleanup_preview_side(CleanupSide::Original);
+                }
+                Key::Text(typed) if typed == "2" => {
+                    state.set_cleanup_preview_side(CleanupSide::Cleaned);
+                }
+                _ => {}
+            }
         }
         return true;
     }
@@ -4797,10 +4857,11 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
             .child(toast_notice::<S>(&theme, &toast.message)),
         );
     }
-    if state.cleanup_open {
+    // The dock itself is part of the screen body (D-28); only its preset menu floats above.
+    if state.cleanup_open && state.cleanup_preset_menu {
         root = root
-            .child(cleanup_scrim())
-            .child(cleanup_sheet::<S>(state, &theme));
+            .child(cleanup_preset_scrim::<S>(&theme))
+            .child(cleanup_preset_popover::<S>(state, &theme));
     }
     if state.export_open {
         root = root
@@ -4994,6 +5055,16 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
     }
 
     lane = lane.child(wave);
+
+    // The dock's sample region and its divider sit on the take (CLN-09, D-28).
+    if state.cleanup_open {
+        if let Some(band) = cleanup_sample_band(state, t, view, width, height) {
+            lane = lane.child(band);
+        }
+        if let Some(divider) = cleanup_lane_divider::<S>(state, t, view, width, height) {
+            lane = lane.child(divider);
+        }
+    }
 
     // Truncate Silence dashed preview bands while its controls are open.
     if state.silence_menu && state.truncate_expanded && !state.silence_preview_ranges.is_empty() {
@@ -5218,12 +5289,12 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
         false
     });
 
-    let mut body =
-        col()
-            .w_full()
-            .grow(1.0)
-            .fill(t.canvas)
-            .child(toolbar::<S>(state, t, cx.window_size().0));
+    let mut body = col().w_full().grow(1.0).fill(t.canvas).child({
+        // The toolbar's edits would change the take under a pending draft, so it rests
+        // while the dock is up; the timeline below stays live (D-28).
+        let bar = toolbar::<S>(state, t, cx.window_size().0);
+        if state.cleanup_open { bar.inert() } else { bar }
+    });
     if let Some(label) = state.processing_label() {
         // D-18: the render runs on a worker; the screen says so and keeps painting.
         body = body
@@ -5260,7 +5331,26 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
     if state.zoom_percent > 100.0 + 1e-9 && state.duration_secs > 0.0 {
         timeline = timeline.child(minimap_strip::<S>(state, t, peaks, width).mb(space::SM));
     }
-    body.child(timeline.child(ruler_row).child(lane))
+    let timeline = timeline.child(ruler_row).child(lane);
+    if !state.cleanup_open {
+        return body.child(timeline).child(transport_bar::<S>(state, t));
+    }
+
+    // The Cleanup dock (D-28): the timeline keeps the remaining height and stays live; the
+    // docked Fine-tune sheet sits beside it, never over it, and the dock spans the full width
+    // under both. The layout is a pure function of the window size, so a resize loses nothing.
+    let (window_w, window_h) = cx.window_size();
+    let tier = DockTier::from_window(window_w, window_h);
+    let mut stage = row()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(timeline.min_w(0.0));
+    if state.cleanup_fine_open {
+        stage = stage.child(cleanup_fine_sheet::<S>(state, t));
+    }
+    body.child(stage)
+        .child(cleanup_dock::<S>(state, t, tier))
         .child(transport_bar::<S>(state, t))
 }
 
@@ -6380,11 +6470,65 @@ fn menu_scrim<S: Host>(t: &Theme) -> El {
         })
 }
 
-/// The 8% dim over the canvas while the Cleanup sheet is open (CLN-01). Black dims in both
-/// themes; the ink token would brighten the dark canvas instead.
-fn cleanup_scrim() -> El {
-    el().pin(Some(0.0), Some(56.0), Some(0.0), Some(TRANSPORT_HEIGHT))
-        .fill(Color::BLACK.alpha(0.08))
+/// A transparent cover that closes the dock's preset menu on a click anywhere else.
+fn cleanup_preset_scrim<S: Host>(t: &Theme) -> El {
+    el().absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(t.canvas.alpha(0.0))
+        .on_background_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.cleanup_preset_menu = false;
+            }
+        })
+}
+
+/// The preset menu (the narrow form of the preset control): one row per preset, the active one
+/// ticked, opening upward from the dock.
+fn cleanup_preset_popover<S: Host>(state: &State, t: &Theme) -> El {
+    let active = state.active_cleanup_preset();
+    let mut list = col().w(200.0).gap(2.0);
+    for (index, preset) in CleanupPreset::ALL.iter().copied().enumerate() {
+        let on = active == Some(index);
+        list = list.child(
+            row()
+                .key(format!("cleanup-preset-{index}"))
+                .h(32.0)
+                .w_full()
+                .px(space::SM)
+                .gap(space::SM)
+                .center_y()
+                .radius(radius::SM)
+                .fill(t.surface.alpha(0.0))
+                .role("button")
+                .label(preset.label())
+                .child(
+                    text(preset.label())
+                        .nowrap()
+                        .grow(1.0)
+                        .font(t.ui(14.0, 500.0))
+                        .color(t.text),
+                )
+                .child(if on {
+                    icon(Glyph::Check, t.text)
+                } else {
+                    el().size(16.0, 16.0)
+                })
+                .hover_fill(t.surface_subtle)
+                .hover_motion(MOTION, MOTION)
+                .focusable(true)
+                .focus_ring(2.0, 2.0, t.text)
+                .on_press(move |s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.cleanup_preset_menu = false;
+                        state.apply_cleanup_preset(preset);
+                    }
+                }),
+        );
+    }
+    popover(t, list)
+        .w(216.0)
+        .anchored("cleanup-preset-trigger", Side::Top, Align::Start, 6.0)
 }
 
 /// The 20% dim over the canvas while the Export sheet is open (EXP-02). Like the Cleanup scrim
@@ -7216,25 +7360,60 @@ fn export_action_button<S: Host>(state: &State, t: &Theme, label: &str) -> El {
     button
 }
 
-/// The Cleanup sheet: 360 pt, right-hand, 16 pt radius and the ambient shadow (CLN-01,
-/// design contract § Components). Its custom header carries the close control the design
-/// delta asks for; everything else uses the shared controls.
-fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
+/// The one-line status under the dock's controls (CLN-08, CLN-12): an error first, then what the
+/// sample is doing. The `bool` is whether it is an error.
+fn cleanup_dock_status(state: &State) -> (String, bool) {
+    if let Some(message) = &state.cleanup_error {
+        return (message.clone(), true);
+    }
+    if let Some(message) = &state.cleanup_preview_error {
+        return (message.clone(), true);
+    }
+    if state.cleanup_draft.to_settings().is_empty() {
+        return ("Turn on a pass to preview it".to_owned(), false);
+    }
+    if state.preview_failed_for_current() {
+        return ("Preview failed".to_owned(), true);
+    }
+    if !state.cleanup_preview_ready() && state.preview_is_processing() {
+        return ("Preparing preview…".to_owned(), false);
+    }
+    match state.cleanup_window_secs() {
+        Some((start, end)) => (
+            format!(
+                "Sample {} – {} · {} s",
+                format_timecode(start),
+                format_timecode(end),
+                format_duration(end - start, 1)
+            ),
+            false,
+        ),
+        None => ("No sample".to_owned(), false),
+    }
+}
+
+/// The Cleanup dock (CLN-14, CLN-20, D-28): a non-modal strip under the timeline, so the lane
+/// above stays live. Row 1 is the title and `Close`; row 2 is the monitor, `Listen`, Strength and
+/// the preset control; row 3 is `Fine-tune`, the sample status, `Remove` and Apply. `Close` and
+/// Apply never move between tiers.
+fn cleanup_dock<S: Host>(state: &State, t: &Theme, tier: DockTier) -> El {
+    let compact = tier.compact_dock(state.cleanup_fine_open);
     let passes = state.cleanup_pass_count();
     let applied = passes > 0;
+
     let mut title_row = row()
         .w_full()
+        .h(32.0)
         .items_center()
         .gap(space::SM)
         .child(
             text("Cleanup")
                 .nowrap()
-                .font(t.ui(22.0, 600.0))
+                .font(t.ui(16.0, 600.0))
                 .color(t.text),
         )
-        .child(el().grow(1.0));
+        .child(chip(t, ChipTone::Ready, "On device", true));
     if applied {
-        // The Applied chip lives beside the title.
         let label = if passes == 1 {
             "Applied".to_owned()
         } else {
@@ -7242,45 +7421,305 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
         };
         title_row = title_row.child(chip(t, ChipTone::Ready, &label, true));
     }
-    title_row = title_row.child(
-        button_icon(t, Glyph::Close, "Close cleanup", None, false).on_press(|s: &mut S| {
+    title_row = title_row.child(el().grow(1.0)).child(
+        button_icon(t, Glyph::Close, "Close cleanup", Some("Esc"), false).on_press(|s: &mut S| {
             if let Some(state) = s.edit_state_mut() {
                 state.close_cleanup();
             }
         }),
     );
 
-    let header = col().w_full().gap(space::SM).child(title_row);
+    // Monitor: which half the loop plays (CLN-15). `1` and `2` flip it from the keyboard.
+    let side = state.cleanup_preview_side;
+    let monitor = segmented::<S>(
+        t,
+        &["Original", "Cleaned"],
+        if side == CleanupSide::Cleaned { 1 } else { 0 },
+        "Monitor",
+        false,
+        |s, index| {
+            if let Some(state) = s.edit_state_mut() {
+                state.set_cleanup_preview_side(if index == 0 {
+                    CleanupSide::Original
+                } else {
+                    CleanupSide::Cleaned
+                });
+            }
+        },
+    )
+    .w(200.0)
+    .key("cleanup-monitor");
 
-    // Slice 9: one-click voice presets fill the whole draft. The preset whose values the draft
-    // still matches is highlighted; any hand edit to a row clears the highlight.
-    let preset_labels: Vec<&str> = CleanupPreset::ALL
-        .iter()
-        .map(|preset| preset.label())
-        .collect();
-    let presets = col()
-        .w_full()
-        .gap(space::XS)
-        .child(control_label(t, "Preset"))
-        .child(
-            segmented_compact::<S>(
-                t,
-                &preset_labels,
-                state.active_cleanup_preset().unwrap_or(usize::MAX),
-                "Cleanup preset",
-                false,
-                |s: &mut S, index| {
-                    if let Some(state) = s.edit_state_mut()
-                        && let Some(preset) = CleanupPreset::ALL.get(index).copied()
-                    {
-                        state.apply_cleanup_preset(preset);
-                    }
-                },
+    // While the loop plays, the button stays live even as a change re-renders the sample, so it
+    // never flickers disabled under the user's hand (CLN-13).
+    let ready = state.cleanup_preview_ready();
+    let playing = state.cleanup_audition_is_playing();
+    let usable = ready || playing;
+    let mut listen = button_with_icon(
+        t,
+        if playing { Glyph::Stop } else { Glyph::Play },
+        if playing { "Stop" } else { "Listen" },
+        !usable,
+    )
+    .key("cleanup-preview-play")
+    .help(if !usable {
+        "Turn on a pass and wait for the sample"
+    } else if playing {
+        "Stop the looping sample (Space)"
+    } else {
+        "Loop the sample; every change is heard live (Space)"
+    });
+    if usable {
+        listen = listen.on_press_tx(|s: &mut S, tx: &mut Tx| {
+            if let Some(state) = s.edit_state_mut() {
+                state.toggle_cleanup_preview(tx);
+            }
+        });
+    }
+
+    // Strength: one macro over the repair passes (CLN-14).
+    let readout = strength_readout(&state.cleanup_draft);
+    let display = match readout {
+        StrengthReadout::Off => "Off".to_owned(),
+        StrengthReadout::At(strength) => format!("{:.0}%", strength * 100.0),
+        StrengthReadout::Custom => "Custom".to_owned(),
+    };
+    let strength = row()
+        .gap(space::SM)
+        .items_center()
+        .key("cleanup-strength")
+        .child(control_label(t, "Strength"))
+        .child(slider(
+            t,
+            (strength_knob(&state.cleanup_draft) * 100.0).round(),
+            SliderSpec {
+                min: 0.0,
+                max: 100.0,
+                step: 1.0,
+                display: &display,
+                label: "Cleanup strength",
+                disabled: false,
+            },
+            |s: &mut S, value| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.set_cleanup_strength(value.round() / 100.0);
+                }
+            },
+        ));
+
+    // Presets: a chip row when wide, a menu when not (CLN-18).
+    let active_preset = state.active_cleanup_preset();
+    let presets = if tier.start_from_is_menu() {
+        let label = active_preset
+            .and_then(|index| CleanupPreset::ALL.get(index))
+            .map_or("Preset", |preset| preset.label());
+        row()
+            .key("cleanup-preset-trigger")
+            .w(150.0)
+            .h(40.0)
+            .px(space::SM + 4.0)
+            .gap(space::SM)
+            .items_center()
+            .radius(radius::MD)
+            .fill(t.surface_subtle)
+            .role("button")
+            .label(format!("Preset: {label}"))
+            .child(
+                text(label)
+                    .nowrap()
+                    .grow(1.0)
+                    .font(t.ui(14.0, 500.0))
+                    .color(t.text),
             )
-            .w_full()
-            .key("cleanup-presets"),
+            .child(
+                icon(Glyph::ChevronDown, t.text_muted).rotate(if state.cleanup_preset_menu {
+                    std::f32::consts::PI
+                } else {
+                    0.0
+                }),
+            )
+            .hover_motion(MOTION, MOTION)
+            .focusable(true)
+            .focus_ring(2.0, 2.0, t.text)
+            .on_press(|s: &mut S| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.cleanup_preset_menu = !state.cleanup_preset_menu;
+                }
+            })
+    } else {
+        let labels: Vec<&str> = CleanupPreset::ALL
+            .iter()
+            .map(|preset| preset.label())
+            .collect();
+        segmented_compact::<S>(
+            t,
+            &labels,
+            active_preset.unwrap_or(usize::MAX),
+            "Cleanup preset",
+            false,
+            |s: &mut S, index| {
+                if let Some(state) = s.edit_state_mut()
+                    && let Some(preset) = CleanupPreset::ALL.get(index).copied()
+                {
+                    state.apply_cleanup_preset(preset);
+                }
+            },
+        )
+        .w(340.0)
+        .key("cleanup-presets")
+    };
+
+    let controls = row()
+        .w_full()
+        .h(40.0)
+        .items_center()
+        .gap(space::MD)
+        .child(monitor)
+        .child(listen)
+        .child(strength)
+        .child(el().grow(1.0))
+        .child(presets);
+
+    // Fine-tune toggle, the status line and the commit actions.
+    let fine_open = state.cleanup_fine_open;
+    let fine_label = match (fine_open, compact) {
+        (false, false) => "Fine-tune",
+        (false, true) => "Tune",
+        (true, _) => "Hide",
+    };
+    let fine = button_with_icon(t, Glyph::ChevronDown, fine_label, false)
+        .key("cleanup-fine-toggle")
+        .help("Per-pass controls: high-pass, noise, hum, de-ess, tone, leveler, loudness")
+        .on_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.cleanup_fine_open = !state.cleanup_fine_open;
+            }
+        });
+
+    let (status, is_error) = cleanup_dock_status(state);
+    let mut actions = row()
+        .w_full()
+        .h(40.0)
+        .items_center()
+        .gap(space::SM)
+        .child(fine)
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .role(if is_error { "alert" } else { "status" })
+                .label(&status)
+                .child(
+                    text(status)
+                        .nowrap()
+                        .font(t.mono(12.0, 500.0))
+                        .color(if is_error { t.error } else { t.text_muted }),
+                ),
         );
 
+    if applied && !state.cleanup_applying {
+        let remove_label = if passes > 1 { "Remove last" } else { "Remove" };
+        actions = actions.child(
+            row()
+                .h(40.0)
+                .px(space::SM)
+                .gap(space::XS)
+                .center_y()
+                .radius(radius::MD)
+                .role("button")
+                .label(if passes > 1 {
+                    "Remove last cleanup"
+                } else {
+                    "Remove cleanup"
+                })
+                .help(if passes > 1 {
+                    "Removes the most recent cleanup pass; earlier passes stay"
+                } else {
+                    "Removes the applied cleanup"
+                })
+                .child(icon(Glyph::Delete, t.text_muted))
+                .child(
+                    text(remove_label)
+                        .nowrap()
+                        .font(t.ui(14.0, 500.0))
+                        .color(t.text_muted),
+                )
+                .hover_fill(t.surface_subtle)
+                .hover_motion(MOTION, MOTION)
+                .focusable(true)
+                .focus_ring(2.0, 2.0, t.text)
+                .on_press_tx(|s: &mut S, tx| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.remove_cleanup(tx.clock());
+                        tx.wake_after(Duration::from_secs(6));
+                        tx.wake_after(RENDER_POLL_INTERVAL);
+                    }
+                }),
+        );
+    }
+    if state.cleanup_applying {
+        // CLN-10: Cancel discards the pending change without touching the project.
+        actions = actions
+            .child(
+                button_with_icon(t, Glyph::Close, "Cancel", false).on_press(|s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.cancel_cleanup_apply();
+                    }
+                }),
+            )
+            .child(button_primary(t, "Applying…", true));
+    } else {
+        let enabled = state.cleanup_can_apply();
+        // CLN-12: a failed worker keeps the dock open with `Try again`.
+        let label = if state.cleanup_error.is_some() {
+            "Try again"
+        } else if passes > 0 {
+            "Add cleanup pass"
+        } else {
+            "Apply cleanup"
+        };
+        let mut apply = button_primary(t, label, !enabled)
+            .key("cleanup-apply")
+            .help("Apply to the whole take (Enter)");
+        if enabled {
+            apply = apply.on_press_tx(|s: &mut S, tx| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.request_cleanup_apply(tx);
+                }
+            });
+        }
+        actions = actions.child(apply);
+    }
+
+    let mut dock = col()
+        .key("cleanup-dock")
+        .w_full()
+        .h(CLEANUP_DOCK_HEIGHT)
+        .px(space::LG)
+        .py(space::SM)
+        .gap(space::SM)
+        .fill(t.surface)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
+        .role("region")
+        .label("Cleanup")
+        .child(title_row)
+        .child(controls)
+        .child(actions);
+    if state.cleanup_applying {
+        // CLN-10: an indeterminate progress line while the apply renders on a worker.
+        dock = dock.child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h(2.0)
+                .child(export_progress_bar(t, 0.4)),
+        );
+    }
+    dock
+}
+
+/// The docked Fine-tune sheet (CLN-21, D-28): the seven pass rows, unchanged, in a 360 pt column
+/// beside the lane. It never overlays the lane.
+fn cleanup_fine_sheet<S: Host>(state: &State, t: &Theme) -> El {
     let rows = col()
         .w_full()
         .border_sides([1.0, 0.0, 1.0, 0.0], t.hairline)
@@ -7348,142 +7787,224 @@ fn cleanup_sheet<S: Host>(state: &State, t: &Theme) -> El {
             cleanup_loudness_controls::<S>(t, state),
         ));
 
-    let mut footer = col().w_full().gap(space::SM);
-    // `Remove last` sits in the same row as Cancel and Apply, at the left edge.
-    let remove = applied.then(|| {
-        let remove_label = if passes > 1 { "Remove last" } else { "Remove" };
-        row()
-            .h(40.0)
-            .px(space::SM)
-            .gap(space::XS)
-            .center_y()
-            .radius(radius::MD)
-            .role("button")
-            .label(if passes > 1 {
-                "Remove last cleanup"
-            } else {
-                "Remove cleanup"
-            })
-            .help(if passes > 1 {
-                "Removes the most recent cleanup pass; earlier passes stay"
-            } else {
-                "Removes the applied cleanup"
-            })
-            .child(icon(Glyph::Delete, t.text_muted))
-            .child(
-                text(remove_label)
-                    .nowrap()
-                    .font(t.ui(14.0, 500.0))
-                    .color(t.text_muted),
-            )
-            .hover_fill(t.surface_subtle)
-            .hover_motion(MOTION, MOTION)
-            .focusable(true)
-            .focus_ring(2.0, 2.0, t.text)
-            .on_press_tx(|s: &mut S, tx| {
-                if let Some(state) = s.edit_state_mut() {
-                    state.remove_cleanup(tx.clock());
-                    tx.wake_after(Duration::from_secs(6));
-                    tx.wake_after(RENDER_POLL_INTERVAL);
-                }
-            })
-    });
-    let cancel = if state.cleanup_applying {
-        // CLN-10: Cancel discards the pending change without touching the project.
-        button_with_icon(t, Glyph::Close, "Cancel", false).on_press(|s: &mut S| {
-            if let Some(state) = s.edit_state_mut() {
-                state.cancel_cleanup_apply();
-            }
-        })
-    } else {
-        button_with_icon(t, Glyph::Close, "Cancel", false).on_press(|s: &mut S| {
-            if let Some(state) = s.edit_state_mut() {
-                state.close_cleanup();
-            }
-        })
-    };
-    let apply = if state.cleanup_applying {
-        button_primary(t, "Applying…", true)
-    } else {
-        let enabled = state.cleanup_can_apply();
-        // CLN-12: a failed worker keeps the sheet open with `Try again`.
-        let label = if state.cleanup_error.is_some() {
-            "Try again"
-        } else if passes > 0 {
-            "Add cleanup pass"
-        } else {
-            "Apply cleanup"
-        };
-        let mut button = button_primary(t, label, !enabled);
-        if enabled {
-            button = button.on_press_tx(|s: &mut S, tx| {
-                if let Some(state) = s.edit_state_mut() {
-                    state.request_cleanup_apply(tx);
-                }
-            });
-        }
-        button
-    };
-    if let Some(message) = &state.cleanup_error {
-        footer = footer.child(
-            row()
-                .w_full()
-                .role("alert")
-                .label(message)
-                .child(text(message).wrap().font(t.ui(13.0, 400.0)).color(t.error)),
-        );
-    }
-    let mut actions = row().w_full().gap(space::SM).items_center();
-    if let Some(remove) = remove {
-        actions = actions.child(remove);
-    }
-    footer = footer.child(actions.child(el().grow(1.0)).child(cancel).child(apply));
-
-    let mut sheet = col()
-        .w(CLEANUP_SHEET_WIDTH)
-        .padding(space::LG)
-        .gap(space::MD)
-        .radius(radius::LG)
-        .fill(t.surface)
-        .border(1.0, t.hairline)
-        .box_shadow(Shadow {
-            y: 12.0,
-            blur: 32.0,
-            color: t.shadow,
-            ..Shadow::default()
-        })
-        .role("dialog")
-        .label("Cleanup")
-        .pin(
-            None,
-            Some(56.0 + space::SM),
-            Some(space::MD),
-            Some(TRANSPORT_HEIGHT + space::SM),
+    let header = row()
+        .w_full()
+        .h(32.0)
+        .items_center()
+        .gap(space::SM)
+        .child(
+            text("Fine-tune")
+                .nowrap()
+                .font(t.ui(16.0, 600.0))
+                .color(t.text),
         )
-        // CLN-01: focus is trapped, the canvas is inert, and Esc / a click outside close it.
-        .modal(true, |s: &mut S| {
-            if let Some(state) = s.edit_state_mut() {
-                state.close_cleanup();
-            }
-        })
+        .child(el().grow(1.0))
+        .child(
+            button_icon(t, Glyph::Close, "Hide fine-tune", None, false).on_press(|s: &mut S| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.cleanup_fine_open = false;
+                }
+            }),
+        );
+
+    col()
+        .key("cleanup-fine")
+        .w(CLEANUP_FINE_WIDTH)
+        .h_full()
+        .padding(space::MD)
+        .gap(space::SM)
+        .fill(t.surface)
+        .border_sides([0.0, 0.0, 0.0, 1.0], t.hairline)
+        .role("region")
+        .label("Fine-tune")
         .child(header)
-        .child(presets)
         .child(
             col()
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .gap(space::MD)
                 .scroll(ScrollSpec::default())
-                .child(cleanup_preview_controls::<S>(state, t))
-                .child(cleanup_preview::<S>(state, t))
                 .child(rows),
-        );
-    if state.cleanup_applying {
-        // CLN-10: an indeterminate progress line while the apply renders on a worker.
-        sheet = sheet.child(export_progress_bar(t, 0.4));
+        )
+}
+
+/// The sample region on the lane (CLN-09, D-28): the 7 s that the audition loops, framed on the
+/// whole take. Once a pass is on and the render lands, Original sits left of the divider in the
+/// waveform ink and Cleaned right of it in the signal accent. Purely visual: the divider handle
+/// is [`cleanup_lane_divider`].
+fn cleanup_sample_band(
+    state: &State,
+    t: &Theme,
+    view: View,
+    width: f32,
+    height: f32,
+) -> Option<El> {
+    let (start, end) = state.cleanup_window_secs()?;
+    let x0 = view.time_to_x(start, width);
+    let x1 = view.time_to_x(end, width);
+    let band = x1 - x0;
+    if band < 1.0 || x1 < 0.0 || x0 > width {
+        return None;
     }
-    sheet.child(footer)
+    let sample_view = View {
+        start_secs: 0.0,
+        end_secs: (end - start).max(0.0),
+    };
+    let mut region = el()
+        .absolute(x0, 0.0)
+        .size(band, height)
+        .fill(t.signal.alpha(0.06));
+    let active = !state.cleanup_draft.to_settings().is_empty();
+    if active && let Some((original, cleaned)) = state.cleanup_preview_peaks() {
+        let split = snap_divider(state.cleanup_divider) * band;
+        // The sample's own peaks replace the take's inside the region, so both halves line up
+        // exactly with what the loop plays.
+        region = region
+            .fill(t.surface)
+            .child(
+                el().absolute(0.0, 0.0)
+                    .size(split, height)
+                    .clip_soft(0.0)
+                    .child(
+                        canvas(waveform_shape(
+                            original.as_ref(),
+                            sample_view,
+                            band,
+                            height,
+                            t.waveform,
+                            t.hairline,
+                        ))
+                        .size(band, height),
+                    ),
+            )
+            .child(
+                el().absolute(split, 0.0)
+                    .size((band - split).max(0.0), height)
+                    .clip_soft(0.0)
+                    .child(
+                        canvas(waveform_shape(
+                            cleaned.as_ref(),
+                            sample_view,
+                            band,
+                            height,
+                            t.signal,
+                            t.hairline,
+                        ))
+                        .size(band, height)
+                        .absolute(-split, 0.0),
+                    ),
+            );
+    }
+    region = region
+        .child(el().absolute(0.0, 0.0).size(1.0, height).fill(t.signal))
+        .child(
+            el().absolute((band - 1.0).max(0.0), 0.0)
+                .size(1.0, height)
+                .fill(t.signal),
+        );
+
+    let caption = if active
+        && state.cleanup_preview_peaks().is_none()
+        && state.preview_failed_for_current()
+    {
+        Some(("Preview failed", t.error))
+    } else if active && state.cleanup_preview_peaks().is_none() && state.preview_is_processing() {
+        // CLN-08, D-18: the cleaned side renders on a worker; the lane says so until it lands.
+        Some(("Processing…", t.text_muted))
+    } else {
+        None
+    };
+    if let Some((caption, color)) = caption {
+        region = region.child(
+            row()
+                .absolute(space::SM, height - 26.0)
+                .px(space::XS)
+                .radius(radius::SM)
+                .fill(t.surface.alpha(0.75))
+                .child(
+                    text(caption)
+                        .nowrap()
+                        .font(t.mono(12.0, 500.0))
+                        .color(color),
+                ),
+        );
+    }
+    // Clipped to the lane so a zoomed-in view never paints outside it.
+    Some(
+        el().key("cleanup-sample-band")
+            .absolute(0.0, 0.0)
+            .size(width, height)
+            .clip_soft(0.0)
+            .inert()
+            .child(region),
+    )
+}
+
+/// The draggable before/after divider on the sample region (CLN-09): a 24 pt hit target that
+/// drags, and a double-click that resets it to 50%.
+fn cleanup_lane_divider<S: Host>(
+    state: &State,
+    t: &Theme,
+    view: View,
+    width: f32,
+    height: f32,
+) -> Option<El> {
+    if state.cleanup_draft.to_settings().is_empty() || state.cleanup_preview_peaks().is_none() {
+        return None;
+    }
+    let (start, end) = state.cleanup_window_secs()?;
+    let x0 = view.time_to_x(start, width);
+    let band = view.time_to_x(end, width) - x0;
+    if band < CLEANUP_DIVIDER_HIT {
+        return None;
+    }
+    let divider_x = x0 + snap_divider(state.cleanup_divider) * band;
+    if divider_x < 0.0 || divider_x > width {
+        return None;
+    }
+    let grab_x = (divider_x - CLEANUP_DIVIDER_HIT * 0.5).clamp(0.0, width - CLEANUP_DIVIDER_HIT);
+    Some(
+        el().key("cleanup-divider")
+            .absolute(grab_x, 0.0)
+            .size(CLEANUP_DIVIDER_HIT, height)
+            .fill(t.clear())
+            .cursor(Cursor::ResizeEw)
+            .role("slider")
+            .label("Before and after divider")
+            .help("Drag to compare · double-click to reset")
+            .on_drag(move |s: &mut S, drag, _tx| {
+                let Some(state) = s.edit_state_mut() else {
+                    return;
+                };
+                match drag.phase {
+                    Phase::Down => {
+                        drag.data = state.cleanup_divider;
+                    }
+                    Phase::Move | Phase::Up => {
+                        state.set_cleanup_divider(drag.data + drag.dx / band);
+                    }
+                }
+            })
+            .on_double_press(|s: &mut S| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.set_cleanup_divider(0.5);
+                }
+            })
+            .child(
+                el().absolute(CLEANUP_DIVIDER_HIT * 0.5, 0.0)
+                    .size(2.0, height)
+                    .fill(t.text),
+            )
+            .child(
+                el().size(24.0, 24.0)
+                    .absolute(0.0, height * 0.5 - 12.0)
+                    .radius(radius::FULL)
+                    .fill(t.surface)
+                    .border(1.0, t.text)
+                    .center()
+                    .child(text("⇔").nowrap().font(t.ui(12.0, 500.0)).color(t.text)),
+            ),
+    )
 }
 
 /// One 56 pt pass row: the label body expands it (one at a time), the toggle turns it on or off
@@ -8200,286 +8721,6 @@ fn control_label(t: &Theme, label: &str) -> El {
         .nowrap()
         .font(t.ui(12.0, 500.0))
         .color(t.text_muted)
-}
-
-/// The sampled preview's controls (CLN-08): the Original/Cleaned toggle, the Preview button, the
-/// sample's time range and an inline device error. The button is disabled until the sample is
-/// cached; while it plays it becomes `Stop`.
-fn cleanup_preview_controls<S: Host>(state: &State, t: &Theme) -> El {
-    let side = state.cleanup_preview_side;
-    let ready = state.cleanup_preview_ready();
-    let playing = state.cleanup_audition_is_playing();
-    let toggle = segmented::<S>(
-        t,
-        &["Original", "Cleaned"],
-        if side == CleanupSide::Cleaned { 1 } else { 0 },
-        "Preview version",
-        false,
-        |s, index| {
-            if let Some(state) = s.edit_state_mut() {
-                state.set_cleanup_preview_side(if index == 0 {
-                    CleanupSide::Original
-                } else {
-                    CleanupSide::Cleaned
-                });
-            }
-        },
-    )
-    .grow(1.0);
-
-    // While the loop plays, the button stays live even as a change re-renders the sample, so it
-    // never flickers disabled under the user's hand (CLN-13).
-    let usable = ready || playing;
-    let label = if playing { "Stop" } else { "Listen" };
-    let glyph = if playing { Glyph::Stop } else { Glyph::Play };
-    let mut button = button_with_icon(t, glyph, label, !usable)
-        .key("cleanup-preview-play")
-        .help(if !usable {
-            "Turn on a pass and wait for the sample"
-        } else if playing {
-            "Stop the looping sample"
-        } else {
-            "Loop the sample; every change is heard live"
-        });
-    if usable {
-        button = button.on_press_tx(|s: &mut S, tx: &mut Tx| {
-            if let Some(state) = s.edit_state_mut() {
-                state.toggle_cleanup_preview(tx);
-            }
-        });
-    }
-
-    let failed = state.preview_failed_for_current();
-    let caption = if state.cleanup_draft.to_settings().is_empty() {
-        "Turn on a pass to preview it".to_owned()
-    } else if failed {
-        "Preview failed".to_owned()
-    } else if !ready && state.preview_is_processing() {
-        "Preparing preview…".to_owned()
-    } else if let Some((start, end)) = state.cleanup_window_secs() {
-        format!(
-            "Sample {} – {} · {} s",
-            format_timecode(start),
-            format_timecode(end),
-            format_duration(end - start, 1)
-        )
-    } else {
-        "No sample".to_owned()
-    };
-
-    let mut body = col()
-        .w_full()
-        .gap(space::XS)
-        .child(
-            row()
-                .w_full()
-                .gap(space::SM)
-                .items_center()
-                .child(toggle)
-                .child(button),
-        )
-        .child(
-            text(caption)
-                .nowrap()
-                .font(t.mono(12.0, 500.0))
-                .color(if failed { t.error } else { t.text_muted }),
-        );
-    if let Some(message) = &state.cleanup_preview_error {
-        body = body.child(text(message).wrap().font(t.ui(12.0, 400.0)).color(t.error));
-    }
-    body
-}
-
-/// The before/after preview of the 7 s sample: Original in full-strength white/ink, Cleaned in the signal accent,
-/// split by a 24 pt draggable divider (CLN-08/CLN-09). Both sides are the sampled window only.
-fn cleanup_preview<S: Host>(state: &State, t: &Theme) -> El {
-    let width = CLEANUP_INNER_WIDTH;
-    let height = CLEANUP_PREVIEW_HEIGHT;
-    let (start_secs, end_secs) = state.cleanup_window_secs().unwrap_or((0.0, 0.0));
-    let sample_view = View {
-        start_secs: 0.0,
-        end_secs: (end_secs - start_secs).max(0.0),
-    };
-    let window_view = View {
-        start_secs,
-        end_secs,
-    };
-    let divider = snap_divider(state.cleanup_divider);
-    let labels = divider_labels(divider);
-    let original_x = divider * width;
-
-    let mut lane = el()
-        .w_full()
-        .h(height)
-        .radius(radius::SM)
-        .fill(t.surface_subtle)
-        .clip_rounded(radius::SM)
-        .role("img")
-        .label("Sampled before and after cleanup preview");
-
-    if let Some(peaks) = state.peaks() {
-        let preview = state.cleanup_preview_peaks();
-        if original_x > 0.0 {
-            let (original_peaks, view) = match &preview {
-                Some((original, _)) => (original.as_ref(), sample_view),
-                None => (peaks, window_view),
-            };
-            lane = lane.child(
-                el().absolute(0.0, 0.0)
-                    .size(original_x, height)
-                    .clip_soft(0.0)
-                    .child(
-                        canvas(waveform_shape(
-                            original_peaks,
-                            view,
-                            width,
-                            height,
-                            t.waveform,
-                            t.hairline,
-                        ))
-                        .size(width, height),
-                    ),
-            );
-        }
-        match &preview {
-            Some((_, cleaned)) => {
-                let right = width - original_x;
-                if right > 0.0 {
-                    lane = lane.child(
-                        el().absolute(original_x, 0.0)
-                            .size(right, height)
-                            .clip_soft(0.0)
-                            .child(
-                                canvas(waveform_shape(
-                                    cleaned,
-                                    sample_view,
-                                    width,
-                                    height,
-                                    t.signal,
-                                    t.hairline,
-                                ))
-                                .size(width, height)
-                                .absolute(-original_x, 0.0),
-                            ),
-                    );
-                }
-            }
-            None => {
-                lane = lane.child(
-                    canvas(waveform_shape(
-                        peaks,
-                        window_view,
-                        width,
-                        height,
-                        t.waveform,
-                        t.hairline,
-                    ))
-                    .size(width, height),
-                );
-            }
-        }
-    }
-
-    if state.cleanup_draft.to_settings().is_empty() {
-        // CLN-09: the split only exists once a pass is on.
-        return lane;
-    }
-
-    let caption = if state.preview_is_processing() && state.cleanup_preview_peaks().is_none() {
-        // CLN-08, D-18: the cleaned side renders on a worker; the lane says so until it lands.
-        Some(("Processing…", t.text_muted))
-    } else if state.cleanup_preview_peaks().is_none() && state.preview_failed_for_current() {
-        // CLN-12: a failed preview is not retried every poll; say so instead.
-        Some(("Preview failed", t.error))
-    } else {
-        None
-    };
-    if let Some((caption, color)) = caption {
-        lane = lane.child(
-            row()
-                .absolute(space::SM, height - 26.0)
-                .px(space::XS)
-                .radius(radius::SM)
-                .fill(t.surface.alpha(0.75))
-                .role("status")
-                .label(caption)
-                .child(
-                    text(caption)
-                        .nowrap()
-                        .font(t.mono(12.0, 500.0))
-                        .color(color),
-                ),
-        );
-    }
-
-    if labels.0 > 0 {
-        lane = lane.child(
-            text(format!("Original {}%", labels.0))
-                .nowrap()
-                .absolute(space::SM, space::SM)
-                .font(t.mono(12.0, 500.0))
-                .color(t.text_muted),
-        );
-    }
-    if labels.1 > 0 {
-        lane = lane.child(
-            text(format!("Cleaned {}%", labels.1))
-                .nowrap()
-                .w(120.0)
-                .align(Align::End)
-                .absolute(width - 120.0 - space::SM, space::SM)
-                .font(t.mono(12.0, 500.0))
-                .color(t.text),
-        );
-    }
-
-    let grab_x = (original_x - CLEANUP_DIVIDER_HIT * 0.5).clamp(0.0, width - CLEANUP_DIVIDER_HIT);
-    lane.child(
-        el().absolute(grab_x, 0.0)
-            .size(CLEANUP_DIVIDER_HIT, height)
-            .fill(t.clear())
-            .cursor(Cursor::ResizeEw)
-            .role("slider")
-            .label("Before and after divider")
-            .help("Drag to compare · double-click to reset")
-            .on_drag(move |s: &mut S, drag, _tx| {
-                let Some(state) = s.edit_state_mut() else {
-                    return;
-                };
-                match drag.phase {
-                    Phase::Down => {
-                        drag.data = state.cleanup_divider;
-                    }
-                    Phase::Move | Phase::Up => {
-                        let base = if drag.phase == Phase::Down {
-                            state.cleanup_divider
-                        } else {
-                            drag.data
-                        };
-                        state.set_cleanup_divider(base + drag.dx / width);
-                    }
-                }
-            })
-            .on_double_press(|s: &mut S| {
-                if let Some(state) = s.edit_state_mut() {
-                    state.set_cleanup_divider(0.5);
-                }
-            })
-            .child(
-                el().absolute(CLEANUP_DIVIDER_HIT * 0.5, 0.0)
-                    .size(2.0, height)
-                    .fill(t.text),
-            )
-            .child(
-                el().size(24.0, 24.0)
-                    .absolute(0.0, height * 0.5 - 12.0)
-                    .radius(radius::FULL)
-                    .fill(t.surface)
-                    .border(1.0, t.text)
-                    .center()
-                    .child(text("⇔").nowrap().font(t.ui(12.0, 500.0)).color(t.text)),
-            ),
-    )
 }
 
 /// `-18 dB` with the typographic minus, or `Off`.
@@ -12872,6 +13113,179 @@ mod tests {
         assert_eq!(divider_labels(0.0), (0, 100));
         assert_eq!(divider_labels(0.5), (50, 50));
         assert_eq!(divider_labels(1.0), (100, 0));
+    }
+
+    fn dock_key(text: &str) -> KeyEvent {
+        KeyEvent {
+            key: Key::Text(text.into()),
+            mods: Default::default(),
+        }
+    }
+
+    fn named_key(key: Key) -> KeyEvent {
+        KeyEvent {
+            key,
+            mods: Default::default(),
+        }
+    }
+
+    #[test]
+    fn esc_order_menus_then_fine_tune_then_dock() {
+        let (mut state, path) = edit_state(vec![0.2; 8_000], 8_000, "dock-esc");
+        let mut tx = Tx::default();
+        let esc = named_key(Key::Escape);
+        state.open_cleanup();
+        state.cleanup_draft.noise_on = true;
+        state.cleanup_fine_open = true;
+        state.cleanup_preset_menu = true;
+
+        assert!(on_key(&mut state, &esc, &mut tx));
+        assert!(!state.cleanup_preset_menu, "the preset menu goes first");
+        assert!(state.cleanup_fine_open && state.cleanup_open);
+
+        state.model_menu_open = true;
+        assert!(on_key(&mut state, &esc, &mut tx));
+        assert!(!state.model_menu_open, "then the model menu");
+        assert!(state.cleanup_fine_open);
+
+        assert!(on_key(&mut state, &esc, &mut tx));
+        assert!(!state.cleanup_fine_open, "then the Fine-tune sheet");
+        assert!(state.cleanup_open, "the dock is still up");
+        assert!(
+            state.cleanup_draft.noise_on,
+            "closing a sheet keeps the draft"
+        );
+
+        assert!(on_key(&mut state, &esc, &mut tx));
+        assert!(!state.cleanup_open, "last, the dock itself");
+        assert!(
+            !state.has_applied_cleanup(),
+            "Esc reverts, nothing is applied"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dock_keys_flip_the_monitor_and_swallow_edit_shortcuts() {
+        let (mut state, path) = edit_state(vec![0.2; 8_000], 8_000, "dock-keys");
+        let mut tx = Tx::default();
+        state.open_cleanup();
+        assert_eq!(state.cleanup_preview_side, CleanupSide::Cleaned);
+
+        assert!(on_key(&mut state, &dock_key("1"), &mut tx));
+        assert_eq!(state.cleanup_preview_side, CleanupSide::Original);
+        assert!(on_key(&mut state, &dock_key("2"), &mut tx));
+        assert_eq!(state.cleanup_preview_side, CleanupSide::Cleaned);
+
+        // Editing keys and `M` do nothing under the dock: no edit may land under a draft.
+        state.selection = Some(Selection::new(0, 4_000, state.take_frames()));
+        let frames = state.take_frames();
+        for key in ["m", "b", "s", "x"] {
+            assert!(
+                on_key(&mut state, &dock_key(key), &mut tx),
+                "{key} is swallowed"
+            );
+        }
+        assert!(on_key(&mut state, &named_key(Key::Delete), &mut tx));
+        assert_eq!(state.take_frames(), frames);
+        assert!(state.markers().is_empty());
+        assert!(!state.monitor_muted());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn enter_applies_one_pass_per_press_like_the_button() {
+        let (mut state, path) = edit_state(vec![0.2; 8_000], 8_000, "dock-apply");
+        let mut tx = Tx::default();
+        state.open_cleanup();
+
+        // Nothing is on, so Enter does nothing (CLN-10).
+        assert!(on_key(&mut state, &named_key(Key::Enter), &mut tx));
+        assert!(!state.cleanup_applying);
+
+        state.set_cleanup_strength(0.6);
+        assert!(on_key(&mut state, &named_key(Key::Enter), &mut tx));
+        state.settle_render();
+        assert_eq!(state.cleanup_pass_count(), 1, "A5: one pass appended");
+        assert!(!state.cleanup_open, "apply closes the dock");
+
+        // A second round appends a second pass, not a replacement.
+        state.open_cleanup();
+        state.set_cleanup_strength(0.8);
+        assert!(on_key(&mut state, &named_key(Key::Enter), &mut tx));
+        state.settle_render();
+        assert_eq!(state.cleanup_pass_count(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_strength_macro_drives_the_draft_through_the_state() {
+        let (mut state, path) = edit_state(vec![0.2; 8_000], 8_000, "dock-strength");
+        state.open_cleanup();
+        state.cleanup_draft.tone_on = true;
+        state.cleanup_draft.tone_warmth_db = 2.0;
+
+        state.set_cleanup_strength(1.0);
+        assert_eq!(state.cleanup_draft.noise_db, CLEANUP_NOISE_MIN_DB);
+        assert!(state.cleanup_draft.hum_on && state.cleanup_draft.deess_on);
+        assert!(state.cleanup_draft.tone_on, "taste is untouched");
+        assert_eq!(state.cleanup_draft.tone_warmth_db, 2.0);
+
+        state.set_cleanup_strength(0.0);
+        assert!(
+            !state.cleanup_draft.to_settings().is_empty(),
+            "tone is still on"
+        );
+        assert!(!state.cleanup_draft.noise_on);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dock_is_non_modal_timeline_still_scrubs() {
+        let (mut state, path) = edit_state(vec![0.2; 16_000], 8_000, "dock-scrub");
+        state.open_cleanup();
+        assert!(state.cleanup_open);
+
+        // C6: a click on the lane still seeks, and a drag still selects, with the dock up.
+        state.begin_selection(4_000);
+        state.finish_selection(true, 4_000, 0.0);
+        assert_eq!(state.position_frames(), 4_000);
+        state.begin_selection(2_000);
+        state.drag_selection_to(6_000);
+        state.finish_selection(false, 0, 0.0);
+        assert!(state.selection.is_some());
+        assert!(state.cleanup_open, "scrubbing does not close the dock");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn resize_keeps_draft_side_and_fine_tune() {
+        let (mut state, path) = edit_state(vec![0.2; 8_000], 8_000, "dock-resize");
+        state.open_cleanup();
+        state.set_cleanup_strength(0.7);
+        state.set_cleanup_preview_side(CleanupSide::Original);
+        state.cleanup_fine_open = true;
+        let draft = state.cleanup_draft;
+
+        // R5: the tier is a pure function of the window, so walking through every size changes
+        // nothing in the state.
+        for (w, h) in [
+            (1_024.0, 640.0),
+            (1_024.0, 900.0),
+            (1_280.0, 720.0),
+            (1_440.0, 900.0),
+            (1_024.0, 640.0),
+        ] {
+            let tier = DockTier::from_window(w, h);
+            let _ = (
+                tier.compact_dock(state.cleanup_fine_open),
+                tier.start_from_is_menu(),
+            );
+            assert_eq!(state.cleanup_draft, draft);
+            assert_eq!(state.cleanup_preview_side, CleanupSide::Original);
+            assert!(state.cleanup_fine_open && state.cleanup_open);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

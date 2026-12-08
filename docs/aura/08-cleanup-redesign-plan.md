@@ -373,6 +373,18 @@ Before binding `C`, `1`, `2`, `3`, `\`, list every existing `AppSpec::on_key` bi
 - C2 passes with presets standing in for the scan (`C`, `↵`).
 - A4, A5, C6 pass. Launch check passes (second landed slice).
 
+### 6.8 Status as landed
+
+Shipped: the non-modal dock (two-row 152 pt strip), Strength (`apply_strength`, `strength_readout`: `Off` / `NN%` / `Custom`), the preset chip row (wide) and preset menu (not wide), the docked 360 pt Fine-tune sheet, the sample region and draggable divider on the lane, and the key set (`Esc` order preset menu → model menu → Fine-tune → dock, `↵` apply, `Space` listen, `1` / `2` monitor).
+
+Deliberately not yet done, and why:
+
+- **264 pt full dock and Fine-tune drawer.** There is nothing to fill 264 pt until the Found list (Slice 14), so every tier uses the 152 pt strip and docks Fine-tune. `DockTier::fine_tune_is_drawer` is kept and tested; the drawer lands with Slice 14.
+- **Pins as dots / severity bars.** They belong to Slices 14 and 15.
+- **Toolbar rests while the dock is up** (`inert`), and every key outside the dock set is swallowed, so no edit can change the take under a pending draft. The timeline (click-seek, drag-select) stays live (C6). This is stricter than D-28's wording and can be relaxed once draft invalidation on an edit is designed.
+- **Reduced-motion test.** The dock has no motion of its own, so there is nothing to switch off yet.
+- Strength sets de-hum and de-ess **on** only above 60%, so 60% is exactly the Podcast repair set (A4).
+
 ---
 
 ## 7. Slice 13 — Removed monitor and Peek

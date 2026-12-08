@@ -283,6 +283,14 @@ impl State {
         }
     }
 
+    /// A `--scene cleanup-fine` hook: the dock with Fine-tune open, for a snapshot.
+    pub fn scene_cleanup_fine(&mut self) {
+        self.settle_open();
+        if let Screen::Edit(edit) = &mut self.screen {
+            edit.scene_cleanup_fine();
+        }
+    }
+
     /// A `--scene export` hook: open the Export sheet on its idle form for a snapshot.
     pub fn scene_export(&mut self) {
         self.settle_open();

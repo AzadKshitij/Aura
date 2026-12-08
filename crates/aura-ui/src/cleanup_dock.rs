@@ -52,12 +52,10 @@ pub(crate) const WIDE_ABOVE: f32 = 1_180.0;
 
 /// The window height at and above which the dock is `tall` (CLN-20, D-31): the height at which
 /// the Fine-tune drawer still leaves a 140 pt lane.
-#[allow(dead_code, reason = "wired in by the dock view later in Slice 12")]
 pub(crate) const TALL_AT: f32 = 800.0;
 
 /// The dock's two layout axes. One pure function of the window size decides every layout
 /// choice, so no layout state is cached and a resize cannot lose anything (R4, R5).
-#[allow(dead_code, reason = "wired in by the dock view later in Slice 12")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DockTier {
     /// Window width is above [`WIDE_ABOVE`].
@@ -66,7 +64,6 @@ pub(crate) struct DockTier {
     pub(crate) tall: bool,
 }
 
-#[allow(dead_code, reason = "wired in by the dock view later in Slice 12")]
 impl DockTier {
     pub(crate) fn from_window(width: f32, height: f32) -> Self {
         Self {
@@ -88,6 +85,10 @@ impl DockTier {
 
     /// Fine-tune opens as a drawer that pushes the dock wider at the full tier; everywhere
     /// else it is a docked 360 pt sheet beside the lane (CLN-21).
+    #[allow(
+        dead_code,
+        reason = "the wide+tall drawer lands with the 264 pt dock in Slice 14; every tier docks the sheet until then"
+    )]
     pub(crate) fn fine_tune_is_drawer(self) -> bool {
         self.is_full()
     }
@@ -100,7 +101,6 @@ impl DockTier {
 
 /// The follower values the Strength macro drives (CLN-14). Tone, high-pass and loudness are
 /// taste and delivery, not repair, so Strength never touches them.
-#[allow(dead_code, reason = "wired in by the dock view later in Slice 12")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct StrengthValues {
     /// Noise removal in dB, `-30..=-6`; a larger magnitude removes more.
@@ -114,11 +114,9 @@ pub(crate) struct StrengthValues {
 }
 
 /// Where the macro sits when it equals the Podcast preset's repair values (CLN-14).
-#[allow(dead_code, reason = "wired in by the dock view later in Slice 12")]
 pub(crate) const STRENGTH_PODCAST: f32 = 0.6;
 
 /// Piecewise-linear through `(0, at_zero)`, `(STRENGTH_PODCAST, at_preset)`, `(1, at_full)`.
-#[allow(dead_code, reason = "wired in by the dock view later in Slice 12")]
 fn anchored(strength: f32, at_zero: f32, at_preset: f32, at_full: f32) -> f32 {
     let strength = strength.clamp(0.0, 1.0);
     if strength <= STRENGTH_PODCAST {
@@ -131,7 +129,6 @@ fn anchored(strength: f32, at_zero: f32, at_preset: f32, at_full: f32) -> f32 {
 
 /// The follower values for `strength` in `0.0..=1.0`. At [`STRENGTH_PODCAST`] they equal the
 /// Podcast preset's repair values exactly (A4); the endpoints are the CLN-04..CLN-06 ranges.
-#[allow(dead_code, reason = "wired in by the dock view later in Slice 12")]
 pub(crate) fn values_for_strength(strength: f32) -> StrengthValues {
     use crate::edit::{
         CLEANUP_DEESS_DEFAULT_AMOUNT, CLEANUP_NOISE_DEFAULT_DB, CLEANUP_NOISE_MAX_DB,
@@ -150,15 +147,11 @@ pub(crate) fn values_for_strength(strength: f32) -> StrengthValues {
     }
 }
 
-/// The strength that produces `values`, or `None` when they were edited by hand and no single
-/// strength reproduces them (the control then reads `Custom`, CLN-14).
-#[allow(dead_code, reason = "wired in by the dock view later in Slice 12")]
-pub(crate) fn strength_for_values(values: StrengthValues) -> Option<f32> {
+/// The strength whose noise amount is `noise_db`. Noise is strictly monotonic over the whole
+/// range, so it identifies the strength; it also places the knob when the draft reads `Custom`.
+pub(crate) fn strength_from_noise(noise_db: f32) -> f32 {
     use crate::edit::{CLEANUP_NOISE_DEFAULT_DB, CLEANUP_NOISE_MAX_DB, CLEANUP_NOISE_MIN_DB};
-    // Noise is strictly monotonic over the whole range, so it identifies the strength.
-    let noise = values
-        .noise_db
-        .clamp(CLEANUP_NOISE_MIN_DB, CLEANUP_NOISE_MAX_DB);
+    let noise = noise_db.clamp(CLEANUP_NOISE_MIN_DB, CLEANUP_NOISE_MAX_DB);
     let strength = if noise >= CLEANUP_NOISE_DEFAULT_DB {
         (CLEANUP_NOISE_MAX_DB - noise) / (CLEANUP_NOISE_MAX_DB - CLEANUP_NOISE_DEFAULT_DB)
             * STRENGTH_PODCAST
@@ -167,6 +160,13 @@ pub(crate) fn strength_for_values(values: StrengthValues) -> Option<f32> {
             + (CLEANUP_NOISE_DEFAULT_DB - noise) / (CLEANUP_NOISE_DEFAULT_DB - CLEANUP_NOISE_MIN_DB)
                 * (1.0 - STRENGTH_PODCAST)
     };
+    strength.clamp(0.0, 1.0)
+}
+
+/// The strength that produces `values`, or `None` when they were edited by hand and no single
+/// strength reproduces them (the control then reads `Custom`, CLN-14).
+pub(crate) fn strength_for_values(values: StrengthValues) -> Option<f32> {
+    let strength = strength_from_noise(values.noise_db);
     let expected = values_for_strength(strength);
     let close = |a: f32, b: f32| (a - b).abs() < 0.5;
     (close(values.noise_db, expected.noise_db)
@@ -174,6 +174,77 @@ pub(crate) fn strength_for_values(values: StrengthValues) -> Option<f32> {
         && close(values.deess_amount, expected.deess_amount)
         && close(values.leveler_amount, expected.leveler_amount))
     .then_some(strength.clamp(0.0, 1.0))
+}
+
+/// Above this strength the extra repair passes (de-hum, de-ess) switch on. At and below it they
+/// stay off, so 60% is exactly the Podcast preset's repair set; the half-percent keeps a
+/// slider's whole-percent steps on the right side of the line.
+const EXTRA_REPAIR_ABOVE: f32 = STRENGTH_PODCAST + 0.005;
+
+/// What the Strength control reads for a draft (CLN-14).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum StrengthReadout {
+    /// No repair pass is on.
+    Off,
+    /// The repair passes match this strength exactly.
+    At(f32),
+    /// A hand edit in Fine-tune moved a follower off the macro.
+    Custom,
+}
+
+/// Drive the repair passes from one strength (CLN-14). `0` turns them all off; anything above
+/// switches noise removal and the leveler on and sets every follower. High-pass, tone and
+/// loudness are never touched.
+pub(crate) fn apply_strength(draft: &mut crate::edit::CleanupDraft, strength: f32) {
+    let strength = strength.clamp(0.0, 1.0);
+    let on = strength > 0.0;
+    let extra = strength > EXTRA_REPAIR_ABOVE;
+    draft.noise_on = on;
+    draft.leveler_on = on;
+    draft.hum_on = extra;
+    draft.deess_on = extra;
+    if on {
+        let values = values_for_strength(strength);
+        draft.noise_db = values.noise_db;
+        draft.hum_amount = values.hum_amount;
+        draft.deess_amount = values.deess_amount;
+        draft.leveler_amount = values.leveler_amount;
+    }
+}
+
+/// The Strength control's reading of `draft`.
+pub(crate) fn strength_readout(draft: &crate::edit::CleanupDraft) -> StrengthReadout {
+    if !(draft.noise_on || draft.hum_on || draft.deess_on || draft.leveler_on) {
+        return StrengthReadout::Off;
+    }
+    let found = strength_for_values(StrengthValues {
+        noise_db: draft.noise_db,
+        hum_amount: draft.hum_amount,
+        deess_amount: draft.deess_amount,
+        leveler_amount: draft.leveler_amount,
+    });
+    let extra = |strength: f32| strength > EXTRA_REPAIR_ABOVE;
+    match found {
+        Some(strength)
+            if draft.noise_on
+                && draft.leveler_on
+                && draft.hum_on == extra(strength)
+                && draft.deess_on == extra(strength) =>
+        {
+            StrengthReadout::At(strength)
+        }
+        _ => StrengthReadout::Custom,
+    }
+}
+
+/// Where the Strength knob sits: the readout's strength, or the nearest one when the draft
+/// reads `Custom`.
+pub(crate) fn strength_knob(draft: &crate::edit::CleanupDraft) -> f32 {
+    match strength_readout(draft) {
+        StrengthReadout::Off => 0.0,
+        StrengthReadout::At(strength) => strength,
+        StrengthReadout::Custom => strength_from_noise(draft.noise_db),
+    }
 }
 
 /// The dedicated output that loops the audition buffer, so the main transport and playhead stay
@@ -393,6 +464,92 @@ mod tests {
         let mut edited = values_for_strength(0.6);
         edited.leveler_amount = 75.0;
         assert_eq!(strength_for_values(edited), None, "hand edit is Custom");
+    }
+
+    #[test]
+    fn strength_zero_turns_the_repair_passes_off_and_keeps_the_rest() {
+        let mut draft = crate::edit::CleanupPreset::Podcast.draft();
+        apply_strength(&mut draft, 0.0);
+        assert!(!draft.noise_on && !draft.hum_on && !draft.deess_on && !draft.leveler_on);
+        assert!(
+            draft.high_pass_on && draft.tone_on && draft.loudness_on,
+            "taste stays"
+        );
+        assert_eq!(strength_readout(&draft), StrengthReadout::Off);
+        assert_eq!(strength_knob(&draft), 0.0);
+    }
+
+    #[test]
+    fn strength_60_switches_on_exactly_the_podcast_repair_set() {
+        let mut draft = crate::edit::CleanupDraft::default();
+        apply_strength(&mut draft, STRENGTH_PODCAST);
+        let podcast = crate::edit::CleanupPreset::Podcast.draft();
+        assert_eq!(draft.noise_on, podcast.noise_on);
+        assert_eq!(draft.hum_on, podcast.hum_on);
+        assert_eq!(draft.deess_on, podcast.deess_on);
+        assert_eq!(draft.leveler_on, podcast.leveler_on);
+        assert_eq!(draft.noise_db, podcast.noise_db);
+        assert_eq!(draft.leveler_amount, podcast.leveler_amount);
+        match strength_readout(&draft) {
+            StrengthReadout::At(strength) => assert!((strength - 0.6).abs() < 0.001),
+            other => panic!("expected 60%, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn strength_above_60_adds_hum_and_deess() {
+        let mut draft = crate::edit::CleanupDraft::default();
+        apply_strength(&mut draft, 0.8);
+        assert!(draft.hum_on && draft.deess_on);
+        assert_eq!(draft.deess_amount, values_for_strength(0.8).deess_amount);
+        assert!(matches!(strength_readout(&draft), StrengthReadout::At(_)));
+    }
+
+    #[test]
+    fn strength_never_touches_high_pass_tone_or_loudness() {
+        let before = crate::edit::CleanupPreset::Interview.draft();
+        for step in 0..=20 {
+            let mut draft = before;
+            apply_strength(&mut draft, step as f32 / 20.0);
+            assert_eq!(draft.high_pass_on, before.high_pass_on);
+            assert_eq!(draft.high_pass_hz, before.high_pass_hz);
+            assert_eq!(draft.tone_on, before.tone_on);
+            assert_eq!(draft.tone_warmth_db, before.tone_warmth_db);
+            assert_eq!(draft.loudness_on, before.loudness_on);
+            assert_eq!(draft.loudness_target, before.loudness_target);
+        }
+    }
+
+    #[test]
+    fn hand_edit_makes_strength_custom() {
+        let mut draft = crate::edit::CleanupDraft::default();
+        apply_strength(&mut draft, 0.5);
+        assert!(matches!(strength_readout(&draft), StrengthReadout::At(_)));
+        draft.leveler_amount += 10.0;
+        assert_eq!(strength_readout(&draft), StrengthReadout::Custom);
+        // The knob stays near where the noise amount puts it, so it does not jump.
+        assert!((strength_knob(&draft) - 0.5).abs() < 0.02);
+
+        // A preset that is not on the macro line reads Custom too.
+        let voiceover = crate::edit::CleanupPreset::Voiceover.draft();
+        assert_eq!(strength_readout(&voiceover), StrengthReadout::Custom);
+    }
+
+    #[test]
+    fn every_whole_percent_round_trips() {
+        for percent in 1..=100 {
+            let mut draft = crate::edit::CleanupDraft::default();
+            apply_strength(&mut draft, percent as f32 / 100.0);
+            match strength_readout(&draft) {
+                StrengthReadout::At(found) => {
+                    assert!(
+                        (found * 100.0 - percent as f32).abs() < 0.6,
+                        "{percent}% -> {found}"
+                    );
+                }
+                other => panic!("{percent}%: {other:?}"),
+            }
+        }
     }
 
     #[test]
