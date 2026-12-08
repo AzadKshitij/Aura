@@ -383,6 +383,155 @@ pub(crate) fn found_summary(findings: &aura_dsp::Findings) -> String {
     }
 }
 
+/// Most pins the lane ever shows (CLN-22).
+pub(crate) const PIN_MAX: usize = 4;
+/// Pins closer than this many points merge into one `+N` dot.
+pub(crate) const PIN_MERGE_PX: f32 = 24.0;
+/// Room a labelled pin needs to its right.
+pub(crate) const PIN_LABEL_PX: f32 = 84.0;
+/// Below this lane width every pin is a dot.
+pub(crate) const PIN_DOTS_BELOW: f32 = 700.0;
+
+/// The pins worth drawing: the scan's worst spots, at most [`PIN_MAX`]. Every spot kind has a
+/// pass that fixes it, so a pin always leads to something; plosives have no fix and no spot.
+pub(crate) fn pin_spots(findings: &aura_dsp::Findings) -> Vec<aura_dsp::Spot> {
+    findings.worst_spots.iter().copied().take(PIN_MAX).collect()
+}
+
+/// Whether pins draw as dots: a short window, an open Fine-tune sheet or a narrow lane (§4.3).
+pub(crate) fn pins_are_dots(tier: DockTier, fine_open: bool, lane_width: f32) -> bool {
+    !tier.tall || fine_open || lane_width < PIN_DOTS_BELOW
+}
+
+/// One pin on the lane: a single spot, or several merged into a `+N` dot.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PinCluster {
+    pub(crate) x: f32,
+    pub(crate) spots: Vec<aura_dsp::Spot>,
+    /// A single spot with room for its name beside it.
+    pub(crate) labelled: bool,
+}
+
+/// Place `spots` across a lane `width` points wide showing `view_start..view_end` seconds. Spots
+/// outside the view are dropped; spots within [`PIN_MERGE_PX`] of the previous one merge.
+pub(crate) fn layout_pins(
+    spots: &[aura_dsp::Spot],
+    view_start: f64,
+    view_end: f64,
+    width: f32,
+    dots: bool,
+) -> Vec<PinCluster> {
+    let span = view_end - view_start;
+    if !(span > 0.0 && width.is_finite() && width > 0.0) {
+        return Vec::new();
+    }
+    let mut placed: Vec<(f32, aura_dsp::Spot)> = spots
+        .iter()
+        .filter(|spot| {
+            let secs = f64::from(spot.secs);
+            secs >= view_start && secs <= view_end
+        })
+        .map(|spot| {
+            let fraction = (f64::from(spot.secs) - view_start) / span;
+            (fraction as f32 * width, *spot)
+        })
+        .collect();
+    placed.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut clusters: Vec<PinCluster> = Vec::new();
+    let mut last_x = f32::NEG_INFINITY;
+    for (x, spot) in placed {
+        match clusters.last_mut() {
+            Some(cluster) if x - last_x < PIN_MERGE_PX => {
+                cluster.spots.push(spot);
+                let count = cluster.spots.len() as f32;
+                cluster.x += (x - cluster.x) / count;
+            }
+            _ => clusters.push(PinCluster {
+                x,
+                spots: vec![spot],
+                labelled: false,
+            }),
+        }
+        last_x = x;
+    }
+    if !dots {
+        let xs: Vec<f32> = clusters.iter().map(|cluster| cluster.x).collect();
+        for (index, cluster) in clusters.iter_mut().enumerate() {
+            let room = xs
+                .get(index + 1)
+                .map_or(width - cluster.x, |next| next - cluster.x);
+            cluster.labelled = cluster.spots.len() == 1 && room >= PIN_LABEL_PX;
+        }
+    }
+    clusters
+}
+
+/// How a band cell is tinted: only the theme's two tints, never a new colour (CLN-22).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BandTint {
+    Warning,
+    Error,
+}
+
+/// The tint for a severity; a clean slice has none.
+pub(crate) fn band_tint(severity: aura_dsp::Severity) -> Option<BandTint> {
+    match severity {
+        aura_dsp::Severity::None => None,
+        aura_dsp::Severity::Mild | aura_dsp::Severity::Moderate => Some(BandTint::Warning),
+        aura_dsp::Severity::Strong => Some(BandTint::Error),
+    }
+}
+
+/// One issue-band cell in lane points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BandCell {
+    pub(crate) x0: f32,
+    pub(crate) x1: f32,
+    pub(crate) tint: BandTint,
+}
+
+/// The tinted cells of the issue band for the visible window; clean slices draw nothing.
+pub(crate) fn band_cells(
+    findings: &aura_dsp::Findings,
+    view_start: f64,
+    view_end: f64,
+    width: f32,
+) -> Vec<BandCell> {
+    let span = view_end - view_start;
+    if !(span > 0.0 && width.is_finite() && width > 0.0) {
+        return Vec::new();
+    }
+    let to_x = |secs: f32| (((f64::from(secs) - view_start) / span).clamp(0.0, 1.0) as f32) * width;
+    findings
+        .cells
+        .iter()
+        .filter_map(|cell| {
+            let tint = band_tint(cell.severity)?;
+            let (x0, x1) = (to_x(cell.start_secs), to_x(cell.end_secs));
+            (x1 - x0 >= 1.0).then_some(BandCell { x0, x1, tint })
+        })
+        .collect()
+}
+
+/// The sample window a pin moves to: [`crate::edit::CLEANUP_SAMPLE_SECS`] centred on `secs`,
+/// held inside the take (shifted rather than shortened near either end).
+pub(crate) fn window_around(
+    secs: f32,
+    total_frames: usize,
+    sample_rate: u32,
+    sample_secs: f64,
+) -> Option<(usize, usize)> {
+    if total_frames == 0 || sample_rate == 0 || !secs.is_finite() {
+        return None;
+    }
+    let rate = f64::from(sample_rate);
+    let length = ((sample_secs * rate).round().max(1.0) as usize).min(total_frames);
+    let centre = (f64::from(secs.max(0.0)) * rate).round() as usize;
+    let start = centre.saturating_sub(length / 2).min(total_frames - length);
+    Some((start, start + length))
+}
+
 /// The dedicated output that loops the audition buffer, so the main transport and playhead stay
 /// untouched (CLN-08).
 pub(crate) struct LiveAudition {
@@ -485,6 +634,180 @@ impl LiveAudition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aura_dsp::{Cell, FindingKind, Findings, Severity, Spot, analyze};
+
+    fn spot(secs: f32, kind: FindingKind, severity: Severity) -> Spot {
+        Spot {
+            secs,
+            kind,
+            severity,
+        }
+    }
+
+    fn empty_findings() -> Findings {
+        analyze(&[], 48_000)
+    }
+
+    #[test]
+    fn pins_limited_to_four() {
+        let mut findings = empty_findings();
+        findings.worst_spots = (0..7)
+            .map(|index| spot(index as f32 * 5.0, FindingKind::Hiss, Severity::Mild))
+            .collect();
+        let pins = pin_spots(&findings);
+        assert_eq!(pins.len(), PIN_MAX);
+        assert_eq!(pins[0].secs, 0.0, "the scan's order (worst first) is kept");
+    }
+
+    #[test]
+    fn no_pin_without_a_fixing_pass() {
+        // Plosives and other unfixable things never become spots; every pin kind maps to a pass.
+        let mut findings = empty_findings();
+        findings.worst_spots = vec![
+            spot(1.0, FindingKind::Hiss, Severity::Strong),
+            spot(9.0, FindingKind::Sibilance, Severity::Mild),
+            spot(20.0, FindingKind::Rumble, Severity::Mild),
+        ];
+        for pin in pin_spots(&findings) {
+            let _ = found_pass(pin.kind);
+        }
+    }
+
+    #[test]
+    fn pins_collapse_to_dots_when_narrow() {
+        let wide_tall = DockTier::from_window(1_440.0, 900.0);
+        let wide_short = DockTier::from_window(1_280.0, 720.0);
+        assert!(
+            !pins_are_dots(wide_tall, false, 1_400.0),
+            "labels when roomy"
+        );
+        assert!(
+            pins_are_dots(wide_short, false, 1_400.0),
+            "short is dots (§4.3)"
+        );
+        assert!(
+            pins_are_dots(wide_tall, true, 1_000.0),
+            "Fine-tune open is dots"
+        );
+        assert!(
+            pins_are_dots(wide_tall, false, 699.0),
+            "a narrow lane is dots"
+        );
+        assert!(!pins_are_dots(wide_tall, false, 700.0));
+
+        let spots = [spot(50.0, FindingKind::Hiss, Severity::Mild)];
+        let labelled = layout_pins(&spots, 0.0, 100.0, 1_000.0, false);
+        assert!(labelled[0].labelled);
+        let dotted = layout_pins(&spots, 0.0, 100.0, 1_000.0, true);
+        assert!(!dotted[0].labelled);
+    }
+
+    #[test]
+    fn nearby_pins_merge() {
+        let spots = [
+            spot(10.0, FindingKind::Hiss, Severity::Mild),
+            spot(10.5, FindingKind::Sibilance, Severity::Mild),
+            spot(60.0, FindingKind::Rumble, Severity::Mild),
+        ];
+        // 10 px per second: the first two are 5 px apart, the third far away.
+        let clusters = layout_pins(&spots, 0.0, 100.0, 1_000.0, false);
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(clusters[0].spots.len(), 2);
+        assert!(!clusters[0].labelled, "a merged dot carries no label");
+        assert!((clusters[0].x - 102.5).abs() < 0.01);
+        assert!(clusters[1].labelled);
+    }
+
+    #[test]
+    fn crowded_pins_lose_their_labels() {
+        // 40 px apart: no merge, but not enough room for a name beside the first.
+        let spots = [
+            spot(10.0, FindingKind::Hiss, Severity::Mild),
+            spot(14.0, FindingKind::Rumble, Severity::Mild),
+        ];
+        let clusters = layout_pins(&spots, 0.0, 100.0, 1_000.0, false);
+        assert_eq!(clusters.len(), 2);
+        assert!(!clusters[0].labelled);
+        assert!(clusters[1].labelled);
+    }
+
+    #[test]
+    fn pins_outside_the_view_are_dropped() {
+        let spots = [
+            spot(5.0, FindingKind::Hiss, Severity::Mild),
+            spot(50.0, FindingKind::Hiss, Severity::Mild),
+        ];
+        let clusters = layout_pins(&spots, 40.0, 60.0, 800.0, true);
+        assert_eq!(clusters.len(), 1);
+        assert!((clusters[0].x - 400.0).abs() < 0.01);
+        assert!(layout_pins(&spots, 10.0, 10.0, 800.0, true).is_empty());
+    }
+
+    #[test]
+    fn band_cells_use_theme_tints_only() {
+        assert_eq!(band_tint(Severity::None), None);
+        assert_eq!(band_tint(Severity::Mild), Some(BandTint::Warning));
+        assert_eq!(band_tint(Severity::Moderate), Some(BandTint::Warning));
+        assert_eq!(band_tint(Severity::Strong), Some(BandTint::Error));
+
+        let mut findings = empty_findings();
+        findings.cells = vec![
+            Cell {
+                start_secs: 0.0,
+                end_secs: 5.0,
+                severity: Severity::None,
+            },
+            Cell {
+                start_secs: 5.0,
+                end_secs: 10.0,
+                severity: Severity::Strong,
+            },
+            Cell {
+                start_secs: 10.0,
+                end_secs: 15.0,
+                severity: Severity::Mild,
+            },
+        ];
+        let cells = band_cells(&findings, 0.0, 15.0, 300.0);
+        assert_eq!(cells.len(), 2, "a clean slice draws nothing");
+        assert_eq!(
+            (cells[0].x0, cells[0].x1, cells[0].tint),
+            (100.0, 200.0, BandTint::Error)
+        );
+        assert_eq!(cells[1].tint, BandTint::Warning);
+
+        // Zoomed in on 5..10 s, only that cell remains and it fills the lane.
+        let zoomed = band_cells(&findings, 5.0, 10.0, 500.0);
+        assert_eq!(zoomed.len(), 1);
+        assert_eq!((zoomed[0].x0, zoomed[0].x1), (0.0, 500.0));
+    }
+
+    #[test]
+    fn window_around_a_pin_is_centred_and_held_inside_the_take() {
+        let rate = 1_000;
+        let total = 60_000;
+        assert_eq!(
+            window_around(30.0, total, rate, 7.0),
+            Some((26_500, 33_500))
+        );
+        assert_eq!(
+            window_around(1.0, total, rate, 7.0),
+            Some((0, 7_000)),
+            "shifted at the start"
+        );
+        assert_eq!(
+            window_around(59.0, total, rate, 7.0),
+            Some((53_000, 60_000)),
+            "shifted at the end"
+        );
+        assert_eq!(
+            window_around(2.0, 3_000, rate, 7.0),
+            Some((0, 3_000)),
+            "a short take"
+        );
+        assert_eq!(window_around(1.0, 0, rate, 7.0), None);
+        assert_eq!(window_around(f32::NAN, total, rate, 7.0), None);
+    }
 
     #[test]
     fn dock_tier_table() {

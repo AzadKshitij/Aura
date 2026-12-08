@@ -58,7 +58,7 @@ mod timescale;
 mod tone;
 mod util;
 
-pub use analyze::{FindingKind, Findings, HumFinding, Severity, Spot, analyze, suggest};
+pub use analyze::{Cell, FindingKind, Findings, HumFinding, Severity, Spot, analyze, suggest};
 pub use deess::{DeEssSettings, de_ess};
 pub use dehum::{DeHumSettings, HumTarget, de_hum, resolve_hum_target};
 pub use leveler::{DEFAULT_LEVELER_AMOUNT, LevelerSettings, voice_leveler};

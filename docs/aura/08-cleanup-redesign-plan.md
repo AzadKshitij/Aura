@@ -506,6 +506,14 @@ Tests: `pins_limited_to_four`, `pin_click_moves_sample_window_and_restarts_loop`
 
 Exit criteria: R1 still passes with pins visible at every matrix size; C6 still passes; the sample region and the pins never overlap the ruler or the transport.
 
+### 9.1 Status as landed
+
+Shipped: `Findings::cells` (one `Cell` per scanned slice with its worst severity) beside `worst_spots`; the issue band along the top of the lane under the ruler (Mild and Moderate use `warning_tint`, Strong `error_tint`, each ruled underneath in the matching theme colour at 70%; clean slices draw nothing); up to four pins from `worst_spots`, each a dot with a 32 pt hit area, named when the dock is wide and tall, Fine-tune is closed, the lane is at least 700 pt wide and there are 84 pt to the next pin. Pins within 24 pt merge into a `+N` dot whose click opens a list of the merged spots. Clicking a pin or a list row moves the 7 s sample window to that spot (centred, held inside the take); the draft and monitor stay, the old render stops matching, and the loop restarts on the new render (D-29). `Esc` closes the `+N` list before the preset menu. Band and pins exist only while the dock is open and the scan is done. There is no plosive pin because no plosive spot exists.
+
+Proven by tests: `aura-dsp` `cells_cover_each_slice_and_flag_the_noisy_one`, `degenerate_input_has_no_cells`; `cleanup_dock` `pins_limited_to_four`, `no_pin_without_a_fixing_pass`, `pins_collapse_to_dots_when_narrow`, `nearby_pins_merge`, `crowded_pins_lose_their_labels`, `pins_outside_the_view_are_dropped`, `band_cells_use_theme_tints_only`, `window_around_a_pin_is_centred_and_held_inside_the_take`; `aura-ui` `pin_click_moves_sample_window_and_restarts_loop`, `pin_list_is_the_innermost_layer_and_closes_with_the_dock`. Snapshots checked at 1440×900 (labelled) and 1024×640 (dots).
+
+Not yet done: R1 and C6 across the whole size matrix (Slice 16), the `+N` list and a real mouse click checked by hand in the window, and pins at a zoomed-in view on a long take. The band sits on top of the lane's first 10 pt rather than as a separate strip, so the lane keeps its height.
+
 ---
 
 ## 10. Slice 16 — Acceptance, measurement and docs

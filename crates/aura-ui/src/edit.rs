@@ -48,9 +48,10 @@ use rune_kit::{ScrollBar, ScrollBarStyle};
 
 use crate::autosave::{self, Autosave, SaveState};
 use crate::cleanup_dock::{
-    CleanupSide, DockTier, LiveAudition, StartFrom, StrengthReadout, apply_strength,
-    coverage_caption, found_label, found_pass, found_summary, peek_toggle, start_options,
-    strength_knob, strength_readout,
+    BandTint, CleanupSide, DockTier, LiveAudition, PinCluster, StartFrom, StrengthReadout,
+    apply_strength, band_cells, coverage_caption, found_label, found_pass, found_summary,
+    layout_pins, peek_toggle, pin_spots, pins_are_dots, start_options, strength_knob,
+    strength_readout, window_around,
 };
 use crate::components::{
     ChipTone, SliderSpec, button_icon, button_primary, button_primary_toolbar, button_quiet,
@@ -346,6 +347,8 @@ pub struct State {
     cleanup_fine_open: bool,
     /// Whether the Start from menu is open (the narrow form of the control, CLN-18).
     cleanup_preset_menu: bool,
+    /// The open `+N` pin list: the merged pin's index and its spots (CLN-22).
+    cleanup_pin_menu: Option<(usize, Vec<aura_dsp::Spot>)>,
     /// The Auto-detect scan of the take (CLN-17).
     cleanup_scan: CleanupScan,
     /// The draft the dock opened with: the scan proposes only while it is untouched.
@@ -1539,6 +1542,7 @@ impl State {
             cleanup_expanded: Some(CleanupPass::Noise),
             cleanup_fine_open: false,
             cleanup_preset_menu: false,
+            cleanup_pin_menu: None,
             cleanup_scan: CleanupScan::Idle,
             cleanup_draft_initial: CleanupDraft::default(),
             cleanup_backend: aura_ai::selection(),
@@ -3205,6 +3209,7 @@ impl State {
         self.cleanup_expanded = Some(CleanupPass::Noise);
         self.cleanup_fine_open = false;
         self.cleanup_preset_menu = false;
+        self.cleanup_pin_menu = None;
         self.model_menu_open = false;
         self.cleanup_preview.borrow_mut().take();
         self.cleanup_window = self.cleanup_sample_window();
@@ -3225,6 +3230,7 @@ impl State {
         self.cleanup_scan = CleanupScan::Idle;
         self.cleanup_fine_open = false;
         self.cleanup_preset_menu = false;
+        self.cleanup_pin_menu = None;
         self.model_menu_open = false;
         self.cleanup_applying = false;
         self.cleanup_error = None;
@@ -3233,11 +3239,37 @@ impl State {
         self.stop_cleanup_audition();
     }
 
-    /// `Esc` in the dock (GLB-01): the innermost layer goes first. A Peek, then the preset menu,
-    /// then the model menu, then the Fine-tune sheet, then the dock itself, which reverts the draft.
+    /// A pin moves the sample window to the spot it marks (CLN-22). The draft and the monitor
+    /// stay; the loop restarts on the new render (D-29).
+    fn jump_cleanup_to(&mut self, secs: f32) {
+        self.cleanup_pin_menu = None;
+        let Some(window) = window_around(
+            secs,
+            self.take_frames(),
+            self.sample_rate,
+            CLEANUP_SAMPLE_SECS,
+        ) else {
+            return;
+        };
+        if self.cleanup_window == Some(window) {
+            return;
+        }
+        self.cleanup_window = Some(window);
+        self.cleanup_preview_due = None;
+        if self.cleanup_audition_is_playing() {
+            self.cleanup_listen = true;
+        }
+        self.stop_cleanup_audition();
+    }
+
+    /// `Esc` in the dock (GLB-01): the innermost layer goes first. A Peek, then the preset and
+    /// pin menus, then the model menu, then the Fine-tune sheet, then the dock itself, which
+    /// reverts the draft.
     fn dismiss_cleanup_layer(&mut self) {
         if let Some(previous) = self.cleanup_peek_from.take() {
             self.move_cleanup_monitor(previous);
+        } else if self.cleanup_pin_menu.take().is_some() {
+            // The pin list floats over the lane, so it is the innermost layer.
         } else if self.cleanup_preset_menu {
             self.cleanup_preset_menu = false;
         } else if self.model_menu_open {
@@ -5067,6 +5099,13 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
             .child(cleanup_preset_scrim::<S>(&theme))
             .child(cleanup_preset_popover::<S>(state, &theme));
     }
+    if state.cleanup_open
+        && let Some((index, spots)) = &state.cleanup_pin_menu
+    {
+        root = root
+            .child(cleanup_pin_scrim::<S>(&theme))
+            .child(cleanup_pin_popover::<S>(&theme, *index, spots));
+    }
     if state.export_open {
         root = root
             .child(export_scrim())
@@ -5270,6 +5309,23 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
         }
         if state.cleanup_peek_from.is_some() {
             lane = lane.child(cleanup_peek_pill(t, width));
+        }
+        // CLN-22: where the scan found trouble. Display only, and only while the dock is open.
+        if let Some(findings) = state.cleanup_findings() {
+            let (window_w, window_h) = cx.window_size();
+            let tier = DockTier::from_window(window_w, window_h);
+            lane = lane.child(cleanup_issue_band(t, findings, view, width));
+            let dots = pins_are_dots(tier, state.cleanup_fine_open, width);
+            let clusters = layout_pins(
+                &pin_spots(findings),
+                view.start_secs,
+                view.end_secs,
+                width,
+                dots,
+            );
+            for (index, cluster) in clusters.iter().enumerate() {
+                lane = lane.child(cleanup_pin::<S>(t, index, cluster, width));
+            }
         }
     }
 
@@ -8232,6 +8288,198 @@ fn cleanup_sample_band(
             .clip_soft(0.0)
             .inert()
             .child(region),
+    )
+}
+
+/// Height of the issue band along the top of the lane.
+const ISSUE_BAND_H: f32 = 10.0;
+/// Hit size of a pin, and the room its label may take (CLN-22; 32 pt minimum target).
+const PIN_HIT: f32 = 32.0;
+const PIN_LABELLED_W: f32 = 96.0;
+
+/// The issue band (CLN-22): one cell per scanned slice, tinted by its worst severity with the
+/// theme's warning and error tints and ruled underneath in their strong colours. Clean slices
+/// stay empty. It sits along the top of the lane, below the ruler, and is display only.
+fn cleanup_issue_band(t: &Theme, findings: &Findings, view: View, width: f32) -> El {
+    let mut band = el()
+        .key("cleanup-issue-band")
+        .absolute(0.0, 0.0)
+        .size(width, ISSUE_BAND_H)
+        .clip_soft(0.0)
+        .inert();
+    for cell in band_cells(findings, view.start_secs, view.end_secs, width) {
+        let (tint, ink) = match cell.tint {
+            BandTint::Warning => (t.warning_tint, t.warning),
+            BandTint::Error => (t.error_tint, t.error),
+        };
+        band = band.child(
+            el().absolute(cell.x0, 0.0)
+                .size(cell.x1 - cell.x0, ISSUE_BAND_H)
+                .fill(tint)
+                .child(
+                    el().absolute(0.0, ISSUE_BAND_H - 2.0)
+                        .size(cell.x1 - cell.x0, 2.0)
+                        .fill(ink.alpha(0.7)),
+                ),
+        );
+    }
+    band
+}
+
+/// One pin (CLN-22): a dot at the spot, named when there is room, or a `+N` dot for several that
+/// are too close to tell apart. A single pin moves the sample window there; a `+N` dot opens the
+/// list.
+fn cleanup_pin<S: Host>(t: &Theme, index: usize, cluster: &PinCluster, width: f32) -> El {
+    let worst = cluster
+        .spots
+        .iter()
+        .map(|spot| spot.severity)
+        .max()
+        .unwrap_or(Severity::None);
+    let ink = if worst == Severity::Strong {
+        t.error
+    } else {
+        t.warning
+    };
+    let merged = cluster.spots.len() > 1;
+    let first = cluster.spots[0];
+    let name = if merged {
+        format!("{} issues", cluster.spots.len())
+    } else {
+        format!("{}, {:?}", found_label(first.kind), first.severity)
+    };
+    let help = if merged {
+        format!("{name} close together: click to choose one")
+    } else {
+        format!(
+            "{name} at {}: click to audition here",
+            format_timecode(f64::from(first.secs))
+        )
+    };
+    let hit_w = if cluster.labelled {
+        PIN_LABELLED_W
+    } else {
+        PIN_HIT
+    };
+    let left = (cluster.x - PIN_HIT * 0.5).clamp(0.0, (width - hit_w).max(0.0));
+    let mark = if merged {
+        row()
+            .h(20.0)
+            .px(space::SM)
+            .center()
+            .radius(radius::FULL)
+            .fill(t.text)
+            .child(
+                text(format!("+{}", cluster.spots.len()))
+                    .nowrap()
+                    .font(t.ui(12.0, 600.0))
+                    .color(t.canvas),
+            )
+    } else {
+        row()
+            .size(12.0, 12.0)
+            .radius(radius::FULL)
+            .fill(ink)
+            .border(2.0, t.surface)
+    };
+    let mut pin = row()
+        .key(format!("cleanup-pin-{index}"))
+        .absolute(left, ISSUE_BAND_H + 4.0)
+        .size(hit_w, PIN_HIT)
+        .items_center()
+        .gap(space::XS)
+        .radius(radius::MD)
+        .fill(t.clear())
+        .role("button")
+        .label(&name)
+        .help(help)
+        .child(row().w(PIN_HIT).h_full().center().child(mark));
+    if cluster.labelled {
+        pin = pin.child(
+            row()
+                .px(space::XS)
+                .radius(radius::SM)
+                .fill(t.surface.alpha(0.85))
+                .child(
+                    text(found_label(first.kind))
+                        .nowrap()
+                        .font(t.ui(12.0, 500.0))
+                        .color(t.text),
+                ),
+        );
+    }
+    let spots = cluster.spots.clone();
+    pin.hover_motion(MOTION, MOTION)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.text)
+        .on_press_tx(move |s: &mut S, tx| {
+            let Some(state) = s.edit_state_mut() else {
+                return;
+            };
+            if spots.len() > 1 {
+                let open = state
+                    .cleanup_pin_menu
+                    .as_ref()
+                    .is_some_and(|(open, _)| *open == index);
+                state.cleanup_pin_menu = (!open).then(|| (index, spots.clone()));
+            } else {
+                state.jump_cleanup_to(spots[0].secs);
+                tx.wake_after(RENDER_POLL_INTERVAL);
+            }
+        })
+}
+
+/// A transparent cover that closes the `+N` list on a click anywhere else.
+fn cleanup_pin_scrim<S: Host>(t: &Theme) -> El {
+    el().absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(t.canvas.alpha(0.0))
+        .on_background_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.cleanup_pin_menu = None;
+            }
+        })
+}
+
+/// The `+N` list: one row per merged spot, opening below its pin.
+fn cleanup_pin_popover<S: Host>(t: &Theme, index: usize, spots: &[aura_dsp::Spot]) -> El {
+    let mut list = col().w(200.0).gap(2.0);
+    for (row_index, spot) in spots.iter().copied().enumerate() {
+        let label = format!(
+            "{} · {}",
+            found_label(spot.kind),
+            format_timecode(f64::from(spot.secs))
+        );
+        list = list.child(
+            row()
+                .key(format!("cleanup-pin-item-{row_index}"))
+                .h(32.0)
+                .w_full()
+                .px(space::SM)
+                .center_y()
+                .radius(radius::SM)
+                .fill(t.surface.alpha(0.0))
+                .role("button")
+                .label(&label)
+                .child(text(label).nowrap().font(t.ui(14.0, 500.0)).color(t.text))
+                .hover_fill(t.surface_subtle)
+                .hover_motion(MOTION, MOTION)
+                .focusable(true)
+                .focus_ring(2.0, 2.0, t.text)
+                .on_press_tx(move |s: &mut S, tx| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.jump_cleanup_to(spot.secs);
+                        tx.wake_after(RENDER_POLL_INTERVAL);
+                    }
+                }),
+        );
+    }
+    popover(t, list).w(216.0).anchored(
+        format!("cleanup-pin-{index}"),
+        Side::Bottom,
+        Align::Start,
+        6.0,
     )
 }
 
@@ -14092,6 +14340,81 @@ mod tests {
         state.settle_render();
         assert!(state.cleanup_findings().is_some());
         assert_eq!(state.cleanup_draft, mine, "the user's draft is kept");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pin_click_moves_sample_window_and_restarts_loop() {
+        let (mut state, path) = edit_state(hissy_take(20, 8_000), 8_000, "scan-pin-jump");
+        state.open_cleanup();
+        state.settle_render();
+        assert!(state.cleanup_findings().is_some());
+        assert_eq!(
+            state.cleanup_window,
+            Some((0, 56_000)),
+            "starts at the playhead"
+        );
+        assert!(
+            state.cleanup_audition_buffer().is_some(),
+            "the first sample is ready"
+        );
+        let draft = state.cleanup_draft;
+        let side = state.cleanup_preview_side;
+
+        state.jump_cleanup_to(15.0);
+        assert_eq!(
+            state.cleanup_window,
+            Some((92_000, 148_000)),
+            "7 s centred on the pin"
+        );
+        assert_eq!(state.cleanup_draft, draft, "the draft is kept");
+        assert_eq!(state.cleanup_preview_side, side, "the monitor is kept");
+        assert!(
+            state.cleanup_audition_buffer().is_none(),
+            "the old render no longer matches"
+        );
+        state.settle_render();
+        assert!(
+            state.cleanup_audition_buffer().is_some(),
+            "the new sample renders, and the loop restarts on it"
+        );
+        assert!(state.cleanup_listen, "the listen request survives the jump");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pin_list_is_the_innermost_layer_and_closes_with_the_dock() {
+        let (mut state, path) = edit_state(vec![0.1; 8_000], 8_000, "scan-pin-esc");
+        state.open_cleanup();
+        let spots = vec![
+            aura_dsp::Spot {
+                secs: 0.2,
+                kind: FindingKind::Hiss,
+                severity: Severity::Mild,
+            },
+            aura_dsp::Spot {
+                secs: 0.3,
+                kind: FindingKind::Rumble,
+                severity: Severity::Mild,
+            },
+        ];
+        state.cleanup_pin_menu = Some((0, spots.clone()));
+        state.cleanup_preset_menu = true;
+        state.dismiss_cleanup_layer();
+        assert!(state.cleanup_pin_menu.is_none(), "the pin list goes first");
+        assert!(state.cleanup_preset_menu && state.cleanup_open);
+
+        state.cleanup_pin_menu = Some((0, spots));
+        state.jump_cleanup_to(0.5);
+        assert!(
+            state.cleanup_pin_menu.is_none(),
+            "choosing a spot closes the list"
+        );
+        state.cleanup_pin_menu = Some((1, Vec::new()));
+        state.close_cleanup();
+        assert!(state.cleanup_pin_menu.is_none());
 
         let _ = std::fs::remove_file(&path);
     }

@@ -72,6 +72,15 @@ pub struct Spot {
     pub severity: Severity,
 }
 
+/// One scanned slice and the worst reading in it, for the issue band (Slice 15).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cell {
+    pub start_secs: f32,
+    pub end_secs: f32,
+    /// The worst of hiss, rumble and sibilance in this slice, read against its own floor.
+    pub severity: Severity,
+}
+
 /// What the scan found.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Findings {
@@ -92,6 +101,8 @@ pub struct Findings {
     pub take_secs: f32,
     /// The worst slice per kind, worst first.
     pub worst_spots: Vec<Spot>,
+    /// Every scanned slice with its worst severity, in time order (at most 12).
+    pub cells: Vec<Cell>,
 }
 
 /// Slice length and cap (D3): at most 12 × 5 s are ever read.
@@ -367,6 +378,7 @@ pub fn analyze(samples: &[f32], sample_rate: u32) -> Findings {
         slices: ranges.len(),
         take_secs,
         worst_spots: Vec::new(),
+        cells: Vec::new(),
     };
     if ranges.is_empty() {
         return findings;
@@ -411,6 +423,7 @@ pub fn analyze(samples: &[f32], sample_rate: u32) -> Findings {
 
     // The worst slice per kind, from each slice's own floor and bands.
     let mut spots = Vec::new();
+    let mut cell_severity = vec![Severity::None; ranges.len()];
     for kind in [
         FindingKind::Hiss,
         FindingKind::Rumble,
@@ -430,6 +443,7 @@ pub fn analyze(samples: &[f32], sample_rate: u32) -> Findings {
                 _ => read_frames(&own, local_floor).sibilance,
             };
             let secs = (start + end) as f32 * 0.5 / sample_rate as f32;
+            cell_severity[index] = cell_severity[index].max(severity);
             if severity > Severity::None && worst.is_none_or(|w| severity > w.severity) {
                 worst = Some(Spot {
                     secs,
@@ -442,6 +456,15 @@ pub fn analyze(samples: &[f32], sample_rate: u32) -> Findings {
     }
     spots.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.secs.total_cmp(&b.secs)));
     findings.worst_spots = spots;
+    findings.cells = ranges
+        .iter()
+        .zip(cell_severity)
+        .map(|(&(start, end), severity)| Cell {
+            start_secs: start as f32 / sample_rate as f32,
+            end_secs: end as f32 / sample_rate as f32,
+            severity,
+        })
+        .collect();
     findings
 }
 
@@ -778,5 +801,32 @@ mod tests {
             .unwrap_or_else(|| panic!("no hiss spot: {findings:?}"));
         assert!((10.0..15.0).contains(&spot.secs), "{spot:?}");
         assert!(spot.severity >= Severity::Moderate);
+    }
+
+    #[test]
+    fn cells_cover_each_slice_and_flag_the_noisy_one() {
+        let mut s = speech(20.0);
+        let (from, to) = (RATE as usize * 10, RATE as usize * 15);
+        let amp = 10.0_f32.powf(-40.0 / 20.0) * 3.0_f32.sqrt();
+        let mut rng = Rng(5);
+        for sample in &mut s[from..to] {
+            *sample += rng.next() * amp;
+        }
+        let findings = analyze(&s, RATE);
+        assert_eq!(findings.cells.len(), findings.slices);
+        assert_eq!(findings.cells.len(), 4);
+        for pair in findings.cells.windows(2) {
+            assert!(pair[0].end_secs <= pair[1].start_secs + 1e-3, "time order");
+        }
+        let noisy = findings.cells[2];
+        assert!((noisy.start_secs - 10.0).abs() < 0.01 && (noisy.end_secs - 15.0).abs() < 0.01);
+        assert!(noisy.severity >= Severity::Moderate, "{noisy:?}");
+        assert!(findings.cells[0].severity < noisy.severity);
+    }
+
+    #[test]
+    fn degenerate_input_has_no_cells() {
+        assert!(analyze(&[], RATE).cells.is_empty());
+        assert!(analyze(&[0.1; 100], 0).cells.is_empty());
     }
 }
