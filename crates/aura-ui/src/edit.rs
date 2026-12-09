@@ -56,9 +56,9 @@ use crate::cleanup_dock::{
 };
 use crate::components::{
     ChipTone, SliderSpec, button_icon, button_primary, button_primary_toolbar, button_quiet,
-    button_secondary, button_toolbar, button_with_icon, chip, input_field, menu_row, popover,
-    segmented, segmented_compact, segmented_with_disabled, slider, slider_track, title_bar_with,
-    toast_action, toggle, toggle_track,
+    button_secondary, button_toolbar, button_toolbar_icon, button_with_icon, chip, input_field,
+    menu_row, popover, segmented, segmented_compact, segmented_with_disabled, slider, slider_track,
+    title_bar_with, toast_action, toggle, toggle_track,
 };
 use crate::icons::{Glyph, icon, icon_at};
 use crate::library;
@@ -294,6 +294,8 @@ pub struct State {
     edge_drag_fixed: Option<usize>,
     /// Whether the Fade button's small menu is open (EDT-13).
     fade_menu: bool,
+    /// Whether the transport's speed dropdown (the narrow form of the speed ladder) is open.
+    speed_menu: bool,
     /// Whether the Silence button's popover is open (Silence selection + Truncate silence).
     silence_menu: bool,
     /// Whether the Truncate silence controls inside the Silence popover are expanded.
@@ -1516,6 +1518,7 @@ impl State {
             snap_indicator_until: None,
             edge_drag_fixed: None,
             fade_menu: false,
+            speed_menu: false,
             silence_menu: false,
             truncate_expanded: false,
             silence_settings: SilenceSettings::default(),
@@ -4310,6 +4313,14 @@ impl State {
         self.menu_open = false;
     }
 
+    /// A `--scene speed` hook: the transport's speed dropdown, open (narrow windows only).
+    pub fn scene_speed(&mut self) {
+        self.set_scene_selection();
+        self.speed_menu = true;
+        self.fade_menu = false;
+        self.menu_open = false;
+    }
+
     /// A `--scene icons-zoomed` hook: the 4× fade-icon legibility proof.
     pub fn scene_icons_zoomed(&mut self) {
         self.icon_proof = true;
@@ -5007,7 +5018,9 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Escape if bare => {
             if !tx.key_repeat() {
-                if state.fade_menu {
+                if state.speed_menu {
+                    state.speed_menu = false;
+                } else if state.fade_menu {
                     state.fade_menu = false;
                 } else if state.silence_menu {
                     state.close_silence_menu();
@@ -5071,6 +5084,11 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
         root = root
             .child(fade_scrim::<S>(&theme))
             .child(fade_popover::<S>(state, &theme));
+    }
+    if state.speed_menu && compact_chrome(cx.window_size().0) {
+        root = root
+            .child(speed_scrim::<S>(&theme))
+            .child(speed_popover::<S>(state, &theme));
     }
     if state.silence_menu {
         root = root
@@ -5602,7 +5620,9 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
     }
     let timeline = timeline.child(ruler_row).child(lane);
     if !state.cleanup_open {
-        return body.child(timeline).child(transport_bar::<S>(state, t));
+        return body
+            .child(timeline)
+            .child(transport_bar::<S>(state, t, cx.window_size().0));
     }
 
     // The Cleanup dock (D-28): the timeline keeps the remaining height and stays live; the
@@ -5620,7 +5640,7 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
     }
     body.child(stage)
         .child(cleanup_dock::<S>(state, t, layout))
-        .child(transport_bar::<S>(state, t))
+        .child(transport_bar::<S>(state, t, window_w))
 }
 
 /// The zoomed overview strip above the ruler (Slice 6): the whole take in miniature, the
@@ -5779,9 +5799,9 @@ fn primary_action<S: Host>(state: &State, t: &Theme) -> El {
 
 /// The `Clean up audio` toolbar button (EDT-15): opens the Cleanup sheet before and after the
 /// first apply, so the applied settings stay reachable (CLN-11).
-fn cleanup_action<S: Host>(state: &State, t: &Theme) -> El {
+fn cleanup_action<S: Host>(state: &State, t: &Theme, compact: bool) -> El {
     let enabled = state.has_take();
-    let mut button = button_toolbar(t, Glyph::Cleanup, "Clean up audio", !enabled)
+    let mut button = toolbar_button(t, compact, Glyph::Cleanup, "Clean up audio", !enabled)
         .key("toolbar-cleanup")
         .help("Clean up audio")
         .help_keys(["C"]);
@@ -5912,6 +5932,26 @@ pub(crate) const COMPACT_READOUT_AT: f32 = 1_180.0;
 /// The readout's widest allowed box, in both forms; it truncates before it can push a button.
 const READOUT_MAX_WIDTH: f32 = 360.0;
 
+/// At or below this window width the chrome shows icons instead of words: the toolbar verbs and
+/// `Clean up audio` lose their labels, the transport's `Loop` becomes a glyph and the speed ladder
+/// becomes a dropdown. `Export audio →` always keeps its label. Above it every control is
+/// labelled, as in the reference.
+pub(crate) const COMPACT_CHROME_AT: f32 = 1_300.0;
+
+/// Whether a window `width` gets the icon-only chrome. Pure, so the boundary is testable.
+pub fn compact_chrome(width: f32) -> bool {
+    width <= COMPACT_CHROME_AT
+}
+
+/// A toolbar verb: labelled on a wide window, a 32 pt icon square on a narrow one.
+fn toolbar_button(t: &Theme, compact: bool, glyph: Glyph, label: &str, disabled: bool) -> El {
+    if compact {
+        button_toolbar_icon(t, glyph, label, disabled)
+    } else {
+        button_toolbar(t, glyph, label, disabled)
+    }
+}
+
 /// The readout form for a window `width`. Pure, so the boundary is testable without a view.
 pub fn readout_form(width: f32) -> ReadoutForm {
     if width <= COMPACT_READOUT_AT {
@@ -5964,19 +6004,22 @@ fn toolbar<S: Host>(state: &State, t: &Theme, width: f32) -> El {
         .fill(t.canvas)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline);
 
+    let compact = compact_chrome(width);
     for item in toolbar_items(state) {
         bar = match item {
             ToolbarItem::Trim => bar.child(toolbar_action::<S>(
                 t,
                 state,
+                compact,
                 EditAction::Trim,
                 Glyph::Trim,
                 "toolbar-trim",
             )),
-            ToolbarItem::Fade => bar.child(fade_button::<S>(state, t)),
+            ToolbarItem::Fade => bar.child(fade_button::<S>(state, t, compact)),
             ToolbarItem::Normalize => bar.child(toolbar_action::<S>(
                 t,
                 state,
+                compact,
                 EditAction::Normalize,
                 Glyph::Normalize,
                 "toolbar-normalize",
@@ -5984,12 +6027,13 @@ fn toolbar<S: Host>(state: &State, t: &Theme, width: f32) -> El {
             ToolbarItem::Delete => bar.child(toolbar_action::<S>(
                 t,
                 state,
+                compact,
                 EditAction::Delete,
                 Glyph::Delete,
                 "toolbar-delete",
             )),
-            ToolbarItem::Silence => bar.child(silence_button::<S>(state, t)),
-            ToolbarItem::Marker => bar.child(marker_button::<S>(state, t)),
+            ToolbarItem::Silence => bar.child(silence_button::<S>(state, t, compact)),
+            ToolbarItem::Marker => bar.child(marker_button::<S>(state, t, compact)),
             ToolbarItem::Divider => {
                 bar.child(el().key("toolbar-divider").w(1.0).h(20.0).fill(t.hairline))
             }
@@ -6013,7 +6057,7 @@ fn toolbar<S: Host>(state: &State, t: &Theme, width: f32) -> El {
                 )
             }
             ToolbarItem::Spacer => bar.child(el().grow(1.0)),
-            ToolbarItem::Cleanup => bar.child(cleanup_action::<S>(state, t)),
+            ToolbarItem::Cleanup => bar.child(cleanup_action::<S>(state, t, compact)),
             ToolbarItem::Primary => bar.child(primary_action::<S>(state, t)),
         };
     }
@@ -6024,12 +6068,13 @@ fn toolbar<S: Host>(state: &State, t: &Theme, width: f32) -> El {
 fn toolbar_action<S: Host>(
     t: &Theme,
     state: &State,
+    compact: bool,
     action: EditAction,
     glyph: Glyph,
     key: &'static str,
 ) -> El {
     let enabled = state.action_enabled(action);
-    let mut button = button_toolbar(t, glyph, action.label(), !enabled)
+    let mut button = toolbar_button(t, compact, glyph, action.label(), !enabled)
         .key(key)
         .help_keys([action.shortcut()]);
     if enabled {
@@ -6045,9 +6090,9 @@ fn toolbar_action<S: Host>(
 }
 
 /// The `Fade` button: a half-filled level box, opening the two fade actions.
-fn fade_button<S: Host>(state: &State, t: &Theme) -> El {
+fn fade_button<S: Host>(state: &State, t: &Theme, compact: bool) -> El {
     let enabled = state.has_take();
-    let mut button = button_toolbar(t, Glyph::FadeLevel, "Fade", !enabled)
+    let mut button = toolbar_button(t, compact, Glyph::FadeLevel, "Fade", !enabled)
         .key("fade-trigger")
         .help("Fade in or fade out")
         .help_keys(["F"]);
@@ -6066,9 +6111,9 @@ fn fade_button<S: Host>(state: &State, t: &Theme) -> El {
 
 /// The `Silence` toolbar button: opens a popover offering `Silence selection` (`Backspace`) and
 /// `Truncate silence…` (automatic dead-air shortening with live preview).
-fn silence_button<S: Host>(state: &State, t: &Theme) -> El {
+fn silence_button<S: Host>(state: &State, t: &Theme, compact: bool) -> El {
     let enabled = state.has_take();
-    let mut button = button_toolbar(t, Glyph::Silence, "Silence", !enabled)
+    let mut button = toolbar_button(t, compact, Glyph::Silence, "Silence", !enabled)
         .key("toolbar-silence")
         .help("Silence selection or truncate long pauses")
         .help_keys(["Backspace"]);
@@ -6083,9 +6128,9 @@ fn silence_button<S: Host>(state: &State, t: &Theme) -> El {
 }
 
 /// The `Marker` toolbar button (`B`): drops a bookmark at the current playhead.
-fn marker_button<S: Host>(state: &State, t: &Theme) -> El {
+fn marker_button<S: Host>(state: &State, t: &Theme, compact: bool) -> El {
     let enabled = state.has_take();
-    let mut button = button_toolbar(t, Glyph::Marker, "Marker", !enabled)
+    let mut button = toolbar_button(t, compact, Glyph::Marker, "Marker", !enabled)
         .key("toolbar-marker")
         .help("Drop marker at playhead")
         .help_keys(["B"]);
@@ -6451,29 +6496,21 @@ fn fade_scrim<S: Host>(t: &Theme) -> El {
         })
 }
 
-/// The overflow menu's items, in order. The bar's removed controls and the way back to Record
-/// all live here (Export, history and zoom), so nothing is unreachable.
+/// The overflow menu's items, in order: history, Export and the way back to Record. Zoom lives
+/// in the transport bar, so it is not repeated here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverflowItem {
     Undo,
     Redo,
     Export,
-    ZoomIn,
-    ZoomOut,
-    Fit,
-    ZoomSelection,
     Record,
 }
 
-pub fn overflow_items() -> [OverflowItem; 8] {
+pub fn overflow_items() -> [OverflowItem; 4] {
     [
         OverflowItem::Undo,
         OverflowItem::Redo,
         OverflowItem::Export,
-        OverflowItem::ZoomIn,
-        OverflowItem::ZoomOut,
-        OverflowItem::Fit,
-        OverflowItem::ZoomSelection,
         OverflowItem::Record,
     ]
 }
@@ -6483,16 +6520,11 @@ pub fn overflow_items() -> [OverflowItem; 8] {
 fn overflow_menu<S: Host>(state: &State, t: &Theme, theme_choice: Option<bool>) -> El {
     let mut list = col().w(236.0).gap(2.0);
     for item in overflow_items() {
-        match item {
-            OverflowItem::ZoomIn => {
-                list = list
-                    .child(menu_divider(t))
-                    .child(zoom_readout(t, state.zoom_percent));
-            }
-            OverflowItem::Undo | OverflowItem::Export | OverflowItem::Record => {
-                list = list.child(menu_divider(t));
-            }
-            _ => {}
+        if matches!(
+            item,
+            OverflowItem::Undo | OverflowItem::Export | OverflowItem::Record
+        ) {
+            list = list.child(menu_divider(t));
         }
         list = list.child(overflow_entry::<S>(state, t, item));
     }
@@ -6590,38 +6622,9 @@ fn output_device_row<S: Host>(
         })
 }
 
-/// The compact zoom value kept inside the menu (EDT-25).
-fn zoom_readout(t: &Theme, percent: f64) -> El {
-    row()
-        .h(28.0)
-        .w_full()
-        .px(space::SM)
-        .gap(space::SM)
-        .items_center()
-        .role("status")
-        .label(format!("Zoom {percent:.0}%"))
-        .child(icon(Glyph::Fit, t.text_muted))
-        .child(
-            text("Zoom")
-                .nowrap()
-                .grow(1.0)
-                .font(t.ui(14.0, 500.0))
-                .color(t.text_muted),
-        )
-        .child(
-            text(format!("{percent:.0}%"))
-                .nowrap()
-                .font(t.mono(12.0, 500.0))
-                .color(t.text),
-        )
-}
-
 /// One overflow row, with its glyph and the state that decides whether it can run.
 fn overflow_entry<S: Host>(state: &State, t: &Theme, item: OverflowItem) -> El {
     let has_take = state.has_take();
-    let has_selection = state
-        .selection
-        .is_some_and(|selection| !selection.is_empty());
     match item {
         OverflowItem::Undo => menu_row::<S>(
             t,
@@ -6660,53 +6663,6 @@ fn overflow_entry<S: Host>(state: &State, t: &Theme, item: OverflowItem) -> El {
                     state.menu_open = false;
                     state.open_export();
                     tx.wake_after(Duration::from_millis(16));
-                }
-            },
-        ),
-        OverflowItem::ZoomIn => menu_row::<S>(
-            t,
-            Glyph::ZoomIn,
-            "Zoom in",
-            "overflow-zoom-in",
-            has_take && state.zoom_percent < MAX_ZOOM - 1e-9,
-            |s, _tx| {
-                if let Some(state) = s.edit_state_mut() {
-                    state.menu_open = false;
-                    state.zoom_step(true);
-                }
-            },
-        ),
-        OverflowItem::ZoomOut => menu_row::<S>(
-            t,
-            Glyph::ZoomOut,
-            "Zoom out",
-            "overflow-zoom-out",
-            has_take && state.zoom_percent > MIN_ZOOM + 1e-9,
-            |s, _tx| {
-                if let Some(state) = s.edit_state_mut() {
-                    state.menu_open = false;
-                    state.zoom_step(false);
-                }
-            },
-        ),
-        OverflowItem::Fit => {
-            menu_row::<S>(t, Glyph::Fit, "Fit", "overflow-fit", has_take, |s, _tx| {
-                if let Some(state) = s.edit_state_mut() {
-                    state.menu_open = false;
-                    state.zoom_fit();
-                }
-            })
-        }
-        OverflowItem::ZoomSelection => menu_row::<S>(
-            t,
-            Glyph::ZoomSelection,
-            "Zoom to selection",
-            "overflow-zoom-selection",
-            has_selection,
-            |s, _tx| {
-                if let Some(state) = s.edit_state_mut() {
-                    state.menu_open = false;
-                    state.zoom_to_selection();
                 }
             },
         ),
@@ -9867,8 +9823,10 @@ pub(crate) fn ruler_ticks_el(t: &Theme, view: View, width: f32) -> El {
 }
 
 /// The bottom transport bar: play/pause, the mono timecode, optional marker jump controls, and
-/// clip gain (EDT-19). Zoom lives in the toolbar.
-fn transport_bar<S: Host>(state: &State, t: &Theme) -> El {
+/// clip gain (EDT-19). The zoom controls (EDT-25) sit beside the speed control. On a narrow
+/// window (`compact_chrome`) `Loop` is a glyph and the speed ladder is a dropdown.
+fn transport_bar<S: Host>(state: &State, t: &Theme, width: f32) -> El {
+    let compact = compact_chrome(width);
     let mut bar = row()
         .w_full()
         .h(TRANSPORT_HEIGHT)
@@ -9887,8 +9845,14 @@ fn transport_bar<S: Host>(state: &State, t: &Theme) -> El {
     // Slice 7: loop the selection (`L`) and the natural-pitch speed ladder.
     bar = bar
         .child(el().w(1.0).h(20.0).fill(t.hairline))
-        .child(loop_button::<S>(state, t))
-        .child(speed_control::<S>(state, t));
+        .child(loop_button::<S>(state, t, compact))
+        .child(if compact {
+            speed_dropdown::<S>(state, t)
+        } else {
+            speed_control::<S>(state, t)
+        })
+        .child(el().w(1.0).h(20.0).fill(t.hairline))
+        .child(zoom_controls::<S>(state, t));
     if !state.markers().is_empty() {
         bar = bar.child(marker_jump_controls::<S>(state, t));
     }
@@ -9905,16 +9869,17 @@ fn transport_bar<S: Host>(state: &State, t: &Theme) -> El {
 
 /// The `↻ Loop` toggle in the transport bar (`L`): tinted with the selection tint and
 /// signal ink while a looped selection is playing back (Slice 7).
-fn loop_button<S: Host>(state: &State, t: &Theme) -> El {
+fn loop_button<S: Host>(state: &State, t: &Theme, compact: bool) -> El {
     let on = state.loop_enabled;
     let fill = if on { t.selection_tint } else { t.surface };
     let border = if on { t.signal } else { t.hairline };
     let ink = if on { t.signal } else { t.text };
-    row()
-        .h(30.0)
-        .px(space::SM + 2.0)
-        .gap(space::XS + 2.0)
-        .center()
+    let face = if compact {
+        row().size(32.0, 30.0)
+    } else {
+        row().h(30.0).px(space::SM + 2.0).gap(space::XS + 2.0)
+    };
+    face.center()
         .radius(radius::SM)
         .fill(fill)
         .border(1.0, border)
@@ -9932,19 +9897,23 @@ fn loop_button<S: Host>(state: &State, t: &Theme) -> El {
                 state.toggle_loop();
             }
         })
-        .child(text("↻ Loop").nowrap().font(t.ui(12.0, 500.0)).color(ink))
         .child(
+            text(if compact { "↻" } else { "↻ Loop" })
+                .nowrap()
+                .font(t.ui(if compact { 16.0 } else { 12.0 }, 500.0))
+                .color(ink),
+        )
+        .children((!compact).then(|| {
             text("L")
                 .nowrap()
                 .font(t.mono(11.0, 500.0))
-                .color(ink.alpha(0.75)),
-        )
+                .color(ink.alpha(0.75))
+        }))
 }
 
 /// The compact `1× / 1.25× / 1.5× / 2×` speed switch in the transport bar. It changes
 /// playback speed only: the take, its length and the edit list never change (Slice 7).
 fn speed_control<S: Host>(state: &State, t: &Theme) -> El {
-    const LABELS: [&str; 4] = ["1×", "1.25×", "1.5×", "2×"];
     let selected = PLAYBACK_RATES
         .iter()
         .position(|rate| (*rate - state.playback_rate).abs() < 0.01)
@@ -9954,7 +9923,7 @@ fn speed_control<S: Host>(state: &State, t: &Theme) -> El {
         .items_center()
         .child(segmented::<S>(
             t,
-            &LABELS,
+            &SPEED_LABELS,
             selected,
             "Playback speed",
             !state.has_take(),
@@ -9964,6 +9933,202 @@ fn speed_control<S: Host>(state: &State, t: &Theme) -> El {
                 }
             },
         ))
+}
+
+/// The playback speed's label, as the ladder and the dropdown both write it.
+const SPEED_LABELS: [&str; 4] = ["1×", "1.25×", "1.5×", "2×"];
+
+/// The narrow form of the speed ladder: the current speed and a chevron, opening
+/// [`speed_popover`] upward. It changes playback speed only, like [`speed_control`].
+fn speed_dropdown<S: Host>(state: &State, t: &Theme) -> El {
+    let selected = PLAYBACK_RATES
+        .iter()
+        .position(|rate| (*rate - state.playback_rate).abs() < 0.01)
+        .unwrap_or(0);
+    let enabled = state.has_take();
+    let mut trigger = row()
+        .key("transport-speed")
+        .h(30.0)
+        .px(space::SM + 2.0)
+        .gap(space::XS + 2.0)
+        .items_center()
+        .radius(radius::SM)
+        .fill(t.surface)
+        .border(1.0, t.hairline)
+        .role("button")
+        .label(format!("Playback speed {}", SPEED_LABELS[selected]))
+        .help("Playback speed")
+        .child(
+            text(SPEED_LABELS[selected])
+                .nowrap()
+                .font(t.mono(12.0, 500.0))
+                .color(t.text),
+        )
+        .child(
+            icon(Glyph::ChevronDown, t.text_muted).rotate(if state.speed_menu {
+                std::f32::consts::PI
+            } else {
+                0.0
+            }),
+        );
+    if enabled {
+        trigger = trigger
+            .hover_fill(t.surface_subtle)
+            .press_fill(t.neutral_90)
+            .hover_motion(MOTION, MOTION)
+            .press_motion(MOTION, MOTION)
+            .focusable(true)
+            .focus_ring(2.0, 2.0, t.text)
+            .on_press(|s: &mut S| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.speed_menu = !state.speed_menu;
+                }
+            });
+    } else {
+        trigger = trigger.disabled(true).focusable(false).opacity(0.4);
+    }
+    trigger
+}
+
+/// The speed dropdown's menu: the four speeds with the current one ticked.
+fn speed_popover<S: Host>(state: &State, t: &Theme) -> El {
+    let mut list = col().w(120.0).gap(2.0);
+    for (index, label) in SPEED_LABELS.into_iter().enumerate() {
+        let on = (PLAYBACK_RATES[index] - state.playback_rate).abs() < 0.01;
+        list = list.child(
+            row()
+                .key(format!("transport-speed-{index}"))
+                .h(32.0)
+                .w_full()
+                .px(space::SM)
+                .gap(space::SM)
+                .center_y()
+                .radius(radius::SM)
+                .fill(t.surface.alpha(0.0))
+                .role("button")
+                .label(format!("Speed {label}"))
+                .child(
+                    text(label)
+                        .nowrap()
+                        .grow(1.0)
+                        .font(t.mono(12.0, 500.0))
+                        .color(t.text),
+                )
+                .child(if on {
+                    icon(Glyph::Check, t.text)
+                } else {
+                    el().size(16.0, 16.0)
+                })
+                .hover_fill(t.surface_subtle)
+                .press_fill(t.neutral_90)
+                .hover_motion(MOTION, MOTION)
+                .press_motion(MOTION, MOTION)
+                .focusable(true)
+                .focus_ring(2.0, 2.0, t.text)
+                .on_press(move |s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.speed_menu = false;
+                        state.set_playback_rate(PLAYBACK_RATES[index]);
+                    }
+                }),
+        );
+    }
+    popover(t, list)
+        .w(136.0)
+        .anchored("transport-speed", Side::Top, Align::Start, 6.0)
+}
+
+/// A transparent cover that closes the speed dropdown on a click anywhere else.
+fn speed_scrim<S: Host>(t: &Theme) -> El {
+    el().absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(t.canvas.alpha(0.0))
+        .on_background_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.speed_menu = false;
+            }
+        })
+}
+
+/// The zoom controls in the transport bar (EDT-25): out, the zoom level as a number, in, Fit and
+/// Zoom to selection, all as icons. They call the same methods as `-`, `+`, `0` and `Shift+Z`.
+fn zoom_controls<S: Host>(state: &State, t: &Theme) -> El {
+    let has_take = state.has_take();
+    let has_selection = state
+        .selection
+        .is_some_and(|selection| !selection.is_empty());
+    let zoom_button = |glyph: Glyph, label: &str, key: &str, keys: &str, enabled: bool| {
+        button_icon(t, glyph, label, Some(keys), !enabled)
+            .key(key.to_owned())
+            .size(30.0, 30.0)
+    };
+    row()
+        .key("transport-zoom")
+        .gap(space::XS)
+        .items_center()
+        .child(
+            zoom_button(
+                Glyph::ZoomOut,
+                "Zoom out",
+                "transport-zoom-out",
+                "-",
+                has_take && state.zoom_percent > MIN_ZOOM + 1e-9,
+            )
+            .on_press(|s: &mut S| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.zoom_step(false);
+                }
+            }),
+        )
+        .child(
+            text(format!("{:.0}%", state.zoom_percent))
+                .key("transport-zoom-level")
+                .nowrap()
+                .w(48.0)
+                .align(Align::Center)
+                .font(t.mono(12.0, 500.0))
+                .color(t.text)
+                .role("status")
+                .label(format!("Zoom {:.0}%", state.zoom_percent)),
+        )
+        .child(
+            zoom_button(
+                Glyph::ZoomIn,
+                "Zoom in",
+                "transport-zoom-in",
+                "+",
+                has_take && state.zoom_percent < MAX_ZOOM - 1e-9,
+            )
+            .on_press(|s: &mut S| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.zoom_step(true);
+                }
+            }),
+        )
+        .child(
+            zoom_button(Glyph::Fit, "Fit", "transport-zoom-fit", "0", has_take).on_press(
+                |s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.zoom_fit();
+                    }
+                },
+            ),
+        )
+        .child(
+            zoom_button(
+                Glyph::ZoomSelection,
+                "Zoom to selection",
+                "transport-zoom-selection",
+                "Shift+Z",
+                has_selection,
+            )
+            .on_press(|s: &mut S| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.zoom_to_selection();
+                }
+            }),
+        )
 }
 
 /// Compact `‹ ⚑ i / N ›` marker navigator in the transport bar (`[` / `]`).
@@ -16320,32 +16485,25 @@ mod tests {
     }
 
     #[test]
-    fn the_overflow_carries_history_export_and_zoom() {
-        let expected = [
-            OverflowItem::Undo,
-            OverflowItem::Redo,
-            OverflowItem::Export,
-            OverflowItem::ZoomIn,
-            OverflowItem::ZoomOut,
-            OverflowItem::Fit,
-            OverflowItem::ZoomSelection,
-            OverflowItem::Record,
-        ];
-        assert_eq!(overflow_items(), expected);
-        for item in [
-            OverflowItem::Undo,
-            OverflowItem::Redo,
-            OverflowItem::Export,
-            OverflowItem::ZoomIn,
-            OverflowItem::ZoomOut,
-            OverflowItem::Fit,
-            OverflowItem::ZoomSelection,
-        ] {
-            expected
-                .iter()
-                .position(|found| *found == item)
-                .unwrap_or_else(|| panic!("the menu builds {item:?}"));
-        }
+    fn the_overflow_carries_history_export_and_record_only() {
+        assert_eq!(
+            overflow_items(),
+            [
+                OverflowItem::Undo,
+                OverflowItem::Redo,
+                OverflowItem::Export,
+                OverflowItem::Record,
+            ],
+            "zoom moved to the transport bar"
+        );
+    }
+
+    #[test]
+    fn narrow_windows_get_icon_only_chrome() {
+        assert!(compact_chrome(1_024.0));
+        assert!(compact_chrome(COMPACT_CHROME_AT));
+        assert!(!compact_chrome(COMPACT_CHROME_AT + 1.0));
+        assert!(!compact_chrome(1_920.0));
     }
 
     #[test]

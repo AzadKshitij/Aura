@@ -180,6 +180,25 @@ pub fn button_toolbar(t: &Theme, glyph: Glyph, label: &str, disabled: bool) -> E
     interact(body, t, disabled)
 }
 
+/// [`button_toolbar`] without its label, for a narrow window: a 32 pt square with the glyph
+/// centred. The label stays as the accessible name and the tooltip, so nothing is lost.
+pub fn button_toolbar_icon(t: &Theme, glyph: Glyph, label: &str, disabled: bool) -> El {
+    let mut body = row()
+        .size(32.0, 32.0)
+        .radius(radius::SM)
+        .center()
+        .fill(t.surface)
+        .border(1.0, t.hairline)
+        .role("button")
+        .label(label)
+        .help(label)
+        .child(icon(glyph, t.text));
+    if !disabled {
+        body = body.hover_fill(t.surface_subtle).press_fill(t.neutral_90);
+    }
+    interact(body, t, disabled)
+}
+
 /// One 32 pt menu row with a 16 pt leading icon. Disabled rows dim icon and label together.
 pub fn menu_row<S: 'static>(
     t: &Theme,

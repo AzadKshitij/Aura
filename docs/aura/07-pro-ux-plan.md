@@ -339,7 +339,7 @@ Create `crates/aura-dsp/src/timescale.rs` and export `pub use timescale::{PLAYBA
    - Right after the mono timecode, add:
      - A hairline divider (`w(1.0).h(20.0).fill(t.hairline)`).
      - `↻ Loop` button (key `"transport-loop"`, tooltip `"Loop selection"`, help key `"L"`, tinted with `t.selection_tint` + `t.signal` text/border when `state.loop_enabled`).
-     - Compact segmented speed control (`1×`, `1.25×`, `1.5×`, `2×`, key `"transport-speed"`) calling `state.set_playback_rate(...)`.
+     - Compact segmented speed control (`1×`, `1.25×`, `1.5×`, `2×`, key `"transport-speed"`) calling `state.set_playback_rate(...)`. At or below 1300 pt (D-33) `Loop` is a glyph and this control is a dropdown opening upward, with the same key.
 
 ### 4.5 Required Unit Tests (Slice 7)
 

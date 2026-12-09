@@ -330,6 +330,14 @@ impl State {
         }
     }
 
+    /// A `--scene speed` hook: open the transport's speed dropdown for a snapshot.
+    pub fn scene_speed(&mut self) {
+        self.settle_open();
+        if let Screen::Edit(edit) = &mut self.screen {
+            edit.scene_speed();
+        }
+    }
+
     /// A `--scene icons-zoomed` hook: the 4Ã— fade-icon proof card for a snapshot.
     pub fn scene_icons_zoomed(&mut self) {
         if let Screen::Edit(edit) = &mut self.screen {
