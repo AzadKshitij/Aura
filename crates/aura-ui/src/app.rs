@@ -9,13 +9,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rune::color::Color;
-use rune::{Cx, El, FileDialogOptions, Key, KeyEvent, Tx, col, el, row, text};
+use rune::{Cx, El, Key, KeyEvent, Tx, col, el, row, text};
 
 use crate::components::{button_primary, button_secondary, sheet};
 use crate::edit;
 use crate::library;
 use crate::record;
 use crate::theme::{Theme, initial_dark, radius, space};
+use crate::window;
 
 /// How often the UI wakes while a take is opening on a worker, so the page repaints and the result
 /// is picked up promptly (D-18). Inside the 16â€“50 ms the objective allows.
@@ -107,6 +108,24 @@ impl State {
             // A real screen stays the one a failure or a cancel returns to; an opening never
             // replaces it.
             screen => self.return_screen = Some(Box::new(screen)),
+        }
+    }
+
+    /// Open `path` in another Aura window; this window keeps its take. A project another window
+    /// already holds is refused here, with the reason, rather than in a window that opens only to
+    /// close again.
+    fn open_in_window(&mut self, path: &Path) {
+        if let Some(project) = window::project_behind(path)
+            && window::ProjectLock::is_held(&project)
+        {
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            self.notice(format!("Could not open {name}: {}", window::OPEN_ELSEWHERE));
+            return;
+        }
+        if let Err(error) = window::spawn_window(path) {
+            self.notice(format!("Could not open a new window: {error}"));
         }
     }
 
@@ -429,6 +448,10 @@ impl edit::Host for State {
         self.show_record();
     }
 
+    fn open_in_new_window(&mut self, path: PathBuf) {
+        self.open_in_window(&path);
+    }
+
     /// The Edit menu's `Appearance` switch, applied to the whole window (Slice 10).
     fn set_theme(&mut self, dark: Option<bool>) {
         self.choose_theme(dark);
@@ -484,7 +507,8 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    // Ctrl+O opens a recording from either screen (REC-12), through one picker.
+    // Ctrl+O opens a recording from either screen (REC-12), through one picker. On Edit the pick
+    // opens in another window, so the take being edited stays where it is (IMP-06).
     if edit::is_command_key(event, 'o') {
         if !tx.key_repeat() {
             if let Err(reason) = state.block_reason() {
@@ -494,16 +518,16 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             if let Screen::Record(record) = &mut state.screen {
                 record.close_overlays();
             }
-            let options = FileDialogOptions {
-                title: "Open recording".to_owned(),
-                ..FileDialogOptions::default()
-            }
-            .filter("Audio or project", &["wav", "flac", "mp3", "aura"]);
-            tx.open_file(options, |s: &mut State, result, _| match result {
-                Ok(Some(path)) => s.open_file(&path),
-                Ok(None) => {}
-                Err(error) => s.notice(error.to_string()),
-            });
+            let in_new_window = matches!(state.screen, Screen::Edit(_));
+            tx.open_file(
+                window::open_dialog_options(),
+                move |s: &mut State, result, _| match result {
+                    Ok(Some(path)) if in_new_window => s.open_in_window(&path),
+                    Ok(Some(path)) => s.open_file(&path),
+                    Ok(None) => {}
+                    Err(error) => s.notice(error.to_string()),
+                },
+            );
         }
         return true;
     }

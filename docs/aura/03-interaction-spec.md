@@ -137,7 +137,8 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 - **IMP-03 Caps.** An import is refused before any working file is written when the decoded audio exceeds 2 hours, or the input file exceeds 4 GiB. The refusal is one inline row naming the cap. A failed or cancelled import writes no working file and leaves the user on the screen they were on.
 - **IMP-04 Drop.** A drop anywhere on the window opens the file; while a file is dragged over the window it shows the `Drop to open` overlay (delta 10). One file per drop. The drop is rejected with one inline reason and the current screen kept when it carries several files, a folder, an unsupported type, while recording, or while a sheet is open. On Edit with a take loaded it asks first â€” `Cancel` keeps the take, `Open` switches (GLB-04, delta 11).
 - **IMP-05 Recent and launch.** `Recent` lists up to 5 projects across recordings and imports, newest first, each with its name and folder. A launch with no arguments starts on Record (D-26); `Recent` is the way back to the last project.
-- **IMP-06 Open command.** `Ctrl+O` and the Record overflow's `Open recordingâ€¦` open the native file picker filtered to WAV, FLAC, MP3 and `.aura`. Neither asks to replace: the take stays saved and the opened project takes the window.
+- **IMP-06 Open command.** `Ctrl+O` and the `Open recording…` entry of the Record and Edit overflows open the native file picker filtered to WAV, FLAC, MP3 and `.aura`. On Record the pick takes the window. On Edit it opens in a new window and the take being edited stays open and untouched (D-34). Neither asks to replace.
+- **IMP-07 Windows.** Every window is its own process with its own take (MOD-01); any number can be open. A project is edited by one window at a time: asking for a project another window holds is refused with `Could not open <name>: it is already open in an Aura window.`, and an audio file with no project yet opens as a new working copy (IMP-02).
 
 ## First run
 
@@ -161,7 +162,7 @@ first run: they download only from a press in the Cleanup model list (D-20).
 | `Delete` / `Backspace` | Ripple delete / silence |
 | `T` / `F` / `N` / `C` | Trim / fade / normalize / cleanup |
 | `Ctrl+E` | Export |
-| `Ctrl+O` | Open a recording or project |
+| `Ctrl+O` | Open a recording or project (a new window on Edit) |
 | `+` / `âˆ’` / `0` / `Shift+Z` | Zoom in / out / fit / to selection |
 | `Home` / `End` | Start / end |
 | `â†` / `â†’` | Nudge 10 ms (`Shift` 1 s) |

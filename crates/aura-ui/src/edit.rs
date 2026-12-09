@@ -181,6 +181,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ("Delete / Backspace", "Ripple delete / silence"),
             ("B", "Drop marker at playhead"),
             ("Ctrl+E", "Export audio"),
+            ("Ctrl+O", "Open a recording in a new window"),
             ("+ / - / 0 / Shift+Z", "Zoom in / out / fit / to selection"),
             ("?", "Keyboard shortcuts"),
         ],
@@ -263,6 +264,8 @@ pub struct State {
     name: String,
     /// Debounced write of the edit list to `<take>.aura` (MOD-04).
     autosave: Autosave,
+    /// Held while this window edits its project, so no other window opens the same one.
+    project_lock: Option<crate::window::ProjectLock>,
     /// An inline, non-modal load notice (an adjacent project that could not be read).
     notice: Option<String>,
     sample_rate: u32,
@@ -1392,10 +1395,25 @@ impl Opening {
         }
         let outcome = self.shared.take_outcome();
         Some(match outcome {
-            Some(Ok(opened)) => Ok(match opened {
-                Opened::Take(take) => State::from_opened(*take),
-                Opened::Unopened(unopened) => State::from_unopened(unopened),
-            }),
+            Some(Ok(Opened::Take(take))) => {
+                // One window per project: a headless run has no other window to guard against.
+                let lock = if take.silent {
+                    Ok(None)
+                } else {
+                    crate::window::ProjectLock::acquire(&take.project_file)
+                };
+                match lock {
+                    Ok(lock) => {
+                        let mut state = State::from_opened(*take);
+                        state.project_lock = lock;
+                        Ok(state)
+                    }
+                    Err(crate::window::Held) => {
+                        Err(self.fail.message(&self.path, crate::window::OPEN_ELSEWHERE))
+                    }
+                }
+            }
+            Some(Ok(Opened::Unopened(unopened))) => Ok(State::from_unopened(unopened)),
             Some(Err(error)) => Err(self.fail.message(&self.path, &error)),
             None => Err(self.fail.message(&self.path, "the opening worker stopped")),
         })
@@ -1502,6 +1520,7 @@ impl State {
             path: path.to_path_buf(),
             name,
             autosave,
+            project_lock: None,
             notice: None,
             sample_rate: 0,
             channels: 0,
@@ -4603,6 +4622,8 @@ pub trait Host: 'static {
     fn edit_state_mut(&mut self) -> Option<&mut State>;
     /// Leave this take and return to the Record screen.
     fn leave_edit(&mut self) {}
+    /// Open `path` in another Aura window, leaving this one as it is.
+    fn open_in_new_window(&mut self, _path: PathBuf) {}
     /// Choose the appearance (`System / Light / Dark`); the app shell repaints and remembers it.
     fn set_theme(&mut self, _dark: Option<bool>) {}
     /// The appearance currently chosen, or `None` for System, for the `Appearance` switch.
@@ -6496,18 +6517,20 @@ fn fade_scrim<S: Host>(t: &Theme) -> El {
         })
 }
 
-/// The overflow menu's items, in order: history, Export and the way back to Record. Zoom lives
-/// in the transport bar, so it is not repeated here.
+/// The overflow menu's items, in order: open another recording in a new window, history, Export
+/// and the way back to Record. Zoom lives in the transport bar, so it is not repeated here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverflowItem {
+    Open,
     Undo,
     Redo,
     Export,
     Record,
 }
 
-pub fn overflow_items() -> [OverflowItem; 4] {
+pub fn overflow_items() -> [OverflowItem; 5] {
     [
+        OverflowItem::Open,
         OverflowItem::Undo,
         OverflowItem::Redo,
         OverflowItem::Export,
@@ -6626,6 +6649,31 @@ fn output_device_row<S: Host>(
 fn overflow_entry<S: Host>(state: &State, t: &Theme, item: OverflowItem) -> El {
     let has_take = state.has_take();
     match item {
+        OverflowItem::Open => menu_row::<S>(
+            t,
+            Glyph::Folder,
+            "Open recording…",
+            "overflow-open",
+            true,
+            |s, tx| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.menu_open = false;
+                }
+                // The pick opens in another window; this take stays open and unchanged.
+                tx.open_file(
+                    crate::window::open_dialog_options(),
+                    |s: &mut S, result, _| match result {
+                        Ok(Some(path)) => s.open_in_new_window(path),
+                        Ok(None) => {}
+                        Err(error) => {
+                            if let Some(state) = s.edit_state_mut() {
+                                state.set_notice(error.to_string());
+                            }
+                        }
+                    },
+                );
+            },
+        ),
         OverflowItem::Undo => menu_row::<S>(
             t,
             Glyph::Undo,
@@ -16485,10 +16533,11 @@ mod tests {
     }
 
     #[test]
-    fn the_overflow_carries_history_export_and_record_only() {
+    fn the_overflow_opens_a_recording_then_carries_history_export_and_record() {
         assert_eq!(
             overflow_items(),
             [
+                OverflowItem::Open,
                 OverflowItem::Undo,
                 OverflowItem::Redo,
                 OverflowItem::Export,

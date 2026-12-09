@@ -28,9 +28,7 @@ use aura_io::{WavFormat, WavWriter};
 use aura_record::{InputDeviceInfo, Level, RecordError, Recorder, list_input_devices};
 use aura_wave::LivePeaks;
 use rune::color::Color;
-use rune::{
-    Align, Cx, El, FileDialogOptions, Key, KeyEvent, Shape, Side, Tx, canvas, col, el, row, text,
-};
+use rune::{Align, Cx, El, Key, KeyEvent, Shape, Side, Tx, canvas, col, el, row, text};
 
 use crate::components::{
     ChipTone, button_icon, button_secondary, button_with_icon, chip as chip_component, segmented,
@@ -975,20 +973,23 @@ fn menu_popover<S: Host>(state: &State, t: &Theme, theme_choice: Option<bool>) -
             if let Some(state) = s.record_state_mut() {
                 state.menu_open = false;
             }
-            tx.open_file(open_dialog_options(), |s: &mut S, result, _| match result {
-                Ok(Some(path)) => {
-                    if let Some(state) = s.record_state_mut() {
-                        state.close_overlays();
+            tx.open_file(
+                crate::window::open_dialog_options(),
+                |s: &mut S, result, _| match result {
+                    Ok(Some(path)) => {
+                        if let Some(state) = s.record_state_mut() {
+                            state.close_overlays();
+                        }
+                        s.open_path(path);
                     }
-                    s.open_path(path);
-                }
-                Ok(None) => {}
-                Err(message) => {
-                    if let Some(state) = s.record_state_mut() {
-                        state.set_notice(message.to_string());
+                    Ok(None) => {}
+                    Err(message) => {
+                        if let Some(state) = s.record_state_mut() {
+                            state.set_notice(message.to_string());
+                        }
                     }
-                }
-            });
+                },
+            );
         },
     ));
     list = list.child(menu_label(t, "Recent"));
@@ -1061,15 +1062,6 @@ fn menu_popover<S: Host>(state: &State, t: &Theme, theme_choice: Option<bool>) -
         Align::End,
         6.0,
     )
-}
-
-/// The dialog the picker opens: one audio take or a saved project.
-fn open_dialog_options() -> FileDialogOptions {
-    FileDialogOptions {
-        title: "Open recording".to_owned(),
-        ..FileDialogOptions::default()
-    }
-    .filter("Audio or project", &["wav", "flac", "mp3", "aura"])
 }
 
 /// One 40 pt menu row: a leading glyph and a label, hovered in the subtle surface.

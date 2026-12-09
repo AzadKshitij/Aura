@@ -18,6 +18,7 @@ pub mod library;
 pub mod record;
 pub mod theme;
 mod timecode;
+pub mod window;
 
 const FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/InstrumentSans.ttf"),
