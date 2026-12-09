@@ -84,56 +84,93 @@ pub(crate) fn retarget_position(
     to_start + offset
 }
 
-/// The window width above which the dock is `wide` (CLN-20, D-31). It is the toolbar's own
-/// threshold (`COMPACT_READOUT_AT`), so the whole Edit screen changes form at one width.
-pub(crate) const WIDE_ABOVE: f32 = 1_180.0;
-
-/// The window height at and above which the dock is `tall` (CLN-20, D-31): the height at which
-/// the Fine-tune drawer still leaves a 140 pt lane.
+/// The window height at and above which pins carry names (CLN-22): the height at which the lane
+/// still has room for a label row above the waveform.
 pub(crate) const TALL_AT: f32 = 800.0;
 
-/// The dock's two layout axes. One pure function of the window size decides every layout
-/// choice, so no layout state is cached and a resize cannot lose anything (R4, R5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DockTier {
-    /// Window width is above [`WIDE_ABOVE`].
-    pub(crate) wide: bool,
-    /// Window height is at least [`TALL_AT`].
+/// The dock's height at the minimum window (640 pt tall) and at 800 pt, the two sizes the design
+/// is drawn at; between them it grows in a straight line, and it holds at the ends (D-32).
+pub(crate) const DOCK_H_AT_MIN: f32 = 152.0;
+pub(crate) const DOCK_H_AT_800: f32 = 264.0;
+/// The most the dock ever takes, in the tallest windows.
+pub(crate) const DOCK_H_MAX: f32 = 280.0;
+/// The dock height from which the Found list is a list of rows with a switch each; below it the
+/// findings are one row of chips so the dock stays a strip.
+pub(crate) const DOCK_ROWS_FROM: f32 = 240.0;
+
+/// Side padding of the dock; it matches the timeline's.
+pub(crate) const DOCK_PAD_X: f32 = 24.0;
+/// Top and bottom padding of the dock.
+pub(crate) const DOCK_PAD_Y: f32 = 12.0;
+
+/// Width of one Start-from chip when the chips wrap in the middle column (label + padding).
+const START_CHIP_W: f32 = 84.0;
+/// Gap between wrapped chips.
+const START_CHIP_GAP: f32 = 6.0;
+
+/// Every size the Cleanup dock needs, derived from the window alone. Nothing is cached, so a
+/// resize can lose nothing (R4, R5) and no tier is chosen by hand: the dock grows with the
+/// window and changes form where the room says so, not at a named breakpoint (D-32).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DockLayout {
+    /// The dock's height.
+    pub(crate) height: f32,
+    /// Found is a list of rows (tall docks); otherwise one row of chips.
+    pub(crate) rows: bool,
+    /// The window is tall enough for pins to carry names.
     pub(crate) tall: bool,
+    /// Width inside the side padding.
+    pub(crate) inner: f32,
+    /// Gap between the dock's columns.
+    pub(crate) gap: f32,
+    /// Width of the Found column (rows form).
+    pub(crate) found_w: f32,
+    /// Width of the middle column (rows form).
+    pub(crate) mid_w: f32,
+    /// Width of the Monitor card.
+    pub(crate) card_w: f32,
+    /// Width of everything left of the card (strip form).
+    pub(crate) zone_w: f32,
 }
 
-impl DockTier {
-    pub(crate) fn from_window(width: f32, height: f32) -> Self {
+impl DockLayout {
+    pub(crate) fn for_window(width: f32, height: f32) -> Self {
+        let slope = (DOCK_H_AT_800 - DOCK_H_AT_MIN) / (TALL_AT - 640.0);
+        let dock = (DOCK_H_AT_MIN + (height - 640.0) * slope).clamp(DOCK_H_AT_MIN, DOCK_H_MAX);
+        let inner = (width - 2.0 * DOCK_PAD_X).max(0.0);
+        let gap = (inner * 0.018).clamp(14.0, 22.0);
+        let card_w = (inner * 0.22).clamp(232.0, 280.0);
+        let found_w = (inner * 0.36).clamp(300.0, 450.0);
         Self {
-            wide: width > WIDE_ABOVE,
+            height: dock.round(),
+            rows: dock >= DOCK_ROWS_FROM,
             tall: height >= TALL_AT,
+            inner,
+            gap,
+            found_w,
+            mid_w: (inner - found_w - card_w - 2.0 * gap).max(0.0),
+            card_w,
+            zone_w: (inner - card_w - gap).max(0.0),
         }
     }
 
-    /// Wide and tall: the only tier with room for the Fine-tune drawer.
-    pub(crate) fn is_full(self) -> bool {
-        self.wide && self.tall
+    /// Whether `count` Start-from chips fit the middle column in at most two rows. When they do
+    /// not, Start from is a menu.
+    pub(crate) fn start_chips_wrap(&self, count: usize) -> bool {
+        let per_row = count.div_ceil(2).max(1) as f32;
+        self.mid_w >= per_row * START_CHIP_W + (per_row - 1.0) * START_CHIP_GAP
     }
 
-    /// The 152 pt compact strip instead of the full dock: always when short, and also when a
-    /// Fine-tune sheet is docked beside the lane in a tier that has no drawer.
-    pub(crate) fn compact_dock(self, fine_tune_open: bool) -> bool {
-        !self.tall || (fine_tune_open && !self.is_full())
+    /// Height the Found rows may share: the dock's content less its header.
+    pub(crate) fn found_rows_height(&self) -> f32 {
+        (self.height - 2.0 * DOCK_PAD_Y - 1.0 - 32.0 - 6.0).max(0.0)
     }
 
-    /// Fine-tune opens as a drawer that pushes the dock wider at the full tier; everywhere
-    /// else it is a docked 360 pt sheet beside the lane (CLN-21).
-    #[allow(
-        dead_code,
-        reason = "the wide+tall drawer lands with the 264 pt dock in Slice 14; every tier docks the sheet until then"
-    )]
-    pub(crate) fn fine_tune_is_drawer(self) -> bool {
-        self.is_full()
-    }
-
-    /// The Start from control is a chip row when wide and a menu when not (CLN-18).
-    pub(crate) fn start_from_is_menu(self) -> bool {
-        !self.wide
+    /// One Found row's height, and whether it has room for its second line.
+    pub(crate) fn found_row(&self, count: usize) -> (f32, bool) {
+        let each = self.found_rows_height() / count.max(1) as f32;
+        let height = each.clamp(32.0, 44.0);
+        (height, height >= 40.0)
     }
 }
 
@@ -383,6 +420,96 @@ pub(crate) fn found_summary(findings: &aura_dsp::Findings) -> String {
     }
 }
 
+/// A number with a typographic minus: `-18` reads `−18`.
+fn signed(value: f32, decimals: usize) -> String {
+    let text = format!("{:.decimals$}", value.abs());
+    if value < 0.0 && text.chars().any(|c| c != '0' && c != '.') {
+        format!("\u{2212}{text}")
+    } else {
+        text
+    }
+}
+
+/// The Found row's name for a finding: what is wrong, in the user's words (CLN-19).
+pub(crate) fn found_title(findings: &aura_dsp::Findings, kind: aura_dsp::FindingKind) -> String {
+    use aura_dsp::FindingKind;
+    match kind {
+        FindingKind::Hiss => "Background hiss".to_owned(),
+        FindingKind::Hum => match findings.hum {
+            Some(hum) => format!("{:.0} Hz hum", hum.hz),
+            None => "Hum".to_owned(),
+        },
+        FindingKind::Rumble => "Low rumble".to_owned(),
+        FindingKind::Sibilance => "Harsh S".to_owned(),
+        FindingKind::Levels => "Uneven level".to_owned(),
+        FindingKind::Loudness => "Loudness".to_owned(),
+    }
+}
+
+/// The Found row's second line: what its pass will do with the draft as it stands.
+pub(crate) fn found_detail(
+    draft: &crate::edit::CleanupDraft,
+    kind: aura_dsp::FindingKind,
+) -> String {
+    use aura_dsp::FindingKind;
+    match kind {
+        FindingKind::Hiss => format!("Noise removal {} dB", signed(draft.noise_db, 0)),
+        FindingKind::Hum => format!("De-hum \u{b7} {} harmonics", draft.hum_harmonics),
+        FindingKind::Rumble => format!("High-pass {:.0} Hz", draft.high_pass_hz),
+        FindingKind::Sibilance => format!("De-ess {:.0}%", draft.deess_amount),
+        FindingKind::Levels => format!("Leveler {:.0}%", draft.leveler_amount),
+        FindingKind::Loudness => format!(
+            "Target {} LUFS",
+            signed(draft.loudness_target.lufs() as f32, 0)
+        ),
+    }
+}
+
+/// What the scan measured for a finding, on the row's right: a reading, never a promise of how
+/// much the fix will remove.
+pub(crate) fn found_measure(
+    findings: &aura_dsp::Findings,
+    kind: aura_dsp::FindingKind,
+    severity: aura_dsp::Severity,
+) -> String {
+    use aura_dsp::FindingKind;
+    match kind {
+        FindingKind::Hiss => format!("{} dBFS", signed(findings.noise_floor_db, 0)),
+        FindingKind::Hum => match findings.hum {
+            Some(hum) => format!("{:.0} dB", hum.level_db),
+            None => String::new(),
+        },
+        FindingKind::Levels => format!("{:.0} dB", findings.level_spread_db),
+        FindingKind::Loudness => match findings.loudness_lufs {
+            Some(lufs) => format!("{} LUFS", signed(lufs, 1)),
+            None => String::new(),
+        },
+        FindingKind::Rumble | FindingKind::Sibilance => severity_word(severity).to_owned(),
+    }
+}
+
+/// `Mild`, `Moderate` or `Strong`.
+pub(crate) fn severity_word(severity: aura_dsp::Severity) -> &'static str {
+    use aura_dsp::Severity;
+    match severity {
+        Severity::None => "None",
+        Severity::Mild => "Mild",
+        Severity::Moderate => "Moderate",
+        Severity::Strong => "Strong",
+    }
+}
+
+/// How full a finding's severity bar is: a third, two thirds, all of it.
+pub(crate) fn severity_fill(severity: aura_dsp::Severity) -> f32 {
+    use aura_dsp::Severity;
+    match severity {
+        Severity::None => 0.0,
+        Severity::Mild => 1.0 / 3.0,
+        Severity::Moderate => 2.0 / 3.0,
+        Severity::Strong => 1.0,
+    }
+}
+
 /// Most pins the lane ever shows (CLN-22).
 pub(crate) const PIN_MAX: usize = 4;
 /// Pins closer than this many points merge into one `+N` dot.
@@ -399,8 +526,8 @@ pub(crate) fn pin_spots(findings: &aura_dsp::Findings) -> Vec<aura_dsp::Spot> {
 }
 
 /// Whether pins draw as dots: a short window, an open Fine-tune sheet or a narrow lane (§4.3).
-pub(crate) fn pins_are_dots(tier: DockTier, fine_open: bool, lane_width: f32) -> bool {
-    !tier.tall || fine_open || lane_width < PIN_DOTS_BELOW
+pub(crate) fn pins_are_dots(tall: bool, fine_open: bool, lane_width: f32) -> bool {
+    !tall || fine_open || lane_width < PIN_DOTS_BELOW
 }
 
 /// One pin on the lane: a single spot, or several merged into a `+N` dot.
@@ -675,8 +802,8 @@ mod tests {
 
     #[test]
     fn pins_collapse_to_dots_when_narrow() {
-        let wide_tall = DockTier::from_window(1_440.0, 900.0);
-        let wide_short = DockTier::from_window(1_280.0, 720.0);
+        let wide_tall = DockLayout::for_window(1_440.0, 900.0).tall;
+        let wide_short = DockLayout::for_window(1_280.0, 720.0).tall;
         assert!(
             !pins_are_dots(wide_tall, false, 1_400.0),
             "labels when roomy"
@@ -810,69 +937,99 @@ mod tests {
     }
 
     #[test]
-    fn dock_tier_table() {
-        // R4: the breakpoints sit exactly at `width > 1180` and `height >= 800`.
-        let cases = [
-            (1_023.0, 639.0, false, false),
-            (1_024.0, 640.0, false, false),
-            (1_024.0, 799.0, false, false),
-            (1_024.0, 800.0, false, true),
-            (1_180.0, 799.0, false, false),
-            (1_180.0, 800.0, false, true),
-            (1_181.0, 799.0, true, false),
-            (1_181.0, 800.0, true, true),
-            (1_280.0, 720.0, true, false),
-            (1_280.0, 900.0, true, true),
-        ];
-        for (width, height, wide, tall) in cases {
-            let tier = DockTier::from_window(width, height);
-            assert_eq!((tier.wide, tier.tall), (wide, tall), "{width} x {height}");
+    fn dock_height_grows_with_the_window_and_holds_at_both_ends() {
+        // D-32: 152 at the minimum, 264 at 800, a straight line between, 280 at the most.
+        let h = |height: f32| DockLayout::for_window(1_280.0, height).height;
+        assert_eq!(h(640.0), 152.0);
+        assert_eq!(h(500.0), 152.0, "never below the strip");
+        assert_eq!(h(800.0), 264.0);
+        assert_eq!(h(1_200.0), 280.0, "never above the cap");
+        let mut last = 0.0;
+        for height in (640..=900).step_by(10) {
+            let now = h(height as f32);
+            assert!(now >= last, "{height}: {now} < {last}");
+            last = now;
+        }
+        assert_eq!(h(720.0), 208.0);
+    }
+
+    #[test]
+    fn found_is_rows_only_when_the_dock_is_tall_enough() {
+        assert!(!DockLayout::for_window(1_024.0, 640.0).rows);
+        assert!(!DockLayout::for_window(1_280.0, 720.0).rows);
+        assert!(DockLayout::for_window(1_280.0, 800.0).rows);
+        assert!(DockLayout::for_window(1_024.0, 800.0).rows);
+        assert!(DockLayout::for_window(1_440.0, 900.0).rows);
+    }
+
+    #[test]
+    fn columns_scale_with_the_width() {
+        let narrow = DockLayout::for_window(1_024.0, 800.0);
+        let wide = DockLayout::for_window(1_280.0, 800.0);
+        let huge = DockLayout::for_window(2_000.0, 800.0);
+        assert!(wide.found_w > narrow.found_w && wide.card_w > narrow.card_w);
+        assert!(huge.found_w <= 450.0 && huge.card_w <= 280.0, "capped");
+        assert!(narrow.card_w >= 232.0 && narrow.found_w >= 300.0, "floored");
+        for layout in [narrow, wide, huge] {
+            let used = layout.found_w + layout.mid_w + layout.card_w + 2.0 * layout.gap;
+            assert!((used - layout.inner).abs() < 0.01, "columns fill the dock");
+            assert!(layout.mid_w >= 280.0, "the middle column keeps room");
         }
     }
 
     #[test]
-    fn compact_dock_below_800_height_and_with_a_docked_sheet() {
-        let short = DockTier::from_window(1_280.0, 720.0);
-        assert!(short.compact_dock(false));
-        assert!(short.compact_dock(true));
+    fn start_chips_wrap_only_when_two_rows_fit() {
+        assert!(DockLayout::for_window(1_024.0, 800.0).start_chips_wrap(6));
+        assert!(DockLayout::for_window(1_280.0, 800.0).start_chips_wrap(6));
+        let mut tight = DockLayout::for_window(1_024.0, 800.0);
+        tight.mid_w = 200.0;
+        assert!(!tight.start_chips_wrap(6), "a menu instead");
+    }
 
-        let narrow_tall = DockTier::from_window(1_024.0, 900.0);
-        assert!(!narrow_tall.compact_dock(false), "264 pt dock when closed");
+    #[test]
+    fn found_rows_share_the_height_and_drop_the_second_line_when_crowded() {
+        let full = DockLayout::for_window(1_280.0, 800.0);
+        let (five, detail_five) = full.found_row(5);
         assert!(
-            narrow_tall.compact_dock(true),
-            "compact beside a docked sheet"
+            (32.0..=44.0).contains(&five) && detail_five,
+            "five rows have two lines"
         );
-
-        let full = DockTier::from_window(1_440.0, 900.0);
-        assert!(!full.compact_dock(false));
-        assert!(!full.compact_dock(true), "the drawer keeps the full dock");
+        let (six, detail_six) = full.found_row(6);
+        assert!(six < five && !detail_six, "six rows are one line");
+        assert_eq!(full.found_row(1).0, 44.0, "a lone row stays a row");
+        assert_eq!(full.found_row(40).0, 32.0, "never under the hit height");
     }
 
     #[test]
-    fn fine_tune_is_drawer_only_when_wide_and_tall() {
-        for (width, height, drawer) in [
-            (1_280.0, 900.0, true),
-            (1_280.0, 720.0, false),
-            (1_024.0, 900.0, false),
-            (1_024.0, 640.0, false),
-        ] {
-            assert_eq!(
-                DockTier::from_window(width, height).fine_tune_is_drawer(),
-                drawer,
-                "{width} x {height}"
-            );
-        }
-    }
-
-    #[test]
-    fn start_from_is_a_menu_when_not_wide() {
-        assert!(DockTier::from_window(1_180.0, 900.0).start_from_is_menu());
-        assert!(!DockTier::from_window(1_181.0, 900.0).start_from_is_menu());
-    }
-
-    #[test]
-    fn the_wide_breakpoint_is_the_toolbars() {
-        assert_eq!(WIDE_ABOVE, crate::edit::COMPACT_READOUT_AT);
+    fn found_text_reads_in_the_users_words() {
+        use aura_dsp::{FindingKind, HumFinding, Severity};
+        let mut findings = empty_findings();
+        findings.hum = Some(HumFinding {
+            hz: 60.0,
+            level_db: 18.4,
+        });
+        findings.noise_floor_db = -46.2;
+        findings.level_spread_db = 13.6;
+        findings.loudness_lufs = Some(-19.44);
+        let draft = crate::edit::CleanupPreset::Podcast.draft();
+        assert_eq!(found_title(&findings, FindingKind::Hum), "60 Hz hum");
+        assert_eq!(found_title(&findings, FindingKind::Sibilance), "Harsh S");
+        assert_eq!(
+            found_measure(&findings, FindingKind::Hiss, Severity::Strong),
+            "\u{2212}46 dBFS"
+        );
+        assert_eq!(
+            found_measure(&findings, FindingKind::Loudness, Severity::Mild),
+            "\u{2212}19.4 LUFS"
+        );
+        assert_eq!(
+            found_measure(&findings, FindingKind::Rumble, Severity::Moderate),
+            "Moderate"
+        );
+        assert!(found_detail(&draft, FindingKind::Hiss).starts_with("Noise removal \u{2212}"));
+        assert_eq!(severity_fill(Severity::None), 0.0);
+        assert!(severity_fill(Severity::Mild) < severity_fill(Severity::Strong));
+        assert_eq!(signed(-0.04, 1), "0.0", "no minus on a zero");
     }
 
     #[test]

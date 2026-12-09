@@ -283,6 +283,14 @@ impl State {
         }
     }
 
+    /// A `--scene cleanup-menu` hook: the dock with its Start from menu open, for a snapshot.
+    pub fn scene_cleanup_menu(&mut self) {
+        self.settle_open();
+        if let Screen::Edit(edit) = &mut self.screen {
+            edit.scene_cleanup_menu();
+        }
+    }
+
     /// A `--scene cleanup-fine` hook: the dock with Fine-tune open, for a snapshot.
     pub fn scene_cleanup_fine(&mut self) {
         self.settle_open();

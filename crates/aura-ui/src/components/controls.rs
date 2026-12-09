@@ -19,22 +19,16 @@ pub struct SliderSpec<'a> {
     pub disabled: bool,
 }
 
-/// A 32 × 18 track with a 14 pt knob, optionally labelled to the right.
-pub fn toggle(
-    t: &Theme,
-    on: bool,
-    label: Option<&str>,
-    description: Option<&str>,
-    disabled: bool,
-) -> El {
+/// The 32 × 18 switch drawing alone: no role, no focus. [`toggle`] wraps it; a list row that is
+/// itself the control (the Cleanup dock's Found rows) draws it as the row's state mark.
+pub fn toggle_track(t: &Theme, on: bool) -> El {
     let (track_fill, track_border) = if on {
         (t.text, 0.0)
     } else {
         (t.surface_subtle, 1.0)
     };
     let knob_x = if on { 32.0 - 2.0 - 14.0 } else { 2.0 };
-    let track = el()
-        .size(32.0, 18.0)
+    el().size(32.0, 18.0)
         .radius(radius::FULL)
         .fill(track_fill)
         .border(track_border, t.hairline)
@@ -45,7 +39,18 @@ pub fn toggle(
                 .radius(radius::FULL)
                 .fill(t.surface)
                 .motion(MOTION),
-        );
+        )
+}
+
+/// A 32 × 18 track with a 14 pt knob, optionally labelled to the right.
+pub fn toggle(
+    t: &Theme,
+    on: bool,
+    label: Option<&str>,
+    description: Option<&str>,
+    disabled: bool,
+) -> El {
+    let track = toggle_track(t, on);
 
     let accessibility_label = label.unwrap_or("Toggle");
     let mut root = row()
@@ -231,33 +236,55 @@ pub fn slider<S: 'static>(
     range: SliderSpec<'_>,
     on_change: impl Fn(&mut S, f32) + 'static,
 ) -> El {
+    let display = range.display;
+    let track = slider_track(t, value, range, SLIDER_WIDTH, on_change);
+    row().gap(space::MD).items_center().child(track).child(
+        text(display)
+            .nowrap()
+            .w(56.0)
+            .align(Align::End)
+            .font(t.mono(14.0, 500.0))
+            .color(t.text),
+    )
+}
+
+/// The slider's track and knob alone, `width` points wide, for a layout that sizes it to the
+/// room it has and draws the value itself.
+pub fn slider_track<S: 'static>(
+    t: &Theme,
+    value: f32,
+    range: SliderSpec<'_>,
+    width: f32,
+    on_change: impl Fn(&mut S, f32) + 'static,
+) -> El {
+    let slider_width = width.max(KNOB * 2.0);
     let SliderSpec {
         min,
         max,
         step,
-        display,
+        display: _,
         label,
         disabled,
     } = range;
     let span = (max - min).max(f32::EPSILON);
     let frac = ((value - min) / span).clamp(0.0, 1.0);
-    let knob_x = frac * (SLIDER_WIDTH - KNOB);
+    let knob_x = frac * (slider_width - KNOB);
 
     let mut track = el()
-        .size(SLIDER_WIDTH, SLIDER_HEIGHT)
+        .size(slider_width, SLIDER_HEIGHT)
         .fill(t.surface.alpha(0.0))
         .role("slider")
         .label(label)
         .range_value(value as f64, min as f64, max as f64)
         .range_step(step as f64)
         .child(
-            el().size(SLIDER_WIDTH, 4.0)
+            el().size(slider_width, 4.0)
                 .absolute(0.0, (SLIDER_HEIGHT - 4.0) * 0.5)
                 .radius(radius::FULL)
                 .fill(t.surface_subtle),
         )
         .child(
-            el().size((frac * SLIDER_WIDTH).max(0.0), 4.0)
+            el().size((frac * slider_width).max(0.0), 4.0)
                 .absolute(0.0, (SLIDER_HEIGHT - 4.0) * 0.5)
                 .radius(radius::FULL)
                 .fill(t.text)
@@ -284,7 +311,7 @@ pub fn slider<S: 'static>(
             .focusable(true)
             .focus_ring(2.0, 2.0, t.text)
             .on_drag(move |s: &mut S, d, _tx| {
-                let f = ((d.x - KNOB * 0.5) / (SLIDER_WIDTH - KNOB)).clamp(0.0, 1.0);
+                let f = ((d.x - KNOB * 0.5) / (slider_width - KNOB)).clamp(0.0, 1.0);
                 drag(s, min + f * span);
             })
             .on_step(move |s: &mut S, delta, _tx| {
@@ -298,14 +325,7 @@ pub fn slider<S: 'static>(
             });
     }
 
-    row().gap(space::MD).items_center().child(track).child(
-        text(display)
-            .nowrap()
-            .w(56.0)
-            .align(Align::End)
-            .font(t.mono(14.0, 500.0))
-            .color(t.text),
-    )
+    track
 }
 
 /// Chip tone: moss for on-device readiness, neutral for everything else.

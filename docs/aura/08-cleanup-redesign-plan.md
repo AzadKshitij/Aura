@@ -379,7 +379,7 @@ Shipped: the non-modal dock (two-row 152 pt strip), Strength (`apply_strength`, 
 
 Deliberately not yet done, and why:
 
-- **264 pt full dock and Fine-tune drawer.** There is nothing to fill 264 pt until the Found list (Slice 14), so every tier uses the 152 pt strip and docks Fine-tune. `DockTier::fine_tune_is_drawer` is kept and tested; the drawer lands with Slice 14.
+- **264 pt full dock and Fine-tune drawer.** Landed 2026-12-09 as a fluid dock (D-32): 152 pt at 640 to 264 pt at 800, Found rows, Strength column and Monitor card. The Fine-tune drawer was dropped on request; Fine-tune stays the docked 360 pt sheet.
 - **Pins as dots / severity bars.** They belong to Slices 14 and 15.
 - **Toolbar rests while the dock is up** (`inert`), and every key outside the dock set is swallowed, so no edit can change the take under a pending draft. The timeline (click-seek, drag-select) stays live (C6). This is stricter than D-28's wording and can be relaxed once draft invalidation on an edit is designed.
 - **Reduced-motion test.** The dock has no motion of its own, so there is nothing to switch off yet.
@@ -611,7 +611,11 @@ The lane is at least 220 pt tall and, with Fine-tune open at 1024, 616 pt wide (
 
 Aura cannot fix a driver thread, and removing the autosave row would only move the threshold. Treat it as a known issue on AMD Radeon Graphics 32.0.22050.4002 until it is reproduced on another GPU; if it does reproduce elsewhere, take it to Rune with this bisect. The software adapter (`WGPU_ADAPTER_NAME="Microsoft Basic Render"`) is a working override for anyone measuring idle CPU.
 
-**Named gaps accepted for now:** the five-recording detection check (D1–D5 on real audio), S3 with the external backend, the S5 stopwatch, R6 on a real display, the idle-CPU finding above (an AMD driver thread; the Edit-screen trigger is still unfound), the full dock and drawer for wide and tall windows (`§ 6.8`), and the GLM-5.3 review pass of the whole diff (the AGENTS.md rule names OpenCode Go models, which this session cannot dispatch to; run it before release).
+**Named gaps accepted for now:** the five-recording detection check (D1–D5 on real audio), S3 with the external backend, the S5 stopwatch, R6 on a real display, the idle-CPU finding above (an AMD driver thread; the Edit-screen trigger is still unfound), and the GLM-5.3 review pass of the whole diff (the AGENTS.md rule names OpenCode Go models, which this session cannot dispatch to; run it before release).
+
+### 10.2 Fluid dock (2026-12-09, D-32)
+
+The 264 pt dock the plan drew was built after the fact, as a fluid layout rather than named tiers, and checked against mockups 17 (1280 × 800) and 18 (1024 × 640). The size matrix (`--tree` over 12 sizes from 1024 × 640 to 1920 × 1080, each with and without the Fine-tune sheet) reports no control under 32 pt, no overlap, nothing clipped by the dock and no Rune warning; the lane is 246 pt at 1024 × 640 (152 pt dock), 294 pt at 1280 × 800 (264 pt) and 378 pt at 1440 × 900 (280 pt). The real-key pass (`C`, `2`, `Space`, `\`, `Esc`, `Enter`, reopen, `Esc`) passes on it. Light and dark were both rendered. Not done: the five-recording scan check, a stopwatch pass and R6, as before.
 
 ---
 

@@ -48,16 +48,17 @@ use rune_kit::{ScrollBar, ScrollBarStyle};
 
 use crate::autosave::{self, Autosave, SaveState};
 use crate::cleanup_dock::{
-    BandTint, CleanupSide, DockTier, LiveAudition, PinCluster, StartFrom, StrengthReadout,
-    apply_strength, band_cells, coverage_caption, found_label, found_pass, found_summary,
-    layout_pins, peek_toggle, pin_spots, pins_are_dots, start_options, strength_knob,
-    strength_readout, window_around,
+    BandTint, CleanupSide, DOCK_PAD_X, DOCK_PAD_Y, DockLayout, LiveAudition, PinCluster, StartFrom,
+    StrengthReadout, apply_strength, band_cells, coverage_caption, found_detail, found_label,
+    found_measure, found_pass, found_summary, found_title, layout_pins, peek_toggle, pin_spots,
+    pins_are_dots, severity_fill, severity_word, start_options, strength_knob, strength_readout,
+    window_around,
 };
 use crate::components::{
     ChipTone, SliderSpec, button_icon, button_primary, button_primary_toolbar, button_quiet,
     button_secondary, button_toolbar, button_with_icon, chip, input_field, menu_row, popover,
-    segmented, segmented_compact, segmented_with_disabled, slider, title_bar_with, toast_action,
-    toggle,
+    segmented, segmented_compact, segmented_with_disabled, slider, slider_track, title_bar_with,
+    toast_action, toggle, toggle_track,
 };
 use crate::icons::{Glyph, icon, icon_at};
 use crate::library;
@@ -108,10 +109,6 @@ pub const GAIN_STEP_DB: f32 = 0.5;
 const NORMALIZE_TARGET_DB: f32 = -1.0;
 /// The docked Fine-tune sheet's width (CLN-21, D-28).
 pub const CLEANUP_FINE_WIDTH: f32 = 360.0;
-/// The Cleanup dock's height: the compact strip of the small-screen contract (CLN-20, D-31).
-/// The 264 pt full dock arrives with the Found list in Slice 14, so every tier uses the strip
-/// until then.
-pub const CLEANUP_DOCK_HEIGHT: f32 = 152.0;
 /// The sampled preview's length, in seconds (CLN-08). A selection shorter than this is used whole.
 pub const CLEANUP_SAMPLE_SECS: f64 = 7.0;
 /// How long the sheet waits after the last control change before rendering the sample (CLN-08).
@@ -3659,6 +3656,15 @@ impl State {
         self.settle_render();
     }
 
+    /// A `--scene cleanup-menu` hook: the dock with its Start from menu open, for a snapshot.
+    pub fn scene_cleanup_menu(&mut self) {
+        if !self.has_take() {
+            return;
+        }
+        self.scene_cleanup();
+        self.cleanup_preset_menu = true;
+    }
+
     /// A `--scene cleanup-fine` hook: the dock with the docked Fine-tune sheet open and the
     /// Strength macro at 60% (CLN-14, CLN-21).
     pub fn scene_cleanup_fine(&mut self) {
@@ -5313,9 +5319,9 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
         // CLN-22: where the scan found trouble. Display only, and only while the dock is open.
         if let Some(findings) = state.cleanup_findings() {
             let (window_w, window_h) = cx.window_size();
-            let tier = DockTier::from_window(window_w, window_h);
+            let layout = DockLayout::for_window(window_w, window_h);
             lane = lane.child(cleanup_issue_band(t, findings, view, width));
-            let dots = pins_are_dots(tier, state.cleanup_fine_open, width);
+            let dots = pins_are_dots(layout.tall, state.cleanup_fine_open, width);
             let clusters = layout_pins(
                 &pin_spots(findings),
                 view.start_secs,
@@ -5603,7 +5609,7 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
     // docked Fine-tune sheet sits beside it, never over it, and the dock spans the full width
     // under both. The layout is a pure function of the window size, so a resize loses nothing.
     let (window_w, window_h) = cx.window_size();
-    let tier = DockTier::from_window(window_w, window_h);
+    let layout = DockLayout::for_window(window_w, window_h);
     let mut stage = row()
         .w_full()
         .grow(1.0)
@@ -5613,7 +5619,7 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
         stage = stage.child(cleanup_fine_sheet::<S>(state, t));
     }
     body.child(stage)
-        .child(cleanup_dock::<S>(state, t, tier))
+        .child(cleanup_dock::<S>(state, t, layout))
         .child(transport_bar::<S>(state, t))
 }
 
@@ -5902,7 +5908,7 @@ pub enum ReadoutForm {
 
 /// At or below this window width the selection readout uses [`ReadoutForm::Compact`]. Buttons
 /// never shrink or drop; only the readout changes form.
-pub(crate) const COMPACT_READOUT_AT: f32 = crate::cleanup_dock::WIDE_ABOVE;
+pub(crate) const COMPACT_READOUT_AT: f32 = 1_180.0;
 /// The readout's widest allowed box, in both forms; it truncates before it can push a button.
 const READOUT_MAX_WIDTH: f32 = 360.0;
 
@@ -7704,66 +7710,474 @@ fn cleanup_dock_status(state: &State) -> (String, bool) {
     }
 }
 
-/// The Cleanup dock (CLN-14, CLN-20, D-28): a non-modal strip under the timeline, so the lane
-/// above stays live. Row 1 is the title and `Close`; row 2 is the monitor, `Listen`, Strength and
-/// the preset control; row 3 is `Fine-tune`, the sample status, `Remove` and Apply. `Close` and
-/// Apply never move between tiers.
-fn cleanup_dock<S: Host>(state: &State, t: &Theme, tier: DockTier) -> El {
-    let compact = tier.compact_dock(state.cleanup_fine_open);
-    let passes = state.cleanup_pass_count();
-    let applied = passes > 0;
+/// The Cleanup dock (CLN-14, CLN-20, D-28, D-32): a non-modal band under the timeline, so the
+/// lane above stays live. Its height and column widths come from the window alone
+/// ([`DockLayout`]). Tall, it is three columns: the Found rows, Start from with Strength and
+/// Fine-tune, and the Monitor card with Listen and Apply. Short, it is a strip: the findings as
+/// one row of chips, one row of Strength and the rest, and the same card.
+fn cleanup_dock<S: Host>(state: &State, t: &Theme, layout: DockLayout) -> El {
+    let monitor = cleanup_monitor_card::<S>(state, t, layout);
+    let mut dock = row()
+        .key("cleanup-dock")
+        .w_full()
+        .h(layout.height)
+        .px(DOCK_PAD_X)
+        .py(DOCK_PAD_Y)
+        .gap(layout.gap)
+        .fill(t.canvas)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
+        .role("region")
+        .label("Cleanup");
+    if layout.rows {
+        dock = dock
+            .child(cleanup_found_column::<S>(state, t, layout))
+            .child(cleanup_middle_column::<S>(state, t, layout))
+            .child(monitor);
+    } else {
+        dock = dock
+            .child(cleanup_strip_column::<S>(state, t, layout))
+            .child(monitor);
+    }
+    if state.cleanup_applying {
+        // CLN-10: an indeterminate progress line while the apply renders on a worker.
+        dock = dock.child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h(2.0)
+                .child(export_progress_bar(t, 0.4)),
+        );
+    }
+    dock
+}
 
-    let mut title_row = row()
+/// The dock's heading: the scan's state, then its findings (CLN-17).
+fn cleanup_dock_title(state: &State) -> String {
+    match &state.cleanup_scan {
+        CleanupScan::Running(_) => "Scanning on this device\u{2026}".to_owned(),
+        CleanupScan::Failed(_) => "Scan unavailable".to_owned(),
+        CleanupScan::Done(findings) => found_summary(findings),
+        CleanupScan::Idle => "Cleanup".to_owned(),
+    }
+}
+
+/// The heading row over the Found column or the strip: the title, the sample status, and on the
+/// right either `Cancel` while an apply runs or the applied mark and `Remove`.
+fn cleanup_dock_header<S: Host>(state: &State, t: &Theme) -> El {
+    let passes = state.cleanup_pass_count();
+    let mut title = text(cleanup_dock_title(state))
+        .nowrap()
+        .key("cleanup-scan-state")
+        .font(t.ui(16.0, 600.0))
+        .color(t.text);
+    if let CleanupScan::Failed(message) = &state.cleanup_scan {
+        title = title.help(message.clone());
+    }
+    let (status, is_error) = cleanup_dock_status(state);
+    let mut header = row()
         .w_full()
         .h(32.0)
         .items_center()
         .gap(space::SM)
-        .child(
-            text("Cleanup")
-                .nowrap()
-                .font(t.ui(16.0, 600.0))
-                .color(t.text),
-        )
-        .child(chip(t, ChipTone::Ready, "On device", true));
-    if applied {
-        let label = if passes == 1 {
+        .child(title);
+    if !state.cleanup_scan_running() {
+        header = header.child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .role(if is_error { "alert" } else { "status" })
+                .label(&status)
+                .help("Apply cleans the whole take; the scan reads a spread of spots")
+                .child(
+                    text(status)
+                        .nowrap()
+                        .font(t.mono(12.0, 500.0))
+                        .color(if is_error { t.error } else { t.text_muted }),
+                ),
+        );
+    } else {
+        header = header.child(el().grow(1.0));
+    }
+    if state.cleanup_applying {
+        // CLN-10: Cancel discards the pending change without touching the project.
+        header = header.child(
+            dock_text_button(t, Glyph::Close, "Cancel", "Cancel the cleanup").on_press(
+                |s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.cancel_cleanup_apply();
+                    }
+                },
+            ),
+        );
+    } else if passes > 0 {
+        let applied = if passes == 1 {
             "Applied".to_owned()
         } else {
-            format!("Applied ×{passes}")
+            format!("Applied \u{d7}{passes}")
         };
-        title_row = title_row.child(chip(t, ChipTone::Ready, &label, true));
+        header = header
+            .child(chip(t, ChipTone::Ready, &applied, true))
+            .child(
+                dock_text_button(
+                    t,
+                    Glyph::Delete,
+                    if passes > 1 { "Remove last" } else { "Remove" },
+                    if passes > 1 {
+                        "Removes the most recent cleanup pass; earlier passes stay"
+                    } else {
+                        "Removes the applied cleanup"
+                    },
+                )
+                .on_press_tx(|s: &mut S, tx| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.remove_cleanup(tx.clock());
+                        tx.wake_after(Duration::from_secs(6));
+                        tx.wake_after(RENDER_POLL_INTERVAL);
+                    }
+                }),
+            );
     }
-    // The scan's state and its findings (CLN-17, CLN-19): one toggle chip per finding.
+    header
+}
+
+/// A 32 pt text button with a leading glyph, quiet until hovered: the dock's secondary actions
+/// (`Cancel`, `Remove`) that sit in a row of their own.
+fn dock_text_button(t: &Theme, glyph: Glyph, label: &str, help: &str) -> El {
+    row()
+        .h(32.0)
+        .px(space::SM)
+        .gap(space::XS)
+        .center_y()
+        .radius(radius::MD)
+        .role("button")
+        .label(label.to_owned())
+        .help(help.to_owned())
+        .child(icon(glyph, t.text_muted))
+        .child(
+            text(label.to_owned())
+                .nowrap()
+                .font(t.ui(14.0, 500.0))
+                .color(t.text_muted),
+        )
+        .hover_fill(t.surface_subtle)
+        .hover_motion(MOTION, MOTION)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.text)
+}
+
+/// The Found column of the tall dock (CLN-19): one switch row per finding. The rows share the
+/// column's height; when six of them cannot each keep 32 pt, the list scrolls.
+fn cleanup_found_column<S: Host>(state: &State, t: &Theme, layout: DockLayout) -> El {
+    let mut list = col().w_full().gap(2.0);
     match &state.cleanup_scan {
-        CleanupScan::Running(_) => {
-            title_row = title_row.child(
-                text("Scanning on this device…")
-                    .nowrap()
-                    .key("cleanup-scan-state")
-                    .font(t.mono(12.0, 500.0))
-                    .color(t.text_muted),
-            );
-        }
-        CleanupScan::Failed(message) => {
-            title_row = title_row.child(
-                text("Scan unavailable · pick a preset")
-                    .nowrap()
-                    .help(message.clone())
-                    .key("cleanup-scan-state")
-                    .font(t.mono(12.0, 500.0))
-                    .color(t.text_muted),
-            );
-        }
         CleanupScan::Done(findings) => {
-            title_row = title_row.child(
-                text(found_summary(findings))
+            let items = findings.items();
+            let (height, detail) = layout.found_row(items.len());
+            for (kind, severity) in items {
+                list = list.child(found_row::<S>(
+                    t,
+                    findings,
+                    &state.cleanup_draft,
+                    kind,
+                    severity,
+                    height,
+                    detail,
+                ));
+            }
+        }
+        CleanupScan::Failed(_) => {
+            list = list.child(
+                text("Pick a starting point")
                     .nowrap()
-                    .key("cleanup-scan-state")
-                    .font(t.mono(12.0, 500.0))
+                    .font(t.ui(14.0, 400.0))
                     .color(t.text_muted),
             );
+        }
+        CleanupScan::Running(_) | CleanupScan::Idle => {}
+    }
+    col()
+        .key("cleanup-found")
+        .w(layout.found_w)
+        .h_full()
+        .gap(6.0)
+        .child(cleanup_dock_header::<S>(state, t))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(list),
+        )
+}
+
+/// One Found row: the pass's switch, what was found, what its pass will do, the severity bar and
+/// the scan's reading. The whole row is the control (CLN-19).
+fn found_row<S: Host>(
+    t: &Theme,
+    findings: &aura_dsp::Findings,
+    draft: &CleanupDraft,
+    kind: FindingKind,
+    severity: Severity,
+    height: f32,
+    detail: bool,
+) -> El {
+    let label = found_label(kind);
+    let title = found_title(findings, kind);
+    let on = draft.pass_on(found_pass(kind));
+    let bar = match severity {
+        Severity::Strong => t.error,
+        Severity::Moderate => t.warning,
+        _ => t.text_muted,
+    };
+    let mut copy = col().grow(1.0).min_w(0.0).justify_center().child(
+        text(title.clone())
+            .nowrap()
+            .font(t.ui(14.0, 500.0))
+            .color(t.text)
+            .a11y_hidden(),
+    );
+    if detail {
+        copy = copy.child(
+            text(found_detail(draft, kind))
+                .nowrap()
+                .font(t.ui(12.0, 400.0))
+                .color(t.text_muted)
+                .a11y_hidden(),
+        );
+    }
+    row()
+        .key(format!("cleanup-found-{label}"))
+        .w_full()
+        .h(height)
+        .px(space::SM)
+        .gap(space::MD - 4.0)
+        .items_center()
+        .radius(radius::MD)
+        .fill(t.surface.alpha(0.0))
+        .role("switch")
+        .label(format!(
+            "{title}, {}: {}",
+            severity_word(severity),
+            if on { "on" } else { "off" }
+        ))
+        .checked(on)
+        .help(format!("{title}: click to turn its pass on or off"))
+        .child(toggle_track(t, on))
+        .child(copy)
+        .child(
+            el().size(54.0, 5.0)
+                .radius(radius::FULL)
+                .fill(t.surface_subtle)
+                .child(
+                    el().size(54.0 * severity_fill(severity), 5.0)
+                        .radius(radius::FULL)
+                        .fill(bar),
+                ),
+        )
+        .child(
+            text(found_measure(findings, kind, severity))
+                .nowrap()
+                .w(78.0)
+                .align(Align::End)
+                .font(t.mono(12.0, 500.0))
+                .color(t.text_muted),
+        )
+        .hover_fill(t.surface_subtle)
+        .hover_motion(MOTION, MOTION)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.text)
+        .on_press(move |s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.toggle_cleanup_found(kind);
+            }
+        })
+}
+
+/// A Start from chip: ink when it is the draft's starting point, a quiet fill otherwise.
+fn preset_chip<S: Host>(t: &Theme, index: usize, from: StartFrom, on: bool) -> El {
+    let (fill, ink) = if on {
+        (t.text, t.canvas)
+    } else {
+        (t.surface_subtle, t.text)
+    };
+    row()
+        .key(format!("cleanup-preset-chip-{index}"))
+        .h(32.0)
+        .px(space::SM + 4.0)
+        .center_y()
+        .radius(radius::FULL)
+        .fill(fill)
+        .role("radio")
+        .label(from.label())
+        .checked(on)
+        .child(
+            text(from.label())
+                .nowrap()
+                .font(t.ui(13.0, 500.0))
+                .color(ink),
+        )
+        .hover_motion(MOTION, MOTION)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.text)
+        .on_press(move |s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.start_cleanup_from(from);
+            }
+        })
+}
+
+/// The Start from menu's trigger: the current choice and a chevron (CLN-18).
+fn preset_menu_trigger<S: Host>(state: &State, t: &Theme) -> El {
+    let selected = state.cleanup_start_selected();
+    let label = selected.map_or("Custom", StartFrom::label);
+    row()
+        .key("cleanup-preset-trigger")
+        .w(150.0)
+        .h(34.0)
+        .px(space::SM + 4.0)
+        .gap(space::SM)
+        .items_center()
+        .radius(radius::MD)
+        .fill(t.surface_subtle)
+        .role("button")
+        .label(format!("Start from: {label}"))
+        .child(
+            text(label)
+                .nowrap()
+                .grow(1.0)
+                .font(t.ui(14.0, 500.0))
+                .color(t.text),
+        )
+        .child(
+            icon(Glyph::ChevronDown, t.text_muted).rotate(if state.cleanup_preset_menu {
+                std::f32::consts::PI
+            } else {
+                0.0
+            }),
+        )
+        .hover_motion(MOTION, MOTION)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.text)
+        .on_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.cleanup_preset_menu = !state.cleanup_preset_menu;
+            }
+        })
+}
+
+/// Start from as chips that wrap onto at most two rows.
+fn preset_chips<S: Host>(state: &State, t: &Theme) -> El {
+    let selected = state.cleanup_start_selected();
+    let mut chips = row().key("cleanup-presets").w_full().flex_wrap().gap(6.0);
+    for (index, from) in start_options(state.cleanup_has_suggestion())
+        .into_iter()
+        .enumerate()
+    {
+        chips = chips.child(preset_chip::<S>(t, index, from, selected == Some(from)));
+    }
+    chips
+}
+
+/// The Strength value as the control reads it: `Off`, `NN%` or `Custom`.
+fn strength_display(draft: &CleanupDraft) -> String {
+    match strength_readout(draft) {
+        StrengthReadout::Off => "Off".to_owned(),
+        StrengthReadout::At(strength) => format!("{:.0}%", strength * 100.0),
+        StrengthReadout::Custom => "Custom".to_owned(),
+    }
+}
+
+/// The Strength slider, `width` points wide: one macro over the repair passes (CLN-14).
+fn strength_slider<S: Host>(state: &State, t: &Theme, display: &str, width: f32) -> El {
+    slider_track(
+        t,
+        (strength_knob(&state.cleanup_draft) * 100.0).round(),
+        SliderSpec {
+            min: 0.0,
+            max: 100.0,
+            step: 1.0,
+            display,
+            label: "Cleanup strength",
+            disabled: false,
+        },
+        width,
+        |s: &mut S, value| {
+            if let Some(state) = s.edit_state_mut() {
+                state.set_cleanup_strength(value.round() / 100.0);
+            }
+        },
+    )
+    .key("cleanup-strength")
+}
+
+/// The Fine-tune toggle (CLN-21): it shows or hides the docked sheet, which is unchanged.
+fn fine_tune_button<S: Host>(state: &State, t: &Theme) -> El {
+    button_toolbar(
+        t,
+        Glyph::ChevronDown,
+        if state.cleanup_fine_open {
+            "Hide"
+        } else {
+            "Fine-tune"
+        },
+        false,
+    )
+    .key("cleanup-fine-toggle")
+    .help("Per-pass controls: high-pass, noise, hum, de-ess, tone, leveler, loudness")
+    .on_press(|s: &mut S| {
+        if let Some(state) = s.edit_state_mut() {
+            state.cleanup_fine_open = !state.cleanup_fine_open;
+        }
+    })
+}
+
+/// The middle column of the tall dock: Start from, Strength and Fine-tune.
+fn cleanup_middle_column<S: Host>(state: &State, t: &Theme, layout: DockLayout) -> El {
+    let options = start_options(state.cleanup_has_suggestion());
+    let presets = if layout.start_chips_wrap(options.len()) {
+        preset_chips::<S>(state, t)
+    } else {
+        preset_menu_trigger::<S>(state, t)
+    };
+    let display = strength_display(&state.cleanup_draft);
+    col()
+        .key("cleanup-middle")
+        .w(layout.mid_w)
+        .h_full()
+        .gap(space::SM)
+        .child(control_label(t, "Start from"))
+        .child(presets)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(
+                    text("Strength")
+                        .nowrap()
+                        .font(t.ui(15.0, 600.0))
+                        .color(t.text),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text(display.clone())
+                        .nowrap()
+                        .font(t.mono(15.0, 500.0))
+                        .color(t.text),
+                ),
+        )
+        .child(strength_slider::<S>(state, t, &display, layout.mid_w))
+        .child(el().grow(1.0))
+        .child(row().child(fine_tune_button::<S>(state, t)))
+}
+
+/// The short dock's left side: the heading, the findings as chips, and one row of Strength,
+/// Start from, Fine-tune and Close. The slider takes whatever width the rest leaves.
+fn cleanup_strip_column<S: Host>(state: &State, t: &Theme, layout: DockLayout) -> El {
+    let mut chips = row().w_full().h(32.0).gap(space::SM).items_center();
+    match &state.cleanup_scan {
+        CleanupScan::Done(findings) => {
             for (kind, severity) in findings.items() {
-                title_row = title_row.child(found_chip::<S>(
+                chips = chips.child(found_chip::<S>(
                     t,
                     kind,
                     severity,
@@ -7771,130 +8185,33 @@ fn cleanup_dock<S: Host>(state: &State, t: &Theme, tier: DockTier) -> El {
                 ));
             }
         }
-        CleanupScan::Idle => {}
-    }
-    title_row = title_row.child(el().grow(1.0)).child(
-        button_icon(t, Glyph::Close, "Close cleanup", Some("Esc"), false)
-            .size(32.0, 32.0)
-            .on_press(|s: &mut S| {
-                if let Some(state) = s.edit_state_mut() {
-                    state.close_cleanup();
-                }
-            }),
-    );
-
-    // Monitor: which segment the loop plays (CLN-15). `1`, `2` and `3` pick it from the
-    // keyboard; `\` peeks at Original (CLN-16).
-    let side = state.cleanup_preview_side;
-    let labels = CleanupSide::ALL.map(CleanupSide::label);
-    let monitor = segmented::<S>(t, &labels, side.index(), "Monitor", false, |s, index| {
-        if let Some(state) = s.edit_state_mut()
-            && let Some(side) = CleanupSide::ALL.get(index).copied()
-        {
-            state.set_cleanup_preview_side(side);
-        }
-    })
-    .w(290.0)
-    .key("cleanup-monitor");
-
-    // While the loop plays, the button stays live even as a change re-renders the sample, so it
-    // never flickers disabled under the user's hand (CLN-13).
-    let ready = state.cleanup_preview_ready();
-    let playing = state.cleanup_audition_is_playing();
-    let usable = ready || playing;
-    let mut listen = button_with_icon(
-        t,
-        if playing { Glyph::Stop } else { Glyph::Play },
-        if playing { "Stop" } else { "Listen" },
-        !usable,
-    )
-    .key("cleanup-preview-play")
-    .help(if !usable {
-        "Turn on a pass and wait for the sample"
-    } else if playing {
-        "Stop the looping sample (Space)"
-    } else {
-        "Loop the sample; every change is heard live (Space)"
-    });
-    if usable {
-        listen = listen.on_press_tx(|s: &mut S, tx: &mut Tx| {
-            if let Some(state) = s.edit_state_mut() {
-                state.toggle_cleanup_preview(tx);
-            }
-        });
-    }
-
-    // Strength: one macro over the repair passes (CLN-14).
-    let readout = strength_readout(&state.cleanup_draft);
-    let display = match readout {
-        StrengthReadout::Off => "Off".to_owned(),
-        StrengthReadout::At(strength) => format!("{:.0}%", strength * 100.0),
-        StrengthReadout::Custom => "Custom".to_owned(),
-    };
-    let strength = row()
-        .gap(space::SM)
-        .items_center()
-        .key("cleanup-strength")
-        .child(control_label(t, "Strength"))
-        .child(slider(
-            t,
-            (strength_knob(&state.cleanup_draft) * 100.0).round(),
-            SliderSpec {
-                min: 0.0,
-                max: 100.0,
-                step: 1.0,
-                display: &display,
-                label: "Cleanup strength",
-                disabled: false,
-            },
-            |s: &mut S, value| {
-                if let Some(state) = s.edit_state_mut() {
-                    state.set_cleanup_strength(value.round() / 100.0);
-                }
-            },
-        ));
-
-    // Start from: a chip row when wide, a menu when not (CLN-18).
-    let options = start_options(state.cleanup_has_suggestion());
-    let selected = state.cleanup_start_selected();
-    let presets = if tier.start_from_is_menu() {
-        let label = selected.map_or("Custom", StartFrom::label);
-        row()
-            .key("cleanup-preset-trigger")
-            .w(150.0)
-            .h(34.0)
-            .px(space::SM + 4.0)
-            .gap(space::SM)
-            .items_center()
-            .radius(radius::MD)
-            .fill(t.surface_subtle)
-            .role("button")
-            .label(format!("Start from: {label}"))
-            .child(
-                text(label)
+        CleanupScan::Failed(_) => {
+            chips = chips.child(
+                text("Pick a starting point")
                     .nowrap()
-                    .grow(1.0)
-                    .font(t.ui(14.0, 500.0))
-                    .color(t.text),
-            )
-            .child(
-                icon(Glyph::ChevronDown, t.text_muted).rotate(if state.cleanup_preset_menu {
-                    std::f32::consts::PI
-                } else {
-                    0.0
-                }),
-            )
-            .hover_motion(MOTION, MOTION)
-            .focusable(true)
-            .focus_ring(2.0, 2.0, t.text)
-            .on_press(|s: &mut S| {
-                if let Some(state) = s.edit_state_mut() {
-                    state.cleanup_preset_menu = !state.cleanup_preset_menu;
-                }
-            })
-    } else {
+                    .font(t.ui(14.0, 400.0))
+                    .color(t.text_muted),
+            );
+        }
+        CleanupScan::Running(_) | CleanupScan::Idle => {}
+    }
+
+    // Everything on the controls row but the slider has a known width; the slider gets the rest.
+    const LABEL_W: f32 = 64.0;
+    const VALUE_W: f32 = 56.0;
+    const FINE_W: f32 = 120.0;
+    const CLOSE_W: f32 = 32.0;
+    const MENU_W: f32 = 150.0;
+    const COLUMN_GAP: f32 = space::MD - 4.0;
+    const MIN_SLIDER: f32 = 140.0;
+    let options = start_options(state.cleanup_has_suggestion());
+    let chips_w = options.len() as f32 * 80.0 + 8.0;
+    let fixed = LABEL_W + VALUE_W + FINE_W + CLOSE_W + 5.0 * COLUMN_GAP;
+    let inline = layout.zone_w - fixed - chips_w >= MIN_SLIDER;
+    let presets = if inline {
         let labels: Vec<&str> = options.iter().map(|option| option.label()).collect();
         let picks = options.clone();
+        let selected = state.cleanup_start_selected();
         segmented_compact::<S>(
             t,
             &labels,
@@ -7912,117 +8229,107 @@ fn cleanup_dock<S: Host>(state: &State, t: &Theme, tier: DockTier) -> El {
                 }
             },
         )
-        .w(labels.len() as f32 * 84.0 + 8.0)
+        .w(chips_w)
         .key("cleanup-presets")
+    } else {
+        preset_menu_trigger::<S>(state, t)
     };
-    let start_from = row()
-        .gap(space::SM)
-        .items_center()
-        .child(control_label(t, "Start from"))
-        .child(presets);
-
+    let start_w = if inline { chips_w } else { MENU_W };
+    let slider_w = (layout.zone_w - fixed - start_w).clamp(100.0, 320.0);
+    let display = strength_display(&state.cleanup_draft);
     let controls = row()
         .w_full()
-        .h(40.0)
+        .h(36.0)
         .items_center()
-        .gap(space::MD)
-        .child(monitor)
-        .child(listen)
+        .gap(COLUMN_GAP)
+        .child(control_label(t, "Strength").w(LABEL_W))
+        .child(strength_slider::<S>(state, t, &display, slider_w))
+        .child(
+            text(display)
+                .nowrap()
+                .w(VALUE_W)
+                .align(Align::End)
+                .font(t.mono(14.0, 500.0))
+                .color(t.text),
+        )
+        .child(presets)
         .child(el().grow(1.0))
-        .child(strength);
+        .child(fine_tune_button::<S>(state, t))
+        .child(close_button::<S>(t));
 
-    // Fine-tune toggle, the status line and the commit actions.
-    let fine_open = state.cleanup_fine_open;
-    let fine_label = match (fine_open, compact) {
-        (false, false) => "Fine-tune",
-        (false, true) => "Tune",
-        (true, _) => "Hide",
-    };
-    let fine = button_with_icon(t, Glyph::ChevronDown, fine_label, false)
-        .key("cleanup-fine-toggle")
-        .help("Per-pass controls: high-pass, noise, hum, de-ess, tone, leveler, loudness")
+    col()
+        .key("cleanup-strip")
+        .w(layout.zone_w)
+        .h_full()
+        .gap(space::SM)
+        .child(cleanup_dock_header::<S>(state, t))
+        .child(chips)
+        .child(el().grow(1.0))
+        .child(controls)
+}
+
+/// The Close control (CLN-14): it leaves the dock with the draft untouched. `Esc` does the same.
+fn close_button<S: Host>(t: &Theme) -> El {
+    button_icon(t, Glyph::Close, "Close cleanup", Some("Esc"), false)
+        .size(32.0, 32.0)
         .on_press(|s: &mut S| {
             if let Some(state) = s.edit_state_mut() {
-                state.cleanup_fine_open = !state.cleanup_fine_open;
+                state.close_cleanup();
+            }
+        })
+}
+
+/// The Monitor card (CLN-15, CLN-16): which segment the loop plays, `Listen`, and Apply. Tall, it
+/// also holds Close, with Apply across the bottom; short, Listen is an icon beside Apply and Close
+/// sits on the strip's controls row. `1`, `2` and `3` pick the segment; `\` peeks at Original.
+fn cleanup_monitor_card<S: Host>(state: &State, t: &Theme, layout: DockLayout) -> El {
+    let side = state.cleanup_preview_side;
+    let labels = CleanupSide::ALL.map(CleanupSide::label);
+    let segments =
+        segmented_compact::<S>(t, &labels, side.index(), "Monitor", false, |s, index| {
+            if let Some(state) = s.edit_state_mut()
+                && let Some(side) = CleanupSide::ALL.get(index).copied()
+            {
+                state.set_cleanup_preview_side(side);
+            }
+        })
+        .w_full()
+        .key("cleanup-monitor");
+
+    // While the loop plays, the button stays live even as a change re-renders the sample, so it
+    // never flickers disabled under the user's hand (CLN-13).
+    let ready = state.cleanup_preview_ready();
+    let playing = state.cleanup_audition_is_playing();
+    let usable = ready || playing;
+    let glyph = if playing { Glyph::Stop } else { Glyph::Play };
+    let name = if playing { "Stop" } else { "Listen" };
+    let help = if !usable {
+        "Turn on a pass and wait for the sample"
+    } else if playing {
+        "Stop the looping sample (Space)"
+    } else {
+        "Loop the sample; every change is heard live (Space)"
+    };
+    let mut listen = if layout.rows {
+        button_with_icon(t, glyph, name, !usable).grow(1.0)
+    } else {
+        button_icon(t, glyph, name, None, !usable).size(40.0, 40.0)
+    }
+    .key("cleanup-preview-play")
+    .help(help);
+    if usable {
+        listen = listen.on_press_tx(|s: &mut S, tx: &mut Tx| {
+            if let Some(state) = s.edit_state_mut() {
+                state.toggle_cleanup_preview(tx);
             }
         });
-
-    let (status, is_error) = cleanup_dock_status(state);
-    let mut actions = row()
-        .w_full()
-        .h(40.0)
-        .items_center()
-        .gap(space::SM)
-        .child(fine)
-        .child(start_from)
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .role(if is_error { "alert" } else { "status" })
-                .label(&status)
-                .help("Apply cleans the whole take; the scan reads a spread of spots")
-                .child(
-                    text(status)
-                        .nowrap()
-                        .font(t.mono(12.0, 500.0))
-                        .color(if is_error { t.error } else { t.text_muted }),
-                ),
-        );
-
-    if applied && !state.cleanup_applying {
-        let remove_label = if passes > 1 { "Remove last" } else { "Remove" };
-        actions = actions.child(
-            row()
-                .h(40.0)
-                .px(space::SM)
-                .gap(space::XS)
-                .center_y()
-                .radius(radius::MD)
-                .role("button")
-                .label(if passes > 1 {
-                    "Remove last cleanup"
-                } else {
-                    "Remove cleanup"
-                })
-                .help(if passes > 1 {
-                    "Removes the most recent cleanup pass; earlier passes stay"
-                } else {
-                    "Removes the applied cleanup"
-                })
-                .child(icon(Glyph::Delete, t.text_muted))
-                .child(
-                    text(remove_label)
-                        .nowrap()
-                        .font(t.ui(14.0, 500.0))
-                        .color(t.text_muted),
-                )
-                .hover_fill(t.surface_subtle)
-                .hover_motion(MOTION, MOTION)
-                .focusable(true)
-                .focus_ring(2.0, 2.0, t.text)
-                .on_press_tx(|s: &mut S, tx| {
-                    if let Some(state) = s.edit_state_mut() {
-                        state.remove_cleanup(tx.clock());
-                        tx.wake_after(Duration::from_secs(6));
-                        tx.wake_after(RENDER_POLL_INTERVAL);
-                    }
-                }),
-        );
     }
-    if state.cleanup_applying {
-        // CLN-10: Cancel discards the pending change without touching the project.
-        actions = actions
-            .child(
-                button_with_icon(t, Glyph::Close, "Cancel", false).on_press(|s: &mut S| {
-                    if let Some(state) = s.edit_state_mut() {
-                        state.cancel_cleanup_apply();
-                    }
-                }),
-            )
-            .child(button_primary(t, "Applying…", true));
+
+    let apply = if state.cleanup_applying {
+        button_primary(t, "Applying\u{2026}", true)
     } else {
         let enabled = state.cleanup_can_apply();
+        let passes = state.cleanup_pass_count();
         // CLN-12: a failed worker keeps the dock open with `Try again`.
         let label = if state.cleanup_error.is_some() {
             "Try again"
@@ -8041,33 +8348,43 @@ fn cleanup_dock<S: Host>(state: &State, t: &Theme, tier: DockTier) -> El {
                 }
             });
         }
-        actions = actions.child(apply);
-    }
+        apply
+    };
 
-    let mut dock = col()
-        .key("cleanup-dock")
-        .w_full()
-        .h(CLEANUP_DOCK_HEIGHT)
-        .px(space::LG)
-        .py(space::SM)
+    let mut card = col()
+        .key("cleanup-card")
+        .w(layout.card_w)
+        .h_full()
+        .px(space::SM + 4.0)
+        .py(space::SM + 2.0)
         .gap(space::SM)
+        .radius(radius::LG)
         .fill(t.surface)
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
-        .role("region")
-        .label("Cleanup")
-        .child(title_row)
-        .child(controls)
-        .child(actions);
-    if state.cleanup_applying {
-        // CLN-10: an indeterminate progress line while the apply renders on a worker.
-        dock = dock.child(
-            el().absolute(0.0, 0.0)
+        .border(1.0, t.hairline)
+        .child(segments);
+    if layout.rows {
+        card = card
+            .child(
+                row()
+                    .w_full()
+                    .gap(space::SM)
+                    .items_center()
+                    .child(listen)
+                    .child(close_button::<S>(t).size(40.0, 40.0)),
+            )
+            .child(el().grow(1.0))
+            .child(apply.w_full());
+    } else {
+        card = card.child(
+            row()
                 .w_full()
-                .h(2.0)
-                .child(export_progress_bar(t, 0.4)),
+                .gap(space::SM)
+                .items_center()
+                .child(listen)
+                .child(apply.grow(1.0)),
         );
     }
-    dock
+    card
 }
 
 /// The docked Fine-tune sheet (CLN-21, D-28): the seven pass rows, unchanged, in a 360 pt column
@@ -13842,7 +14159,7 @@ mod tests {
         state.cleanup_fine_open = true;
         let draft = state.cleanup_draft;
 
-        // R5: the tier is a pure function of the window, so walking through every size changes
+        // R5: the layout is a pure function of the window, so walking through every size changes
         // nothing in the state.
         for (w, h) in [
             (1_024.0, 640.0),
@@ -13851,11 +14168,8 @@ mod tests {
             (1_440.0, 900.0),
             (1_024.0, 640.0),
         ] {
-            let tier = DockTier::from_window(w, h);
-            let _ = (
-                tier.compact_dock(state.cleanup_fine_open),
-                tier.start_from_is_menu(),
-            );
+            let layout = DockLayout::for_window(w, h);
+            let _ = (layout.rows, layout.height, layout.start_chips_wrap(6));
             assert_eq!(state.cleanup_draft, draft);
             assert_eq!(state.cleanup_preview_side, CleanupSide::Original);
             assert!(state.cleanup_fine_open && state.cleanup_open);
