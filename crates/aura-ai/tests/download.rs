@@ -38,6 +38,26 @@ fn serve(response: Vec<u8>) -> (SocketAddr, JoinHandle<String>) {
     (address, handle)
 }
 
+/// Serve each of `responses` to one request, in order, returning the address
+/// to connect to and a handle that yields every request head once the
+/// exchanges end, so a test can see what a resumed request asked for.
+fn serve_many(responses: Vec<Vec<u8>>) -> (SocketAddr, JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback listener");
+    let address = listener.local_addr().expect("read the listener address");
+    let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for response in &responses {
+            let (mut stream, _) = listener.accept().expect("accept the next request");
+            requests.push(read_request(&mut stream));
+            let _ = stream.write_all(response);
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Write);
+        }
+        requests
+    });
+    (address, handle)
+}
+
 /// Serve `response` to exactly one TLS request from a certificate valid for
 /// `localhost`, so the downloader's real certificate verification runs.
 fn serve_tls(
@@ -272,10 +292,10 @@ fn a_non_200_status_is_an_error_and_writes_nothing() {
 
 #[test]
 fn a_short_body_is_truncated_and_writes_nothing() {
-    let (address, server) = serve(response(
-        &["Content-Length: 100", "Connection: close"],
-        b"0123456789",
-    ));
+    // Every attempt — the first request and the three resumes — gets the same
+    // ten bytes of a hundred, so the bounded retry still ends truncated.
+    let short = response(&["Content-Length: 100", "Connection: close"], b"0123456789");
+    let (address, server) = serve_many(vec![short.clone(), short.clone(), short.clone(), short]);
     let dir = tempfile::tempdir().expect("a temporary directory");
     let destination = destination(&dir);
     let spec = DownloadSpec {
@@ -297,6 +317,277 @@ fn a_short_body_is_truncated_and_writes_nothing() {
             expected: 100,
             got: 10
         }
+    );
+    assert_nothing_installed(&destination);
+}
+
+#[test]
+fn an_interrupted_body_resumes_with_a_range_request() {
+    // A body cut off halfway installs whole: the second request continues
+    // from the byte where the first stopped instead of starting over.
+    let (address, server) = serve_many(vec![
+        response(&["Content-Length: 20", "Connection: close"], b"0123456789"),
+        response_with_status(
+            "206 Partial Content",
+            &[
+                "Content-Range: bytes 10-19/20",
+                "Content-Length: 10",
+                "Connection: close",
+            ],
+            b"abcdefghij",
+        ),
+    ]);
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let destination = destination(&dir);
+    let spec = DownloadSpec {
+        url: format!("http://{address}/model.bin"),
+        destination: destination.clone(),
+        sha256: None,
+        max_bytes: None,
+    };
+    let cancel = AtomicBool::new(false);
+    let mut seen: Vec<Progress> = Vec::new();
+
+    Downloader::new()
+        .download(&spec, &cancel, |progress| seen.push(progress))
+        .expect("a resumed body installs");
+
+    let requests = server.join().expect("the server thread ends");
+    assert_eq!(requests.len(), 2, "one short answer and one resume");
+    assert!(
+        requests[1]
+            .to_ascii_lowercase()
+            .contains("range: bytes=10-"),
+        "the resume asks from byte ten: {:?}",
+        requests[1]
+    );
+    assert_eq!(
+        fs::read(&destination).expect("the installed file is readable"),
+        b"0123456789abcdefghij",
+        "the two halves join into the whole body"
+    );
+    assert_eq!(
+        seen.last().expect("at least one report").downloaded,
+        20,
+        "progress counts the whole file across the resume"
+    );
+}
+
+#[test]
+fn a_server_that_ignores_the_range_restarts_cleanly() {
+    // A server that answers a resume with the whole body again must not leave
+    // the first, partial copy in front of the fresh one.
+    let (address, server) = serve_many(vec![
+        response(&["Content-Length: 20", "Connection: close"], b"0123456789"),
+        response(
+            &["Content-Length: 20", "Connection: close"],
+            b"0123456789abcdefghij",
+        ),
+    ]);
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let destination = destination(&dir);
+    let spec = DownloadSpec {
+        url: format!("http://{address}/model.bin"),
+        destination: destination.clone(),
+        sha256: None,
+        max_bytes: None,
+    };
+    let cancel = AtomicBool::new(false);
+
+    Downloader::new()
+        .download(&spec, &cancel, |_| {})
+        .expect("a whole body in answer to a resume installs");
+
+    server.join().expect("the server thread ends");
+    assert_eq!(
+        fs::read(&destination).expect("the installed file is readable"),
+        b"0123456789abcdefghij",
+        "the body appears exactly once, with no duplicated prefix"
+    );
+}
+
+#[test]
+fn a_range_the_server_refuses_restarts_the_download_from_zero() {
+    // A `416` spends the resume attempt: the sink resets and the next request
+    // inside the same download asks for the whole file again, with no range.
+    let (address, server) = serve_many(vec![
+        response(&["Content-Length: 20", "Connection: close"], b"0123456789"),
+        response_with_status(
+            "416 Range Not Satisfiable",
+            &[
+                "Content-Range: bytes */20",
+                "Content-Length: 0",
+                "Connection: close",
+            ],
+            b"",
+        ),
+        response(
+            &["Content-Length: 20", "Connection: close"],
+            b"0123456789abcdefghij",
+        ),
+    ]);
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let destination = destination(&dir);
+    let spec = DownloadSpec {
+        url: format!("http://{address}/model.bin"),
+        destination: destination.clone(),
+        sha256: None,
+        max_bytes: None,
+    };
+    let cancel = AtomicBool::new(false);
+
+    Downloader::new()
+        .download(&spec, &cancel, |_| {})
+        .expect("a refused range restarts and then installs");
+
+    let requests = server.join().expect("the server thread ends");
+    assert_eq!(requests.len(), 3, "the 416 spends one of the attempts");
+    assert!(
+        !requests[2].to_ascii_lowercase().contains("\r\nrange:"),
+        "the restart asks for the whole file, with no range: {:?}",
+        requests[2]
+    );
+    assert_eq!(
+        fs::read(&destination).expect("the installed file is readable"),
+        b"0123456789abcdefghij",
+        "the restarted body installs whole, with no held prefix"
+    );
+}
+
+#[test]
+fn a_partial_content_from_the_wrong_offset_restarts_from_zero() {
+    // A `206` slice that starts neither where this download stopped nor at
+    // zero cannot be appended to, and copying it as the whole body would
+    // install a fragment. The download resets instead and fetches the whole
+    // file on the next attempt, inside the same call.
+    let (address, server) = serve_many(vec![
+        response(&["Content-Length: 20", "Connection: close"], b"0123456789"),
+        response_with_status(
+            "206 Partial Content",
+            &[
+                "Content-Range: bytes 5-19/20",
+                "Content-Length: 15",
+                "Connection: close",
+            ],
+            b"56789abcdefghij",
+        ),
+        response(
+            &["Content-Length: 20", "Connection: close"],
+            b"0123456789abcdefghij",
+        ),
+    ]);
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let destination = destination(&dir);
+    let spec = DownloadSpec {
+        url: format!("http://{address}/model.bin"),
+        destination: destination.clone(),
+        sha256: None,
+        max_bytes: None,
+    };
+    let cancel = AtomicBool::new(false);
+
+    Downloader::new()
+        .download(&spec, &cancel, |_| {})
+        .expect("a slice from the wrong offset restarts and then installs");
+
+    let requests = server.join().expect("the server thread ends");
+    assert_eq!(requests.len(), 3, "the mismatched slice spends one attempt");
+    assert!(
+        !requests[2].to_ascii_lowercase().contains("\r\nrange:"),
+        "the restart asks for the whole file, with no range: {:?}",
+        requests[2]
+    );
+    assert_eq!(
+        fs::read(&destination).expect("the installed file is readable"),
+        b"0123456789abcdefghij",
+        "the whole body installs, not the fifteen-byte slice"
+    );
+}
+
+#[test]
+fn a_slow_body_is_not_cut_off_by_a_total_timeout() {
+    // A body that keeps arriving, however slowly, finishes even when the
+    // whole transfer takes longer than the read timeout: the budget is on
+    // silence between chunks, not on the transfer.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback listener");
+    let address = listener.local_addr().expect("read the listener address");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept the one request");
+        let _request = read_request(&mut stream);
+        let _ =
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n");
+        // Four chunks with 150 ms between them: 450 ms in all, longer than the
+        // 400 ms budget, while each gap is well inside it, so a loaded machine
+        // cannot fail this test for the wrong reason.
+        for (index, chunk) in [b"abc", b"def", b"ghi", b"jkl"].into_iter().enumerate() {
+            if index > 0 {
+                thread::sleep(Duration::from_millis(150));
+            }
+            let _ = stream.write_all(chunk);
+            let _ = stream.flush();
+        }
+        let _ = stream.shutdown(Shutdown::Write);
+    });
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let destination = destination(&dir);
+    let spec = DownloadSpec {
+        url: format!("http://{address}/model.bin"),
+        destination: destination.clone(),
+        sha256: None,
+        max_bytes: None,
+    };
+    let cancel = AtomicBool::new(false);
+
+    Downloader::new()
+        .with_timeout(Duration::from_millis(400))
+        .download(&spec, &cancel, |_| {})
+        .expect("a slow but progressing body installs");
+
+    server.join().expect("the server thread ends");
+    assert_eq!(
+        fs::read(&destination).expect("the installed file is readable"),
+        b"abcdefghijkl",
+        "every slow chunk arrived"
+    );
+}
+
+#[test]
+fn a_stalled_body_times_out_instead_of_hanging() {
+    // A server that goes silent mid-body is reported as stalled, not left
+    // hanging forever and not mistaken for a body that simply ended early.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback listener");
+    let address = listener.local_addr().expect("read the listener address");
+    let server = thread::spawn(move || {
+        // One stalled answer per attempt: the first request and its resumes.
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().expect("accept the next request");
+            let _request = read_request(&mut stream);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nx");
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(500));
+            let _ = stream.shutdown(Shutdown::Write);
+        }
+    });
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let destination = destination(&dir);
+    let spec = DownloadSpec {
+        url: format!("http://{address}/model.bin"),
+        destination: destination.clone(),
+        sha256: None,
+        max_bytes: None,
+    };
+    let cancel = AtomicBool::new(false);
+
+    let error = Downloader::new()
+        .with_timeout(Duration::from_millis(100))
+        .download(&spec, &cancel, |_| {})
+        .expect_err("a silent server stalls the download");
+    server.join().expect("the server thread ends");
+
+    assert!(
+        matches!(error, DownloadError::Timeout { .. }),
+        "a stall is a timeout, got {error:?}"
     );
     assert_nothing_installed(&destination);
 }

@@ -1023,7 +1023,8 @@ enum ModelDownloadOutcome {
 /// The UI thread never joins the worker. [`poll`] reads `finished` with acquire ordering and
 /// takes the outcome once, so the download keeps running while the sheet is closed.
 struct ModelDownloadShared {
-    /// The reported fraction as `f32` bits, monotonic in `0.0..=1.0`.
+    /// The reported fraction as `f32` bits, in `0.0..=1.0`. It can step back
+    /// when the downloader starts the body over after an interrupted attempt.
     progress: AtomicU32,
     /// Set by `Cancel`; the downloader removes its `.part` file and returns `Cancelled`.
     cancel: AtomicBool,

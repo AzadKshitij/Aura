@@ -20,6 +20,10 @@
 //! * **Cancellation is prompt.** The caller owns an [`AtomicBool`]; it is read
 //!   before every chunk is written and again after the progress callback, so a
 //!   cancel is noticed within one chunk (64 KiB) rather than at the end.
+//! * **A slow transfer may take as long as it needs.** The timeouts are
+//!   inactivity budgets, not a cap on the whole body, and an interrupted body
+//!   resumes with an HTTP `Range` request inside the same download (see
+//!   "Timeouts and resuming" below).
 //! * **The transfer is encrypted unless it stays on this machine.** `https://`
 //!   is the only address allowed for anything on the network, because a model
 //!   fetched in the clear can be replaced in transit. Plain `http://` is
@@ -48,20 +52,50 @@
 //! than a smaller-but-finished file. A chunked or length-less response is
 //! bounded incrementally, chunk by chunk, and [`DownloadError::TooLarge`] stops
 //! the transfer as soon as the bound is crossed.
+//!
+//! # Timeouts and resuming
+//!
+//! There is no wall-clock cap on the body. Connecting, waiting for the
+//! response headers and each individual transport read have their own timeout
+//! (`CONNECT_TIMEOUT` and `READ_TIMEOUT`), so a slow but progressing download
+//! is allowed to finish however long it takes, while a server that stops
+//! sending altogether fails with [`DownloadError::Timeout`] instead of
+//! hanging. An interrupted body — truncated, stalled or a connection that
+//! failed mid-transfer — resumes inside the same download with an HTTP
+//! `Range` request from the byte where it stopped, up to `MAX_ATTEMPTS`
+//! requests in all. A server that ignores the range gets a clean restart from
+//! zero instead of a doubled prefix. Every retry happens inside the call the
+//! user pressed to start the download; once that call reports failure, nothing
+//! is retried until the user presses again.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use ureq::tls::{RootCerts, TlsConfig};
 
-/// How long a whole download may take before it fails.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for a connection to be established before giving up.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a transfer may go without making progress — waiting for the
+/// response headers, or for the next chunk of the body — before it is
+/// declared stalled. This is an inactivity budget, not a cap on how long the
+/// whole transfer may take.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many requests one download may make in all: the first request plus up
+/// to three resumes of an interrupted body.
+const MAX_ATTEMPTS: u32 = 4;
+
+/// The delay before the first resume; each later resume waits twice as long
+/// as the one before (250 ms, 500 ms, 1 s).
+const RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
 /// How much body is read, written and reported per step.
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -149,10 +183,21 @@ pub enum DownloadError {
         /// The limit that would be exceeded, in bytes.
         limit: u64,
     },
-    /// The body ended before the announced `Content-Length`.
+    /// A phase of the transfer made no progress for its whole inactivity
+    /// budget: connecting, waiting for the response headers, or reading the
+    /// body.
+    #[error(
+        "the model download stalled: no data arrived for {secs} s, so it was stopped. \
+         Check the network connection and try again."
+    )]
+    Timeout {
+        /// The inactivity budget that ran out, in seconds.
+        secs: u64,
+    },
+    /// The body ended before the announced `Content-Length`, on every attempt.
     #[error(
         "the model download ended early: the server announced {expected} bytes and sent \
-         {got}. Try again, or download the model from another mirror."
+         {got}, even after resuming. Try again, or download the model from another mirror."
     )]
     Truncated {
         /// Length the server announced.
@@ -171,30 +216,72 @@ pub enum DownloadError {
     Cancelled,
 }
 
+impl DownloadError {
+    /// Whether the transfer may resume where it stopped, inside the same
+    /// download.
+    ///
+    /// Only a body that ended early, a body that stalled and a connection
+    /// that could not be made are worth resuming. Everything else is final:
+    /// a cancel means the person asked to stop, a checksum mismatch or an
+    /// oversized body will not improve on a second attempt, and an I/O error
+    /// includes writing to a local disk, which a new request cannot fix.
+    fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            DownloadError::Truncated { .. }
+                | DownloadError::Timeout { .. }
+                | DownloadError::Connect(_)
+        )
+    }
+}
+
 /// Performs one download at a time; cheap to build and to reuse.
 ///
 /// The state is a `ureq` agent (connection pool, TLS roots, timeouts) and the
-/// timeout used to rebuild it. `&Downloader` is all a download needs, so one
-/// value can be shared between threads; a single instance serialises nothing.
+/// two inactivity budgets used to rebuild it, so a timeout can be reported in
+/// the terms of the phase that ran out. `&Downloader` is all a download needs,
+/// so one value can be shared between threads; a single instance serialises
+/// nothing.
 pub struct Downloader {
     agent: ureq::Agent,
+    connect_timeout: Duration,
     timeout: Duration,
 }
 
+/// How one request inside a download ended.
+enum AttemptOutcome {
+    /// The body is complete; the transfer can be verified and installed.
+    Done,
+    /// The answer cannot be appended to what is already held — a `416` for
+    /// the range asked for, or a `206` starting somewhere other than where
+    /// this download stopped (and not at zero). The sink has been reset, so
+    /// the next attempt within the same call asks for the whole file again.
+    /// The payload is the status reported if no attempts remain.
+    Restart(u16),
+}
+
 impl Downloader {
-    /// A downloader that verifies certificates against the bundled roots with
-    /// [`DEFAULT_TIMEOUT`].
+    /// A downloader that verifies certificates against the bundled roots,
+    /// with [`CONNECT_TIMEOUT`] to connect and [`READ_TIMEOUT`] of inactivity
+    /// allowed while a response is on its way.
     pub fn new() -> Self {
         Self {
-            agent: build_agent(DEFAULT_TIMEOUT),
-            timeout: DEFAULT_TIMEOUT,
+            agent: build_agent(CONNECT_TIMEOUT, READ_TIMEOUT),
+            connect_timeout: CONNECT_TIMEOUT,
+            timeout: READ_TIMEOUT,
         }
     }
 
     /// Replace the timeout and rebuild the agent around it.
+    ///
+    /// The one value covers all three inactivity budgets — connecting,
+    /// waiting for the response headers and each read of the body — so the
+    /// tests can make a stalled or a slow server fail (or pass) quickly
+    /// without waiting out the real timeouts.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
         self.timeout = timeout;
-        self.agent = build_agent(timeout);
+        self.agent = build_agent(timeout, timeout);
         self
     }
 
@@ -208,12 +295,18 @@ impl Downloader {
     pub fn with_agent(agent: ureq::Agent) -> Self {
         Self {
             agent,
-            timeout: DEFAULT_TIMEOUT,
+            connect_timeout: CONNECT_TIMEOUT,
+            timeout: READ_TIMEOUT,
         }
     }
 
     /// Fetch `spec` into `spec.destination`, calling `on_progress` per chunk and
     /// stopping as soon as `cancel` is set.
+    ///
+    /// If the body ends early or stalls, the transfer resumes inside this
+    /// same call — an HTTP `Range` request from the bytes already written,
+    /// up to `MAX_ATTEMPTS` requests in all — before the call reports
+    /// failure. Nothing is retried after that report (D-20).
     ///
     /// On success the destination exists, holds the complete verified body, and
     /// no `.part` file remains. On any error — including a cancel, a checksum
@@ -251,41 +344,37 @@ impl Downloader {
         cancel: &AtomicBool,
         on_progress: &mut F,
     ) -> Result<(), DownloadError> {
-        // `https_only` also applies to every redirect hop, so a `https` URL
-        // cannot be silently downgraded to plain `http` after the check above.
-        let response = self
-            .agent
-            .get(target.url.as_str())
-            .config()
-            .https_only(!target.loopback_http)
-            .build()
-            .call()
-            .map_err(map_error)?;
-
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(DownloadError::HttpStatus(status));
-        }
-
-        let announced = response.body().content_length();
-        if let (Some(limit), Some(length)) = (spec.max_bytes, announced)
-            && length > limit
-        {
-            return Err(DownloadError::TooLarge { limit });
-        }
-
-        let mut reader = response.into_body().into_reader();
         let file = File::create(part).map_err(io_error)?;
+        // One sink for the whole download, so its byte count and running hash
+        // survive across attempts: a resumed body is only ever appended to,
+        // in order, and the hash at the end covers the whole file.
         let mut sink = Sink {
             file,
             hasher: Sha256::new(),
             downloaded: 0,
-            total: announced,
+            total: None,
             max_bytes: spec.max_bytes,
             cancel,
             on_progress,
         };
-        copy_body(&mut reader, &mut sink, announced)?;
+        let mut attempt = 1;
+        loop {
+            match self.attempt(target, spec, &mut sink) {
+                Ok(AttemptOutcome::Done) => break,
+                Ok(AttemptOutcome::Restart(_)) if attempt < MAX_ATTEMPTS => {
+                    sleep_unless_cancelled(RETRY_BACKOFF * 2u32.pow(attempt - 1), sink.cancel)?;
+                    attempt += 1;
+                }
+                Ok(AttemptOutcome::Restart(status)) => {
+                    return Err(DownloadError::HttpStatus(status));
+                }
+                Err(error) if error.is_retryable() && attempt < MAX_ATTEMPTS => {
+                    sleep_unless_cancelled(RETRY_BACKOFF * 2u32.pow(attempt - 1), sink.cancel)?;
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
 
         sink.file.flush().map_err(io_error)?;
         sink.file.sync_all().map_err(io_error)?;
@@ -307,6 +396,112 @@ impl Downloader {
         fs::rename(part, &spec.destination).map_err(io_error)?;
         Ok(())
     }
+
+    /// One request and the copying of its body into `sink`.
+    ///
+    /// When `sink` already holds bytes from an interrupted attempt, the
+    /// request asks for the rest with a `Range` header. A `206` that starts
+    /// exactly where the sink stopped is appended to. A `200` — a server that
+    /// ignored the range — or a `206` that starts at zero restarts the sink
+    /// from a clean slate before copying, so a held prefix is never doubled.
+    /// A `416`, or a `206` starting somewhere the sink cannot append to,
+    /// instead spends this attempt on a reset: the next attempt inside the
+    /// same download asks for the whole file again, and copying a slice that
+    /// starts mid-file as if it were the whole body is never risked. Any
+    /// other status is a failure the caller reports as it stands.
+    fn attempt<F: FnMut(Progress)>(
+        &self,
+        target: &Target,
+        spec: &DownloadSpec,
+        sink: &mut Sink<'_, F>,
+    ) -> Result<AttemptOutcome, DownloadError> {
+        let mut request = self.agent.get(target.url.as_str());
+        if sink.downloaded > 0 {
+            request = request.header("Range", &format!("bytes={}-", sink.downloaded));
+        }
+        // `https_only` also applies to every redirect hop, so a `https` URL
+        // cannot be silently downgraded to plain `http` after the check above.
+        let response = request
+            .config()
+            .https_only(!target.loopback_http)
+            .build()
+            .call()
+            .map_err(|error| map_error(error, self.connect_timeout, self.timeout))?;
+
+        let status = response.status().as_u16();
+        let range = response
+            .headers()
+            .get("content-range")
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_content_range);
+
+        // A `206` that starts exactly where this download stopped is the rest
+        // of the model, appended to the bytes already held. The bound covers
+        // the whole file: the announced total when there is one, and otherwise
+        // the held bytes plus what this response promises.
+        if status == 206
+            && let Some((Some(start), total)) = range
+            && start == sink.downloaded
+        {
+            if let Some(limit) = spec.max_bytes {
+                if let Some(total) = total
+                    && total > limit
+                {
+                    return Err(DownloadError::TooLarge { limit });
+                }
+                if total.is_none()
+                    && let Some(remaining) = response.body().content_length()
+                    && sink.downloaded.saturating_add(remaining) > limit
+                {
+                    return Err(DownloadError::TooLarge { limit });
+                }
+            }
+            sink.total = total;
+            let mut reader = response.into_body().into_reader();
+            copy_body(&mut reader, sink, total, self.timeout)?;
+            return Ok(AttemptOutcome::Done);
+        }
+
+        if status == 416 {
+            // The server will not serve the range that was asked for — the
+            // file it holds may have been replaced by a shorter one. Its body
+            // here is an explanation, not the model, so nothing is copied:
+            // the sink resets and the next attempt inside this same download
+            // asks for the whole file again. This answer spends the attempt.
+            sink.reset()?;
+            return Ok(AttemptOutcome::Restart(status));
+        }
+
+        // A whole body: a `200` (no range asked for, or one the server
+        // ignored) or a `206` that starts at zero. Earlier bytes, if any, are
+        // a prefix of some other copy and must not survive in front of it.
+        let whole_body =
+            status == 200 || status == 206 && range.is_some_and(|(start, _)| start == Some(0));
+        if !whole_body {
+            if status == 206 {
+                // A slice from an offset this download cannot append to, and
+                // that is not the start of the file either. Copying it as the
+                // whole body would install a fragment, so reset instead and
+                // let the next attempt fetch the file from zero.
+                sink.reset()?;
+                return Ok(AttemptOutcome::Restart(status));
+            }
+            // Any other status: there is no model body here.
+            return Err(DownloadError::HttpStatus(status));
+        }
+
+        sink.reset()?;
+        let announced = response.body().content_length();
+        if let (Some(limit), Some(length)) = (spec.max_bytes, announced)
+            && length > limit
+        {
+            return Err(DownloadError::TooLarge { limit });
+        }
+        sink.total = announced;
+        let mut reader = response.into_body().into_reader();
+        copy_body(&mut reader, sink, announced, self.timeout)?;
+        Ok(AttemptOutcome::Done)
+    }
 }
 
 impl Default for Downloader {
@@ -317,7 +512,12 @@ impl Default for Downloader {
 
 /// A verifying agent: the operating system's roots, the `ring` provider, statuses
 /// left for the caller to inspect.
-fn build_agent(timeout: Duration) -> ureq::Agent {
+///
+/// The timeouts are inactivity budgets — connecting, waiting for the response
+/// headers and each read of the body — with no cap on the transfer as a whole,
+/// so a large model on a slow link is not aborted mid-body for taking too
+/// long in total.
+fn build_agent(connect_timeout: Duration, read_timeout: Duration) -> ureq::Agent {
     let tls = TlsConfig::builder()
         // `rustls-no-provider` means nothing installs a provider for us, so it
         // is passed explicitly here.
@@ -328,7 +528,10 @@ fn build_agent(timeout: Duration) -> ureq::Agent {
         .root_certs(RootCerts::PlatformVerifier)
         .build();
     ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
+        .timeout_global(None)
+        .timeout_connect(Some(connect_timeout))
+        .timeout_recv_response(Some(read_timeout))
+        .timeout_per_read(Some(read_timeout))
         // A 404 is a download failure with its own message, not a `ureq` error.
         .http_status_as_error(false)
         .tls_config(tls)
@@ -416,7 +619,16 @@ fn is_loopback(host: &str) -> bool {
 }
 
 /// Translate a `ureq` failure into the download's own error type.
-fn map_error(error: ureq::Error) -> DownloadError {
+///
+/// `connect_timeout` and `read_timeout` are the inactivity budgets the agent
+/// was built with, so a timeout reports the number of seconds that actually
+/// ran out: a connection that never opened, or a host name that never
+/// resolved, is not described as a silent body.
+fn map_error(
+    error: ureq::Error,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> DownloadError {
     match error {
         // Reachable only if a caller's agent turned statuses into errors.
         ureq::Error::StatusCode(code) => DownloadError::HttpStatus(code),
@@ -425,9 +637,13 @@ fn map_error(error: ureq::Error) -> DownloadError {
         ureq::Error::RequireHttpsOnly(url) => DownloadError::InsecureUrl(url),
         ureq::Error::BadUri(detail) => DownloadError::InvalidUrl(detail),
         ureq::Error::HostNotFound => DownloadError::Connect("the host name did not resolve".into()),
-        ureq::Error::Timeout(_) => {
-            DownloadError::Connect("the server did not answer within the time allowed".into())
-        }
+        ureq::Error::Timeout(reason) => DownloadError::Timeout {
+            secs: match reason {
+                ureq::Timeout::Connect | ureq::Timeout::Resolve => connect_timeout,
+                _ => read_timeout,
+            }
+            .as_secs(),
+        },
         ureq::Error::ConnectionFailed => {
             DownloadError::Connect("the connection was refused".into())
         }
@@ -476,23 +692,111 @@ impl<F: FnMut(Progress)> Sink<'_, F> {
         }
         Ok(())
     }
+
+    /// Empty the part file and start over: truncate it, rewind it and forget
+    /// every byte counted or hashed so far.
+    ///
+    /// Used when a server sends a whole body in answer to a `Range` request,
+    /// so the held prefix is not duplicated in front of the fresh copy.
+    fn reset(&mut self) -> Result<(), DownloadError> {
+        self.file.set_len(0).map_err(io_error)?;
+        self.file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+        self.hasher = Sha256::new();
+        self.downloaded = 0;
+        self.total = None;
+        Ok(())
+    }
+}
+
+/// Parse a `Content-Range` header value (`bytes <start>-<end>/<total>`).
+///
+/// Returns the range start and the total size, each `None` where the header
+/// carries a `*` — an unknown end on a 416, an unknown total on a 206. A
+/// value that does not parse at all is `None`, which callers treat as a
+/// header they cannot trust.
+fn parse_content_range(value: &str) -> Option<(Option<u64>, Option<u64>)> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let start = match range {
+        "*" => None,
+        _ => {
+            let (start, end) = range.split_once('-')?;
+            end.parse::<u64>().ok()?;
+            Some(start.parse::<u64>().ok()?)
+        }
+    };
+    let total = match total {
+        "*" => None,
+        _ => Some(total.parse::<u64>().ok()?),
+    };
+    Some((start, total))
+}
+
+/// Sleep for `total`, in short slices, unless the caller cancels first.
+///
+/// The backoff between resume attempts stays this responsive in the same way
+/// a chunked copy does: a cancel pressed during the wait is noticed within
+/// 50 ms rather than at the end of the longest pause.
+fn sleep_unless_cancelled(total: Duration, cancel: &AtomicBool) -> Result<(), DownloadError> {
+    let mut remaining = total;
+    while remaining > Duration::ZERO {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DownloadError::Cancelled);
+        }
+        let slice = remaining.min(Duration::from_millis(50));
+        thread::sleep(slice);
+        remaining -= slice;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::Cancelled);
+    }
+    Ok(())
+}
+
+/// Whether an `io` error from the response body is a wrapped `ureq` timeout.
+///
+/// `ureq`'s body reader converts its own errors with `into_io`, which keeps
+/// an `io` error as it is but wraps anything else — a timeout included — as
+/// an `Other` error carrying the `ureq::Error`. The kind alone therefore
+/// misses a stall, so the wrapped error is checked as well.
+fn is_wrapped_timeout(error: &std::io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| {
+        inner
+            .downcast_ref::<ureq::Error>()
+            .is_some_and(|ureq_error| matches!(ureq_error, ureq::Error::Timeout(_)))
+    })
 }
 
 /// Copy the response body into the part file, chunk by chunk.
 ///
 /// A body shorter than its announced `Content-Length` is
 /// [`DownloadError::Truncated`], whether the client notices it at end of stream
-/// or as a read error from the broken connection.
+/// or as a read error from the broken connection. A read that instead times
+/// out — no data for the read timeout — is [`DownloadError::Timeout`], so a
+/// stall stays distinguishable from the server simply ending the body early.
+/// `announced` is the size of the whole file, so on a resumed attempt the
+/// comparison is against the cumulative count in the sink.
 fn copy_body<R: Read, F: FnMut(Progress)>(
     reader: &mut R,
     sink: &mut Sink<'_, F>,
     announced: Option<u64>,
+    timeout: Duration,
 ) -> Result<(), DownloadError> {
     let mut buffer = vec![0_u8; CHUNK_BYTES];
     loop {
         let read = match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) || is_wrapped_timeout(&error) =>
+            {
+                return Err(DownloadError::Timeout {
+                    secs: timeout.as_secs(),
+                });
+            }
             Err(error) => {
                 return Err(match announced {
                     Some(expected) if sink.downloaded < expected => DownloadError::Truncated {
@@ -561,6 +865,33 @@ pub(crate) fn to_hex(digest: &[u8; 32]) -> String {
 mod tests {
     use super::sha256_hex;
     use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn a_cancel_during_the_backoff_ends_the_wait() {
+        // The pause between resume attempts is sliced, so a cancel pressed
+        // while it lasts is noticed within a slice instead of after the
+        // longest wait.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let setter = Arc::clone(&cancel);
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            setter.store(true, Ordering::Relaxed);
+        });
+
+        let started = std::time::Instant::now();
+        let result = super::sleep_unless_cancelled(Duration::from_secs(3), &cancel);
+        let waited = started.elapsed();
+        thread.join().expect("the setting thread ends");
+
+        assert_eq!(result, Err(super::DownloadError::Cancelled));
+        assert!(
+            waited < Duration::from_secs(2),
+            "a cancel has to end the pause early, waited {waited:?} of 3 s"
+        );
+    }
 
     #[test]
     fn sha256_matches_the_known_answer_vectors() {
