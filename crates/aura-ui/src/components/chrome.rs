@@ -1,15 +1,50 @@
 //! The app-drawn window chrome: wordmark, drag band and Windows caption buttons.
 
+use rune::color::hex;
 use rune::{El, Tx, el, row, text};
 
 use crate::icons::{Glyph, icon_at};
-use crate::theme::{MOTION, Theme, radius, space};
+use crate::theme::{MOTION, Theme, space};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Caption {
     Minimize,
     Maximize,
     Close,
+}
+
+/// The Aura app icon at `size` points, drawn from the packaged icon's own geometry
+/// (`packaging/icons/aura.svg`): an ink tile, four paper pill bars and the signal disc. The
+/// colours are the icon's, not the theme's, so it reads the same in light and dark.
+pub fn app_icon(t: &Theme, size: f32) -> El {
+    let ink = hex("#171614").expect("icon ink is a valid colour");
+    let paper = hex("#F6F4EF").expect("icon paper is a valid colour");
+    let signal = hex("#FF4D2E").expect("icon signal is a valid colour");
+    // The SVG's 1024 unit square, scaled to `size`.
+    let u = size / 1024.0;
+    let bar = |x: f32, y: f32, h: f32| {
+        el().size(61.4 * u, h * u)
+            .absolute(x * u, y * u)
+            .radius(30.7 * u)
+            .fill(paper)
+    };
+    el().key("app-icon")
+        .size(size, size)
+        .radius(225.3 * u)
+        .fill(ink)
+        .border(1.0, t.hairline)
+        .role("img")
+        .label("Aura")
+        .child(bar(163.8, 409.6, 204.8))
+        .child(bar(256.0, 358.4, 307.2))
+        .child(bar(706.6, 358.4, 307.2))
+        .child(bar(798.7, 409.6, 204.8))
+        .child(
+            el().size(266.2 * u, 266.2 * u)
+                .absolute((512.0 - 133.1) * u, (512.0 - 133.1) * u)
+                .radius(133.1 * u)
+                .fill(signal),
+        )
 }
 
 /// The two overlapping squares Windows draws for restore.
@@ -107,7 +142,7 @@ pub fn title_bar_with<S: 'static>(
     let mut left = row()
         .items_center()
         .gap(space::SM)
-        .child(el().size(8.0, 8.0).radius(radius::FULL).fill(t.signal))
+        .child(app_icon(t, 26.0))
         .child(text("Aura").nowrap().font(t.ui(16.0, 600.0)).color(t.text));
     for item in leading {
         left = left.child(item);

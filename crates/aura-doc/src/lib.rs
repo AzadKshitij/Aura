@@ -307,6 +307,28 @@ impl Project {
         true
     }
 
+    /// Remove every marker whose index is in `indices` as one undo step, so a multi-select
+    /// delete is undone in one go. Out-of-range and repeated indices are ignored. Returns how
+    /// many were removed; with none removed no undo step is recorded.
+    pub fn remove_markers(&mut self, indices: &[usize]) -> usize {
+        let mut doomed: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|index| *index < self.markers.len())
+            .collect();
+        doomed.sort_unstable();
+        doomed.dedup();
+        if doomed.is_empty() {
+            return 0;
+        }
+        self.record_undo();
+        for index in doomed.iter().rev() {
+            self.markers.remove(*index);
+        }
+        self.redo.clear();
+        doomed.len()
+    }
+
     /// A cheap summary of the project's origin and take format.
     pub fn info(&self) -> ProjectInfo {
         ProjectInfo {
@@ -2089,6 +2111,20 @@ mod tests {
         assert_eq!(project.markers()[0].label, "Marker 1");
         assert!(project.redo());
         assert_eq!(project.markers()[0].label, "Intro");
+    }
+
+    #[test]
+    fn removing_several_markers_is_one_undo_step() {
+        let mut project = mono(&[0.0; 1000]);
+        for frame in [100, 300, 500, 700] {
+            project.add_marker(frame, "");
+        }
+        assert_eq!(project.remove_markers(&[1, 3, 3, 9]), 2);
+        let frames: Vec<usize> = project.markers().iter().map(|m| m.frame).collect();
+        assert_eq!(frames, [100, 500]);
+        assert_eq!(project.remove_markers(&[7]), 0, "nothing to remove");
+        assert!(project.undo());
+        assert_eq!(project.markers().len(), 4, "one undo restores both");
     }
 
     #[test]

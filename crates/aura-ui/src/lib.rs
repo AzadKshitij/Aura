@@ -61,6 +61,8 @@ const APP_SCENES: &[Scene] = &[
     ("menu", app::State::scene_menu),
     ("fade", app::State::scene_fade),
     ("speed", app::State::scene_speed),
+    ("normalize", app::State::scene_normalize),
+    ("markers", app::State::scene_markers),
     ("icons-zoomed", app::State::scene_icons_zoomed),
 ];
 

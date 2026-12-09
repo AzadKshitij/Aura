@@ -107,6 +107,14 @@ pub const GAIN_MAX_DB: f32 = 12.0;
 pub const GAIN_STEP_DB: f32 = 0.5;
 /// Normalize's default peak target, -1.0 dBFS (EDT-14).
 const NORMALIZE_TARGET_DB: f32 = -1.0;
+/// Normalize's quietest peak target, in dBFS (EDT-14).
+pub const NORMALIZE_MIN_DB: f32 = -24.0;
+/// Normalize's loudest peak target, in dBFS: full scale (EDT-14).
+pub const NORMALIZE_MAX_DB: f32 = 0.0;
+/// Normalize's slider step, in dB (EDT-14).
+pub const NORMALIZE_STEP_DB: f32 = 0.5;
+/// The width of the Markers panel docked beside the lane (EDT-31).
+pub const MARKER_PANEL_WIDTH: f32 = 280.0;
 /// The docked Fine-tune sheet's width (CLN-21, D-28).
 pub const CLEANUP_FINE_WIDTH: f32 = 360.0;
 /// The sampled preview's length, in seconds (CLN-08). A selection shorter than this is used whole.
@@ -299,6 +307,19 @@ pub struct State {
     fade_menu: bool,
     /// Whether the transport's speed dropdown (the narrow form of the speed ladder) is open.
     speed_menu: bool,
+    /// Whether the Normalize popover (peak level slider and Apply) is open (EDT-14).
+    normalize_menu: bool,
+    /// The peak level Normalize aims for, in dBFS; view state, never saved (EDT-14).
+    normalize_db: f32,
+    /// Whether the Markers panel is docked beside the lane (EDT-31).
+    marker_panel: bool,
+    /// The frames of the markers selected in the panel, ascending. Frames, not indices: an
+    /// index moves when a marker is added or removed, a frame names the same marker.
+    marker_selected: Vec<usize>,
+    /// The marker a Shift-click range grows from, by frame.
+    marker_anchor: Option<usize>,
+    /// The panel's rename field; it edits the one selected marker.
+    marker_panel_edit: TextEdit,
     /// Whether the Silence button's popover is open (Silence selection + Truncate silence).
     silence_menu: bool,
     /// Whether the Truncate silence controls inside the Silence popover are expanded.
@@ -1538,6 +1559,12 @@ impl State {
             edge_drag_fixed: None,
             fade_menu: false,
             speed_menu: false,
+            normalize_menu: false,
+            normalize_db: NORMALIZE_TARGET_DB,
+            marker_panel: false,
+            marker_selected: Vec::new(),
+            marker_anchor: None,
+            marker_panel_edit: TextEdit::new(String::new()),
             silence_menu: false,
             truncate_expanded: false,
             silence_settings: SilenceSettings::default(),
@@ -2370,10 +2397,10 @@ impl State {
             EditAction::Normalize => (
                 Edit::Normalize {
                     range,
-                    target: db_to_linear(NORMALIZE_TARGET_DB),
+                    target: db_to_linear(self.normalize_db),
                 },
                 KEEP_VIEW,
-                "Normalized to -1.0 dBFS".to_owned(),
+                format!("Normalized to {:.1} dBFS", self.normalize_db),
             ),
             EditAction::Delete => (
                 Edit::Delete { range },
@@ -4019,6 +4046,27 @@ impl State {
     }
 
     /// Close the `Silence` popover and clear its dashed waveform preview.
+    /// Open or close the Normalize popover (the `Normalize` button and `N`). It needs a take.
+    pub fn toggle_normalize_menu(&mut self) {
+        if !self.action_enabled(EditAction::Normalize) {
+            return;
+        }
+        self.normalize_menu = !self.normalize_menu;
+        if self.normalize_menu {
+            self.fade_menu = false;
+            self.speed_menu = false;
+            self.menu_open = false;
+            self.editing_marker = None;
+            self.close_silence_menu();
+        }
+    }
+
+    /// Set Normalize's peak target from the slider, snapped to its step and kept in range.
+    pub fn set_normalize_db(&mut self, db: f32) {
+        let snapped = (db / NORMALIZE_STEP_DB).round() * NORMALIZE_STEP_DB;
+        self.normalize_db = snapped.clamp(NORMALIZE_MIN_DB, NORMALIZE_MAX_DB);
+    }
+
     pub fn close_silence_menu(&mut self) {
         self.silence_menu = false;
         self.truncate_expanded = false;
@@ -4187,6 +4235,126 @@ impl State {
         }
     }
 
+    /// Show or hide the Markers panel (EDT-31). Hiding it drops the panel's selection.
+    pub fn toggle_marker_panel(&mut self) {
+        self.marker_panel = !self.marker_panel;
+        if !self.marker_panel {
+            self.marker_selected.clear();
+            self.marker_anchor = None;
+            self.marker_panel_edit.focused = false;
+        }
+    }
+
+    /// Whether the Markers panel is showing.
+    pub fn marker_panel_open(&self) -> bool {
+        self.marker_panel
+    }
+
+    /// Indices, in the current sorted list, of the markers selected in the panel. A selected
+    /// frame whose marker is gone (undo, a ripple delete) is skipped.
+    pub fn selected_marker_indices(&self) -> Vec<usize> {
+        self.markers()
+            .iter()
+            .enumerate()
+            .filter(|(_, marker)| self.marker_selected.binary_search(&marker.frame).is_ok())
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Select marker `index` the way a list does: a plain click selects it alone and moves the
+    /// playhead there; Ctrl/Cmd toggles it; Shift selects from the last-clicked marker to it.
+    pub fn select_marker(&mut self, index: usize, extend: bool, toggle: bool) {
+        let frames: Vec<usize> = self.markers().iter().map(|marker| marker.frame).collect();
+        let Some(&frame) = frames.get(index) else {
+            return;
+        };
+        let anchor = self
+            .marker_anchor
+            .and_then(|anchor| frames.iter().position(|found| *found == anchor));
+        if extend && let Some(anchor) = anchor {
+            let (low, high) = (anchor.min(index), anchor.max(index));
+            self.marker_selected = frames[low..=high].to_vec();
+        } else if toggle {
+            match self.marker_selected.binary_search(&frame) {
+                Ok(at) => {
+                    self.marker_selected.remove(at);
+                }
+                Err(at) => self.marker_selected.insert(at, frame),
+            }
+            self.marker_anchor = Some(frame);
+        } else {
+            self.marker_selected = vec![frame];
+            self.marker_anchor = Some(frame);
+            self.seek_frames(frame);
+        }
+        self.sync_marker_rename();
+    }
+
+    /// Select every marker, or none when all are already selected.
+    pub fn toggle_select_all_markers(&mut self) {
+        let frames: Vec<usize> = self.markers().iter().map(|marker| marker.frame).collect();
+        if !frames.is_empty() && self.selected_marker_indices().len() == frames.len() {
+            self.marker_selected.clear();
+            self.marker_anchor = None;
+        } else {
+            self.marker_anchor = frames.first().copied();
+            self.marker_selected = frames;
+        }
+        self.sync_marker_rename();
+    }
+
+    /// Delete every selected marker as one undo step. Returns how many were removed.
+    pub fn delete_selected_markers(&mut self) -> usize {
+        let indices = self.selected_marker_indices();
+        self.marker_selected.clear();
+        self.marker_anchor = None;
+        self.editing_marker = None;
+        let removed = match &mut self.loaded {
+            Ok(loaded) => loaded.project.remove_markers(&indices),
+            Err(_) => 0,
+        };
+        if removed > 0 {
+            self.edit_version = self.edit_version.wrapping_add(1);
+        }
+        self.sync_marker_rename();
+        removed
+    }
+
+    /// Rename the one selected marker to the panel field's text. Returns whether the label
+    /// changed.
+    pub fn rename_selected_marker(&mut self) -> bool {
+        let indices = self.selected_marker_indices();
+        let [index] = indices[..] else {
+            return false;
+        };
+        let next = self.marker_panel_edit.text.clone();
+        let changed = match &mut self.loaded {
+            Ok(loaded) => loaded.project.rename_marker(index, next),
+            Err(_) => false,
+        };
+        if changed {
+            self.edit_version = self.edit_version.wrapping_add(1);
+        }
+        // Show the label as stored: a blank name becomes `Marker N`, a long one is cut.
+        self.sync_marker_rename();
+        changed
+    }
+
+    /// Drop selected frames whose marker is gone and point the rename field at the one selected
+    /// marker, or empty it when none or several are selected.
+    fn sync_marker_rename(&mut self) {
+        let frames: Vec<usize> = self.markers().iter().map(|marker| marker.frame).collect();
+        self.marker_selected
+            .retain(|frame| frames.binary_search(frame).is_ok());
+        let label = match self.selected_marker_indices()[..] {
+            [index] => self.markers().get(index).map(|marker| marker.label.clone()),
+            _ => None,
+        };
+        let mut edit = TextEdit::new(label.unwrap_or_default());
+        edit.set_selection(0, edit.text.len());
+        self.marker_panel_edit = edit;
+    }
+
     /// Jump playhead to the next (`forward == true`, `]`) or previous (`[`) marker.
     pub fn jump_marker(&mut self, forward: bool) -> bool {
         let pos = self.position_frames();
@@ -4238,6 +4406,7 @@ impl State {
     /// Settle view state after undo/redo. Selection and playhead survive, clamped to the take
     /// once its re-render lands (MOD-05: they are not part of the history, D-18).
     fn after_history_change(&mut self) {
+        self.sync_marker_rename();
         self.schedule_refresh(AfterEdit::History);
     }
 
@@ -4330,6 +4499,34 @@ impl State {
         self.set_scene_selection();
         self.fade_menu = true;
         self.menu_open = false;
+    }
+
+    /// A `--scene normalize` hook: the Normalize popover over a selection, set to -6 dBFS.
+    pub fn scene_normalize(&mut self) {
+        self.set_scene_selection();
+        self.normalize_db = -6.0;
+        self.normalize_menu = true;
+    }
+
+    /// A `--scene markers` hook: the Markers panel with a few markers, two of them selected.
+    pub fn scene_markers(&mut self) {
+        self.set_scene_selection();
+        let rate = self.sample_rate.max(1) as usize;
+        if let Ok(loaded) = &mut self.loaded {
+            for (secs, label) in [
+                (1usize, "Intro"),
+                (3, ""),
+                (5, "Retake here"),
+                (8, ""),
+                (11, "Outro"),
+            ] {
+                loaded.project.add_marker(secs * rate, label);
+            }
+        }
+        self.marker_panel = true;
+        let frames: Vec<usize> = self.markers().iter().map(|marker| marker.frame).collect();
+        self.marker_selected = vec![frames[1], frames[2]];
+        self.marker_anchor = Some(frames[1]);
     }
 
     /// A `--scene speed` hook: the transport's speed dropdown, open (narrow windows only).
@@ -4925,7 +5122,7 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Text(typed) if typed.eq_ignore_ascii_case("n") && no_command => {
             if !tx.key_repeat() {
-                run_action(state, EditAction::Normalize, tx);
+                state.toggle_normalize_menu();
             }
             true
         }
@@ -5039,7 +5236,9 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Escape if bare => {
             if !tx.key_repeat() {
-                if state.speed_menu {
+                if state.normalize_menu {
+                    state.normalize_menu = false;
+                } else if state.speed_menu {
                     state.speed_menu = false;
                 } else if state.fade_menu {
                     state.fade_menu = false;
@@ -5086,7 +5285,10 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
         &theme,
         cx.is_maximized(),
         leading,
-        vec![overflow_button::<S>(&theme)],
+        vec![
+            markers_toggle::<S>(&theme, state),
+            overflow_button::<S>(&theme),
+        ],
         true,
     );
 
@@ -5105,6 +5307,11 @@ pub fn view<S: Host>(shell: &S, dark: Option<bool>, cx: &mut Cx<S>) -> El {
         root = root
             .child(fade_scrim::<S>(&theme))
             .child(fade_popover::<S>(state, &theme));
+    }
+    if state.normalize_menu {
+        root = root
+            .child(normalize_scrim::<S>(&theme))
+            .child(normalize_popover::<S>(state, &theme));
     }
     if state.speed_menu && compact_chrome(cx.window_size().0) {
         root = root
@@ -5421,7 +5628,8 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
             let x = view
                 .time_to_x(secs, width)
                 .clamp(0.0, (width - 1.0).max(0.0));
-            let active = state.editing_marker == Some(index);
+            let active = state.editing_marker == Some(index)
+                || state.marker_selected.contains(&marker.frame);
             lane = lane.child(
                 el().key(format!("marker-line-{}", marker.frame))
                     .w(1.0)
@@ -5641,9 +5849,18 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
     }
     let timeline = timeline.child(ruler_row).child(lane);
     if !state.cleanup_open {
-        return body
-            .child(timeline)
-            .child(transport_bar::<S>(state, t, cx.window_size().0));
+        let transport = transport_bar::<S>(state, t, cx.window_size().0);
+        if !state.marker_panel {
+            return body.child(timeline).child(transport);
+        }
+        // The Markers panel sits beside the lane, never over it (EDT-31).
+        let stage = row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(timeline.min_w(0.0))
+            .child(marker_panel::<S>(state, t));
+        return body.child(stage).child(transport);
     }
 
     // The Cleanup dock (D-28): the timeline keeps the remaining height and stays live; the
@@ -5656,6 +5873,9 @@ fn ready_body<S: Host>(state: &State, t: &Theme, cx: &mut Cx<S>) -> El {
         .grow(1.0)
         .min_h(0.0)
         .child(timeline.min_w(0.0));
+    if state.marker_panel {
+        stage = stage.child(marker_panel::<S>(state, t));
+    }
     if state.cleanup_fine_open {
         stage = stage.child(cleanup_fine_sheet::<S>(state, t));
     }
@@ -5773,7 +5993,8 @@ fn ruler_with_markers<S: Host>(state: &State, t: &Theme, ruler: El, view: View, 
         let x = view
             .time_to_x(secs, width)
             .clamp(0.0, (width - 14.0).max(0.0));
-        let active = state.editing_marker == Some(index);
+        let active =
+            state.editing_marker == Some(index) || state.marker_selected.contains(&marker.frame);
         let pin_color = if active { t.signal } else { t.warning };
         let flag = Shape::new()
             .rect([0.0, 2.0, 1.5, 16.0], pin_color)
@@ -5834,6 +6055,256 @@ fn cleanup_action<S: Host>(state: &State, t: &Theme, compact: bool) -> El {
         });
     }
     button
+}
+
+/// The Markers panel's toggle in the title bar, beside `···`: a flag, tinted while the panel is
+/// open, with the marker count in its tooltip (EDT-31).
+fn markers_toggle<S: Host>(t: &Theme, state: &State) -> El {
+    let count = state.markers().len();
+    let open = state.marker_panel_open();
+    let mut button = button_icon(
+        t,
+        Glyph::Marker,
+        if open { "Hide markers" } else { "Show markers" },
+        None,
+        !state.has_take(),
+    )
+    .key("edit-markers")
+    .help(format!("Markers ({count})"));
+    if open {
+        button = button.fill(t.selection_tint).border(1.0, t.signal);
+    }
+    button.on_press(|s: &mut S| {
+        if let Some(state) = s.edit_state_mut() {
+            state.toggle_marker_panel();
+        }
+    })
+}
+
+/// The Markers panel (EDT-31): every marker in time order, selectable one by one, by range
+/// (Shift) or by toggle (Ctrl/Cmd), with delete for the whole selection and rename for the one
+/// selected marker. A plain click also moves the playhead to the marker.
+fn marker_panel<S: Host>(state: &State, t: &Theme) -> El {
+    let selected = state.selected_marker_indices();
+    let markers = state.markers();
+    let total = markers.len();
+    let rate = f64::from(state.sample_rate.max(1));
+
+    let header = row()
+        .w_full()
+        .h(32.0)
+        .items_center()
+        .gap(space::SM)
+        .child(
+            text("Markers")
+                .nowrap()
+                .font(t.ui(16.0, 600.0))
+                .color(t.text),
+        )
+        .child(
+            text(total.to_string())
+                .key("marker-count")
+                .nowrap()
+                .font(t.mono(12.0, 500.0))
+                .color(t.text_muted),
+        )
+        .child(el().grow(1.0))
+        .child(
+            button_icon(t, Glyph::Close, "Hide markers", None, false)
+                .key("marker-panel-close")
+                .on_press(|s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.toggle_marker_panel();
+                    }
+                }),
+        );
+
+    let all_selected = total > 0 && selected.len() == total;
+    let actions = row()
+        .w_full()
+        .items_center()
+        .gap(space::SM)
+        .child(
+            button_quiet(
+                t,
+                if all_selected {
+                    "Select none"
+                } else {
+                    "Select all"
+                },
+                total == 0,
+            )
+            .key("marker-select-all")
+            .on_press(|s: &mut S| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.toggle_select_all_markers();
+                }
+            }),
+        )
+        .child(el().grow(1.0))
+        .child(
+            toolbar_button(
+                t,
+                false,
+                Glyph::Delete,
+                &if selected.len() > 1 {
+                    format!("Delete {}", selected.len())
+                } else {
+                    "Delete".to_owned()
+                },
+                selected.is_empty(),
+            )
+            .key("marker-delete-selected")
+            .help("Delete the selected markers")
+            .on_press(|s: &mut S| {
+                if let Some(state) = s.edit_state_mut() {
+                    state.delete_selected_markers();
+                }
+            }),
+        );
+
+    let mut list = col().w_full().gap(2.0);
+    if markers.is_empty() {
+        list = list.child(
+            text("No markers yet. Press B to drop one at the playhead.")
+                .font(t.ui(13.0, 400.0))
+                .color(t.text_muted),
+        );
+    }
+    for (index, marker) in markers.iter().enumerate() {
+        let on = selected.contains(&index);
+        let time = format_timecode(marker.frame as f64 / rate);
+        let mark = if on {
+            el().size(16.0, 16.0)
+                .radius(4.0)
+                .fill(t.text)
+                .center()
+                .child(icon(Glyph::Check, t.canvas))
+        } else {
+            el().size(16.0, 16.0).radius(4.0).border(1.0, t.text_muted)
+        };
+        list = list.child(
+            row()
+                .key(format!("marker-row-{}", marker.frame))
+                .h(36.0)
+                .w_full()
+                .px(space::SM)
+                .gap(space::SM)
+                .items_center()
+                .radius(radius::SM)
+                .fill(if on {
+                    t.selection_tint
+                } else {
+                    t.surface.alpha(0.0)
+                })
+                .role("button")
+                .label(format!("{} at {time}", marker.label))
+                .hover_fill(if on {
+                    t.selection_tint
+                } else {
+                    t.surface_subtle
+                })
+                .press_fill(t.neutral_90)
+                .hover_motion(MOTION, MOTION)
+                .press_motion(MOTION, MOTION)
+                .focusable(true)
+                .focus_ring(2.0, 2.0, t.text)
+                .child(mark)
+                .child(
+                    text(time)
+                        .nowrap()
+                        .font(t.mono(12.0, 500.0))
+                        .color(t.text_muted),
+                )
+                .child(
+                    row().grow(1.0).min_w(0.0).child(
+                        text(marker.label.clone())
+                            .nowrap()
+                            .truncate()
+                            .font(t.ui(14.0, 500.0))
+                            .color(t.text),
+                    ),
+                )
+                .on_press_tx(move |s: &mut S, tx| {
+                    let mods = tx.mods();
+                    if let Some(state) = s.edit_state_mut() {
+                        state.select_marker(index, mods.shift, mods.ctrl || mods.cmd);
+                    }
+                }),
+        );
+    }
+
+    let rename = if selected.len() == 1 {
+        let field = input_field::<S>(
+            t,
+            &state.marker_panel_edit,
+            "Rename marker",
+            "Marker name",
+            None,
+            false,
+            |s: &mut S| {
+                let state = s
+                    .edit_state_mut()
+                    .expect("the Markers panel owns its rename field");
+                &mut state.marker_panel_edit
+            },
+        )
+        .key("marker-rename-input")
+        .w_full()
+        .on_input_key(|s: &mut S, event: &KeyEvent, _| {
+            if matches!(event.key, Key::Enter) {
+                if let Some(state) = s.edit_state_mut() {
+                    state.rename_selected_marker();
+                }
+                true
+            } else {
+                false
+            }
+        });
+        col().w_full().gap(space::SM).child(field).child(
+            row().w_full().justify_end().child(
+                button_secondary(t, "Rename", false)
+                    .key("marker-rename")
+                    .on_press(|s: &mut S| {
+                        if let Some(state) = s.edit_state_mut() {
+                            state.rename_selected_marker();
+                        }
+                    }),
+            ),
+        )
+    } else {
+        col().w_full().child(
+            text(if selected.is_empty() {
+                "Select a marker to rename it."
+            } else {
+                "Select one marker to rename it."
+            })
+            .font(t.ui(13.0, 400.0))
+            .color(t.text_muted),
+        )
+    };
+
+    col()
+        .key("marker-panel")
+        .w(MARKER_PANEL_WIDTH)
+        .h_full()
+        .padding(space::MD)
+        .gap(space::SM)
+        .fill(t.surface)
+        .border_sides([0.0, 0.0, 0.0, 1.0], t.hairline)
+        .role("region")
+        .label("Markers")
+        .child(header)
+        .child(actions)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(list),
+        )
+        .child(rename)
 }
 
 /// The overflow control in the title bar: `···`, before the caption buttons.
@@ -6037,14 +6508,7 @@ fn toolbar<S: Host>(state: &State, t: &Theme, width: f32) -> El {
                 "toolbar-trim",
             )),
             ToolbarItem::Fade => bar.child(fade_button::<S>(state, t, compact)),
-            ToolbarItem::Normalize => bar.child(toolbar_action::<S>(
-                t,
-                state,
-                compact,
-                EditAction::Normalize,
-                Glyph::Normalize,
-                "toolbar-normalize",
-            )),
+            ToolbarItem::Normalize => bar.child(normalize_button::<S>(state, t, compact)),
             ToolbarItem::Delete => bar.child(toolbar_action::<S>(
                 t,
                 state,
@@ -6108,6 +6572,147 @@ fn toolbar_action<S: Host>(
         button = button.help("Select a range first");
     }
     button
+}
+
+/// The `Normalize` button: opens a popover with the peak level slider and `Apply` (EDT-14).
+fn normalize_button<S: Host>(state: &State, t: &Theme, compact: bool) -> El {
+    let action = EditAction::Normalize;
+    let enabled = state.action_enabled(action);
+    let mut button = toolbar_button(t, compact, Glyph::Normalize, action.label(), !enabled)
+        .key("toolbar-normalize")
+        .help("Set a peak level and normalize")
+        .help_keys([action.shortcut()]);
+    if enabled {
+        button = button.on_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.toggle_normalize_menu();
+            }
+        });
+    }
+    button
+}
+
+/// The Normalize popover, under its button: the target peak level on a slider, where it applies,
+/// and `Apply`. Nothing changes until `Apply` (EDT-14).
+fn normalize_popover<S: Host>(state: &State, t: &Theme) -> El {
+    const TRACK: f32 = 248.0;
+    let db = state.normalize_db;
+    let scope = if state
+        .selection
+        .is_some_and(|selection| !selection.is_empty())
+    {
+        "Applies to the selection"
+    } else {
+        "Applies to the whole take"
+    };
+    let display = format!("{db:.1} dBFS");
+    let slider = slider_track::<S>(
+        t,
+        db,
+        SliderSpec {
+            min: NORMALIZE_MIN_DB,
+            max: NORMALIZE_MAX_DB,
+            step: NORMALIZE_STEP_DB,
+            display: &display,
+            label: "Normalize peak level",
+            disabled: false,
+        },
+        TRACK,
+        |s: &mut S, value| {
+            if let Some(state) = s.edit_state_mut() {
+                state.set_normalize_db(value);
+            }
+        },
+    )
+    .key("normalize-slider");
+    let body = col()
+        .w_full()
+        .padding(space::SM)
+        .gap(space::SM)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("Peak level")
+                        .nowrap()
+                        .font(t.ui(14.0, 600.0))
+                        .color(t.text),
+                )
+                .child(
+                    text(display.clone())
+                        .key("normalize-readout")
+                        .nowrap()
+                        .font(t.mono(14.0, 500.0))
+                        .color(t.text),
+                ),
+        )
+        .child(slider)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(
+                    text(format!("{NORMALIZE_MIN_DB:.0}"))
+                        .nowrap()
+                        .font(t.mono(11.0, 500.0))
+                        .color(t.text_muted),
+                )
+                .child(
+                    text(format!("{NORMALIZE_MAX_DB:.0} dBFS"))
+                        .nowrap()
+                        .font(t.mono(11.0, 500.0))
+                        .color(t.text_muted),
+                ),
+        )
+        .child(
+            text(scope)
+                .nowrap()
+                .font(t.ui(12.0, 400.0))
+                .color(t.text_muted),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    button_quiet(t, "Cancel", false)
+                        .key("normalize-cancel")
+                        .on_press(|s: &mut S| {
+                            if let Some(state) = s.edit_state_mut() {
+                                state.normalize_menu = false;
+                            }
+                        }),
+                )
+                .child(
+                    button_primary(t, "Apply", false)
+                        .key("normalize-apply")
+                        .on_press_tx(|s: &mut S, tx| {
+                            if let Some(state) = s.edit_state_mut() {
+                                state.normalize_menu = false;
+                                run_action(state, EditAction::Normalize, tx);
+                            }
+                        }),
+                ),
+        );
+    popover(t, body)
+        .w(280.0)
+        .anchored("toolbar-normalize", Side::Bottom, Align::Start, 6.0)
+}
+
+/// A transparent cover that closes the Normalize popover on a click anywhere else.
+fn normalize_scrim<S: Host>(t: &Theme) -> El {
+    el().absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(t.canvas.alpha(0.0))
+        .on_background_press(|s: &mut S| {
+            if let Some(state) = s.edit_state_mut() {
+                state.normalize_menu = false;
+            }
+        })
 }
 
 /// The `Fade` button: a half-filled level box, opening the two fade actions.
@@ -16857,6 +17462,94 @@ mod tests {
         assert!(state.delete_editing_marker());
         assert_eq!(state.markers().len(), 1);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_markers_panel_selects_many_deletes_them_in_one_step_and_renames_one() {
+        let (mut state, path) = edit_state(vec![0.1; 40_000], 8_000, "marker-panel");
+        for frame in [8_000, 16_000, 24_000, 32_000] {
+            state.seek_frames(frame);
+            state.drop_marker().expect("a marker drops");
+        }
+        state.toggle_marker_panel();
+        assert!(state.marker_panel_open());
+
+        // A plain click selects one and moves the playhead; Ctrl adds; Shift takes the range.
+        state.select_marker(0, false, false);
+        assert_eq!(state.position_frames(), 8_000);
+        state.select_marker(2, false, true);
+        assert_eq!(state.selected_marker_indices(), [0, 2]);
+        state.select_marker(3, true, false);
+        assert_eq!(
+            state.selected_marker_indices(),
+            [2, 3],
+            "Shift extends from the last-clicked marker"
+        );
+        state.select_marker(0, false, false);
+        state.select_marker(3, true, false);
+        assert_eq!(
+            state.selected_marker_indices(),
+            [0, 1, 2, 3],
+            "range from the anchor"
+        );
+        state.toggle_select_all_markers();
+        assert!(
+            state.selected_marker_indices().is_empty(),
+            "all selected -> none"
+        );
+        state.toggle_select_all_markers();
+        assert_eq!(state.selected_marker_indices().len(), 4);
+
+        // Several selected: no rename. One selected: rename changes just that label.
+        state.select_marker(1, false, false);
+        state.marker_panel_edit = TextEdit::new("Retake here");
+        assert!(state.rename_selected_marker());
+        assert_eq!(state.markers()[1].label, "Retake here");
+        assert_eq!(
+            state.selected_marker_indices(),
+            [1],
+            "still selected after rename"
+        );
+
+        // Delete the selection as one undo step.
+        state.select_marker(0, false, false);
+        state.select_marker(2, false, true);
+        assert_eq!(state.delete_selected_markers(), 2);
+        assert_eq!(state.markers().len(), 2);
+        assert!(state.selected_marker_indices().is_empty());
+        assert!(state.undo_step());
+        assert_eq!(state.markers().len(), 4, "one undo restores both");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn normalize_applies_the_level_the_slider_chose() {
+        let (mut state, path) = edit_state(vec![0.25; 8_000], 8_000, "normalize-level");
+        assert_eq!(
+            state.normalize_db, NORMALIZE_TARGET_DB,
+            "default is -1 dBFS"
+        );
+        state.toggle_normalize_menu();
+        assert!(state.normalize_menu, "the button opens the popover");
+        state.set_normalize_db(-6.3);
+        assert_eq!(state.normalize_db, -6.5, "snaps to the 0.5 dB step");
+        state.set_normalize_db(5.0);
+        assert_eq!(state.normalize_db, NORMALIZE_MAX_DB);
+        state.set_normalize_db(-6.0);
+        let message = state
+            .apply_action(EditAction::Normalize)
+            .expect("normalize runs");
+        assert_eq!(message, "Normalized to -6.0 dBFS");
+        let samples = rendered_samples(&state);
+        let peak = samples
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!(
+            (peak - db_to_linear(-6.0)).abs() < 0.01,
+            "peak {peak} should sit at -6 dBFS"
+        );
         let _ = std::fs::remove_file(&path);
     }
 

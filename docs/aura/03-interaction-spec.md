@@ -63,7 +63,7 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 
 - **EDT-12 Trim.** Requires a selection. Removes outside the selection, moves the playhead to 0, clears the selection, refits the waveform. Toast: â€œTrimmed 16.2 s Â· Undoâ€. Shortcut `T`.
 - **EDT-13 Fade.** Requires a selection. Popover: In / Out / Both, Duration (default = selection; Both = half at each end), Curve (Equal power default, Linear), `Apply`. Disabled with â€œSelect a range firstâ€. Shortcut `F`.
-- **EDT-14 Normalize.** Popover: Target (Peak âˆ’1.0 dBFS default, Loudness âˆ’16 LUFS), Apply to (Whole take default, Selection), readout â€œPeak âˆ’3.2 â†’ âˆ’1.0 dB (+2.2)â€. Shortcut `N`.
+- **EDT-14 Normalize.** `Normalize` (or `N`) opens a popover under the button: a Peak level slider from −24 to 0 dBFS in 0.5 dB steps (−1.0 dBFS by default), where it applies (the selection, else the whole take) and `Apply`. Nothing changes until `Apply`; it is one undo step and the toast names the level. The Loudness (LUFS) target belongs to Export and Cleanup. (D-35)
 - **EDT-15 Cleanup.** `Clean up audio` in the toolbar opens the Cleanup sheet, before and after the
   first apply, so the applied settings stay reachable. Shortcut `C`.
 - **EDT-16 Track name.** Double-click the name to edit inline. `Enter` commits, `Esc` reverts, 60 characters.
@@ -80,6 +80,7 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 - **EDT-27 Clipboard.** Cut, copy and paste use an in-app clipboard at the playhead. Paste ripples.
 - **EDT-28 Undo.** `Ctrl+Z` and `Ctrl+Shift+Z`, 100 steps. Selection, zoom and playhead are not undoable.
 - **EDT-29 Follow.** Auto-scroll keeps the playhead at 70%. If the user scrolls during playback, follow pauses and a `Follow playhead` pill appears; click resumes.
+- **EDT-31 Markers panel.** A flag button in the title bar, beside `···`, shows or hides a panel docked on the right of the lane (it never covers the lane). It lists every marker in time order with its time and name. A click selects one marker and moves the playhead to it; `Ctrl` + click toggles; `Shift` + click selects the range from the last click; `Select all` / `Select none` and `Delete n` act on the whole selection (one undo step). With exactly one selected, a field renames it (`Enter` or `Rename`). Selected markers show in the signal colour on the ruler and lane. The ruler pin's own popover still works. (D-35)
 - **EDT-30 Clipping.** Samples at 0 dBFS get a 2 px signal tick at the top edge. Click jumps to the first clipped sample. The status bar reads â€œClipped Â· 1,204 samplesâ€. The right dB scale opens Linear / dB / Show RMS / Show clipping.
 
 ## Clean
