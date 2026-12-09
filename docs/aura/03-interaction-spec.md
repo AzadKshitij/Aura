@@ -75,7 +75,7 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 - **EDT-22 Stop.** Stop returns to where playback started; a second Stop goes to 0. During recording it ends the take.
 - **EDT-23 Record from Edit.** Confirm: â€œStart a new recording? This take stays saved.â€ Then go to Record. Disabled while exporting.
 - **EDT-24 Timecode.** Click toggles elapsed and remaining. It always follows the playhead and never opens an editor.
-- **EDT-25 Zoom controls.** The transport bar, beside the speed control, carries zoom out, the zoom level as a number (`100%`), zoom in, Fit and Zoom to selection, all as icons. Out and in step through 25, 50, 100, 200, 400, 800. `0` fits; `Shift+Z` zooms to selection. The `···` menu does not repeat them. (D-33)
+- **EDT-25 Zoom controls.** The top toolbar, on the right just before `Clean up audio`, carries zoom out, the zoom level as a number (`100%`), zoom in, Fit and Zoom to selection, all as icons. Out and in step through 25, 50, 100, 200, 400, 800. `0` fits; `Shift+Z` zooms to selection. The `···` menu does not repeat them. (D-33)
 - **EDT-26 Delete and silence.** `Delete` ripple-deletes the selection (removes time). `Backspace` silences it (keeps time). Both require a selection and show an undo toast.
 - **EDT-27 Clipboard.** Cut, copy and paste use an in-app clipboard at the playhead. Paste ripples.
 - **EDT-28 Undo.** `Ctrl+Z` and `Ctrl+Shift+Z`, 100 steps. Selection, zoom and playhead are not undoable.

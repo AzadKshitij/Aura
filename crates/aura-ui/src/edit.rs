@@ -6405,7 +6405,7 @@ pub fn take_title(file_name: &str) -> String {
 
 /// The toolbar's items, in order, at any width: the five edit verbs, the hairline before the
 /// readout, the selection readout while one exists, the flexible spacer, and the two take-level
-/// actions (cleanup and export) on the right.
+/// actions (cleanup and export) on the right, with the zoom controls just before them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolbarItem {
     Trim,
@@ -6417,6 +6417,7 @@ pub enum ToolbarItem {
     Divider,
     Readout,
     Spacer,
+    Zoom,
     Cleanup,
     Primary,
 }
@@ -6435,6 +6436,7 @@ pub fn toolbar_items(state: &State) -> Vec<ToolbarItem> {
         items.push(ToolbarItem::Readout);
     }
     items.push(ToolbarItem::Spacer);
+    items.push(ToolbarItem::Zoom);
     items.push(ToolbarItem::Cleanup);
     items.push(ToolbarItem::Primary);
     items
@@ -6452,7 +6454,7 @@ pub enum ReadoutForm {
 
 /// At or below this window width the selection readout uses [`ReadoutForm::Compact`]. Buttons
 /// never shrink or drop; only the readout changes form.
-pub(crate) const COMPACT_READOUT_AT: f32 = 1_180.0;
+pub(crate) const COMPACT_READOUT_AT: f32 = 1_400.0;
 /// The readout's widest allowed box, in both forms; it truncates before it can push a button.
 const READOUT_MAX_WIDTH: f32 = 360.0;
 
@@ -6460,7 +6462,7 @@ const READOUT_MAX_WIDTH: f32 = 360.0;
 /// `Clean up audio` lose their labels, the transport's `Loop` becomes a glyph and the speed ladder
 /// becomes a dropdown. `Export audio →` always keeps its label. Above it every control is
 /// labelled, as in the reference.
-pub(crate) const COMPACT_CHROME_AT: f32 = 1_300.0;
+pub(crate) const COMPACT_CHROME_AT: f32 = 1_340.0;
 
 /// Whether a window `width` gets the icon-only chrome. Pure, so the boundary is testable.
 pub fn compact_chrome(width: f32) -> bool {
@@ -6574,6 +6576,7 @@ fn toolbar<S: Host>(state: &State, t: &Theme, width: f32) -> El {
                 )
             }
             ToolbarItem::Spacer => bar.child(el().grow(1.0)),
+            ToolbarItem::Zoom => bar.child(zoom_controls::<S>(state, t)),
             ToolbarItem::Cleanup => bar.child(cleanup_action::<S>(state, t, compact)),
             ToolbarItem::Primary => bar.child(primary_action::<S>(state, t)),
         };
@@ -10508,7 +10511,7 @@ pub(crate) fn ruler_ticks_el(t: &Theme, view: View, width: f32) -> El {
 }
 
 /// The bottom transport bar: play/pause, the mono timecode, optional marker jump controls, and
-/// clip gain (EDT-19). The zoom controls (EDT-25) sit beside the speed control. On a narrow
+/// clip gain (EDT-19). The zoom controls (EDT-25) live in the top toolbar. On a narrow
 /// window (`compact_chrome`) `Loop` is a glyph and the speed ladder is a dropdown.
 fn transport_bar<S: Host>(state: &State, t: &Theme, width: f32) -> El {
     let compact = compact_chrome(width);
@@ -10535,9 +10538,7 @@ fn transport_bar<S: Host>(state: &State, t: &Theme, width: f32) -> El {
             speed_dropdown::<S>(state, t)
         } else {
             speed_control::<S>(state, t)
-        })
-        .child(el().w(1.0).h(20.0).fill(t.hairline))
-        .child(zoom_controls::<S>(state, t));
+        });
     if !state.markers().is_empty() {
         bar = bar.child(marker_jump_controls::<S>(state, t));
     }
@@ -10736,7 +10737,7 @@ fn speed_scrim<S: Host>(t: &Theme) -> El {
         })
 }
 
-/// The zoom controls in the transport bar (EDT-25): out, the zoom level as a number, in, Fit and
+/// The zoom controls in the top toolbar (EDT-25): out, the zoom level as a number, in, Fit and
 /// Zoom to selection, all as icons. They call the same methods as `-`, `+`, `0` and `Shift+Z`.
 fn zoom_controls<S: Host>(state: &State, t: &Theme) -> El {
     let has_take = state.has_take();
@@ -10749,14 +10750,14 @@ fn zoom_controls<S: Host>(state: &State, t: &Theme) -> El {
             .size(30.0, 30.0)
     };
     row()
-        .key("transport-zoom")
+        .key("toolbar-zoom")
         .gap(space::XS)
         .items_center()
         .child(
             zoom_button(
                 Glyph::ZoomOut,
                 "Zoom out",
-                "transport-zoom-out",
+                "toolbar-zoom-out",
                 "-",
                 has_take && state.zoom_percent > MIN_ZOOM + 1e-9,
             )
@@ -10768,7 +10769,7 @@ fn zoom_controls<S: Host>(state: &State, t: &Theme) -> El {
         )
         .child(
             text(format!("{:.0}%", state.zoom_percent))
-                .key("transport-zoom-level")
+                .key("toolbar-zoom-level")
                 .nowrap()
                 .w(48.0)
                 .align(Align::Center)
@@ -10781,7 +10782,7 @@ fn zoom_controls<S: Host>(state: &State, t: &Theme) -> El {
             zoom_button(
                 Glyph::ZoomIn,
                 "Zoom in",
-                "transport-zoom-in",
+                "toolbar-zoom-in",
                 "+",
                 has_take && state.zoom_percent < MAX_ZOOM - 1e-9,
             )
@@ -10792,7 +10793,7 @@ fn zoom_controls<S: Host>(state: &State, t: &Theme) -> El {
             }),
         )
         .child(
-            zoom_button(Glyph::Fit, "Fit", "transport-zoom-fit", "0", has_take).on_press(
+            zoom_button(Glyph::Fit, "Fit", "toolbar-zoom-fit", "0", has_take).on_press(
                 |s: &mut S| {
                     if let Some(state) = s.edit_state_mut() {
                         state.zoom_fit();
@@ -10804,7 +10805,7 @@ fn zoom_controls<S: Host>(state: &State, t: &Theme) -> El {
             zoom_button(
                 Glyph::ZoomSelection,
                 "Zoom to selection",
-                "transport-zoom-selection",
+                "toolbar-zoom-selection",
                 "Shift+Z",
                 has_selection,
             )
@@ -17063,6 +17064,7 @@ mod tests {
                 ToolbarItem::Divider,
                 ToolbarItem::Readout,
                 ToolbarItem::Spacer,
+                ToolbarItem::Zoom,
                 ToolbarItem::Cleanup,
                 ToolbarItem::Primary,
             ],
@@ -17082,6 +17084,7 @@ mod tests {
                 ToolbarItem::Marker,
                 ToolbarItem::Divider,
                 ToolbarItem::Spacer,
+                ToolbarItem::Zoom,
                 ToolbarItem::Cleanup,
                 ToolbarItem::Primary,
             ]
@@ -17101,7 +17104,7 @@ mod tests {
             assert_eq!(readout.max_width, 360.0, "{width} pt keeps the cap");
         }
 
-        for width in [1_180.0, 1_179.0, 1_024.0] {
+        for width in [1_400.0, 1_399.0, 1_180.0, 1_024.0] {
             let readout = toolbar_readout(width, bounds, 100.0).expect("a selection has a readout");
             assert_eq!(readout.form, ReadoutForm::Compact, "{width} pt is narrow");
             assert_eq!(readout.text, "Sel 0:08.4–0:24.6 (16.2 s)");
@@ -17133,6 +17136,7 @@ mod tests {
                 ToolbarItem::Divider,
                 ToolbarItem::Readout,
                 ToolbarItem::Spacer,
+                ToolbarItem::Zoom,
                 ToolbarItem::Cleanup,
                 ToolbarItem::Primary,
             ] {
