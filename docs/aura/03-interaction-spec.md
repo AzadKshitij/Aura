@@ -80,7 +80,7 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 - **EDT-27 Clipboard.** Cut, copy and paste use an in-app clipboard at the playhead. Paste ripples.
 - **EDT-28 Undo.** `Ctrl+Z` and `Ctrl+Shift+Z`, 100 steps. Selection, zoom and playhead are not undoable.
 - **EDT-29 Follow.** Auto-scroll keeps the playhead at 70%. If the user scrolls during playback, follow pauses and a `Follow playhead` pill appears; click resumes.
-- **EDT-31 Markers panel.** A flag button in the title bar, beside `···`, shows or hides a panel docked on the right of the lane (it never covers the lane). It lists every marker in time order with its time and name. A click selects one marker and moves the playhead to it; `Ctrl` + click toggles; `Shift` + click selects the range from the last click; `Select all` / `Select none` and `Delete n` act on the whole selection (one undo step). With exactly one selected, a field renames it (`Enter` or `Rename`). Selected markers show in the signal colour on the ruler and lane. The ruler pin's own popover still works. (D-35)
+- **EDT-31 Markers panel.** A flag button in the title bar, beside `···`, or `K` shows or hides a panel docked on the right of the lane (it never covers the lane). It lists every marker in time order with its time and name. A click selects one marker and moves the playhead to it; `Ctrl` + click toggles; `Shift` + click selects the range from the last click; `Select all` / `Select none` and `Delete n` act on the whole selection (one undo step). Double-clicking a row selects it and puts the caret in the rename field with the name highlighted; with exactly one marker selected the field renames it (`Enter` or `Rename`), and with none or several selected the panel says how to start. Selected markers show in the signal colour on the ruler and lane. The ruler pin's own popover still works. (D-35)
 - **EDT-30 Clipping.** Samples at 0 dBFS get a 2 px signal tick at the top edge. Click jumps to the first clipped sample. The status bar reads â€œClipped Â· 1,204 samplesâ€. The right dB scale opens Linear / dB / Show RMS / Show clipping.
 
 ## Clean
@@ -165,6 +165,7 @@ first run: they download only from a press in the Cleanup model list (D-20).
 | `Ctrl+E` | Export |
 | `Ctrl+O` | Open a recording or project (a new window on Edit) |
 | `+` / `âˆ’` / `0` / `Shift+Z` | Zoom in / out / fit / to selection |
+| `K` | Show or hide the Markers panel |
 | `Home` / `End` | Start / end |
 | `â†` / `â†’` | Nudge 10 ms (`Shift` 1 s) |
 | `I` / `O` | Set selection in / out |

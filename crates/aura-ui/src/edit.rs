@@ -188,6 +188,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ("Shift+F", "Fade out"),
             ("Delete / Backspace", "Ripple delete / silence"),
             ("B", "Drop marker at playhead"),
+            ("K", "Show / hide the Markers panel"),
             ("Ctrl+E", "Export audio"),
             ("Ctrl+O", "Open a recording in a new window"),
             ("+ / - / 0 / Shift+Z", "Zoom in / out / fit / to selection"),
@@ -334,6 +335,8 @@ pub struct State {
     marker_label_edit: TextEdit,
     /// Deferred focus flag so opening the marker popover focuses its label input on next poll.
     marker_focus_pending: bool,
+    /// Same deferral for the Markers panel's rename field (double-click a row, EDT-31).
+    marker_panel_focus_pending: bool,
     /// Set by `R`: the shell leaves Edit for a fresh Record screen (EDT-23).
     leave: bool,
     /// Bumped after every audio change so the waveform and ruler memos rebuild.
@@ -1572,6 +1575,7 @@ impl State {
             editing_marker: None,
             marker_label_edit: TextEdit::new(String::new()),
             marker_focus_pending: false,
+            marker_panel_focus_pending: false,
             leave: false,
             take_version: 0,
             edit_version: 0,
@@ -4290,6 +4294,15 @@ impl State {
         self.sync_marker_rename();
     }
 
+    /// Double-click on a panel row: select just that marker and put the caret in the rename
+    /// field with the whole name highlighted, so typing replaces it and Enter commits.
+    pub fn begin_panel_rename(&mut self, index: usize) {
+        self.select_marker(index, false, false);
+        if self.selected_marker_indices().len() == 1 {
+            self.marker_panel_focus_pending = true;
+        }
+    }
+
     /// Select every marker, or none when all are already selected.
     pub fn toggle_select_all_markers(&mut self) {
         let frames: Vec<usize> = self.markers().iter().map(|marker| marker.frame).collect();
@@ -4894,6 +4907,13 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         state.marker_label_edit.focused = true;
         changed = true;
     }
+    if state.marker_panel_focus_pending {
+        state.marker_panel_focus_pending = false;
+        if state.marker_panel {
+            state.marker_panel_edit.focused = true;
+            changed = true;
+        }
+    }
     if state.export_is_running() {
         if state.finish_export() {
             changed = true;
@@ -5189,6 +5209,12 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(typed) if typed.eq_ignore_ascii_case("b") && no_command => {
             if !tx.key_repeat() {
                 state.drop_marker();
+            }
+            true
+        }
+        Key::Text(typed) if typed.eq_ignore_ascii_case("k") && no_command => {
+            if !tx.key_repeat() && state.has_take() {
+                state.toggle_marker_panel();
             }
             true
         }
@@ -6070,7 +6096,8 @@ fn markers_toggle<S: Host>(t: &Theme, state: &State) -> El {
         !state.has_take(),
     )
     .key("edit-markers")
-    .help(format!("Markers ({count})"));
+    .help(format!("Markers ({count})"))
+    .help_keys(["K"]);
     if open {
         button = button.fill(t.selection_tint).border(1.0, t.signal);
     }
@@ -6230,6 +6257,11 @@ fn marker_panel<S: Host>(state: &State, t: &Theme) -> El {
                     if let Some(state) = s.edit_state_mut() {
                         state.select_marker(index, mods.shift, mods.ctrl || mods.cmd);
                     }
+                })
+                .on_double_press(move |s: &mut S| {
+                    if let Some(state) = s.edit_state_mut() {
+                        state.begin_panel_rename(index);
+                    }
                 }),
         );
     }
@@ -6275,7 +6307,7 @@ fn marker_panel<S: Host>(state: &State, t: &Theme) -> El {
     } else {
         col().w_full().child(
             text(if selected.is_empty() {
-                "Select a marker to rename it."
+                "Double-click a marker to rename it."
             } else {
                 "Select one marker to rename it."
             })
@@ -17472,6 +17504,15 @@ mod tests {
             state.seek_frames(frame);
             state.drop_marker().expect("a marker drops");
         }
+        let mut tx = Tx::default();
+        let key = |s: &str| KeyEvent {
+            key: Key::Text(s.into()),
+            mods: Default::default(),
+        };
+        assert!(on_key(&mut state, &key("k"), &mut tx));
+        assert!(state.marker_panel_open(), "K opens the panel");
+        assert!(on_key(&mut state, &key("K"), &mut tx));
+        assert!(!state.marker_panel_open(), "K again hides it");
         state.toggle_marker_panel();
         assert!(state.marker_panel_open());
 
@@ -17511,6 +17552,12 @@ mod tests {
             [1],
             "still selected after rename"
         );
+
+        // Double-click: selects only that marker and queues focus on the rename field.
+        state.toggle_select_all_markers();
+        state.begin_panel_rename(2);
+        assert_eq!(state.selected_marker_indices(), [2]);
+        assert!(state.marker_panel_focus_pending);
 
         // Delete the selection as one undo step.
         state.select_marker(0, false, false);
