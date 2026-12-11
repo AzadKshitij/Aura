@@ -42,6 +42,7 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 - **REC-10 Disk low.** Warn at 5 minutes of remaining space. Stop safely at 30 seconds. Never leave an unfinalized WAV.
 - **REC-11 Short take.** A take under 0.5 s is discarded with â€œToo short, try againâ€. Never open an empty editor.
 - **REC-12 Overflow.** `Open recordingâ€¦`, `Recent` (5), ~~`Settings`~~, `Keyboard shortcuts`, `About`. `Settings` is dropped because v1 has no settings screen (D-27).
+- **REC-13 Crash while recording.** The take's WAV header is patched every second while recording, so a killed app, a power loss or a cable pull loses at most the last second. A WAV whose `data` size is 0 but which holds audio after its header (a take from before the patch, or one killed before the first patch) opens with that audio, read as if its header were correct; the file on disk is not rewritten. A file that declares more audio than it holds is still a damaged copy and still errors (Slice 17A, D-37).
 
 ## Edit
 
@@ -185,6 +186,7 @@ first run: they download only from a press in the Cleanup model list (D-20).
 8. **Keyboard only.** A user can record, select with `I`/`O`, trim, clean, and export without a mouse.
 9. **Export failure.** Given a destination with no space, export shows the inline error, removes the partial file, and the take is unchanged.
 10. **Crash safety.** Given an edited take, when the process is killed and relaunched, the app starts on Record, the last autosave still holds its edits on disk, and the source WAV is intact.
+11. **Crash while recording.** Given a recording in progress, when the process is killed, then the take file opens in Aura with at most about one second of audio missing (REC-13).
 11. **Responsive processing.** Given a long take (2 minutes or more), when the user applies Cleanup or Normalize, the window keeps painting: the processing indicator (`Applyingâ€¦` for cleanup) is visible, the accessibility tree answers within 2 s while the render runs, and the result lands with the usual toast. No frame is blocked for the length of the render.
 12. **Open a compressed file.** Given a 3-minute FLAC or MP3 on disk, when the user drops it on the window, the import lands on Edit as a mono 48 kHz working copy, the working WAV and its `.aura` sit in the imports folder, `origin` names the dropped file, and that file's size and hash are unchanged.
 13. **Drop onto a loaded take.** Given a take open on Edit, when the user drops a second file, the confirmation appears before anything is written; `Cancel` keeps the current take, its edit list and its screen, and only `Open` switches to the new import.

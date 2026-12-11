@@ -14,10 +14,11 @@ use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
+use crate::recover;
 use crate::wav::{IoError, Wav, read_wav};
 
 /// File extensions Aura can import, lowercased. Matching ignores case.
@@ -154,8 +155,22 @@ fn open_format(
     path: &Path,
     hint_ext: Option<&str>,
 ) -> Result<Box<dyn symphonia::core::formats::FormatReader>, IoError> {
-    let file = File::open(path)?;
-    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    // A WAV whose header was never patched (a take cut short by a crash) is read as if it
+    // had been; the file on disk is not touched (Slice 17A).
+    let is_wav = hint_ext.map_or_else(
+        || extension_of(path).as_deref() == Some("wav"),
+        |extension| extension.eq_ignore_ascii_case("wav"),
+    );
+    let unfinished = if is_wav {
+        recover::find_unfinished(path)?
+    } else {
+        None
+    };
+    let source: Box<dyn MediaSource> = match unfinished {
+        Some(patch) => Box::new(recover::PatchedFile::new(File::open(path)?, patch)?),
+        None => Box::new(File::open(path)?),
+    };
+    let stream = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = hint_ext {
         hint.with_extension(ext);

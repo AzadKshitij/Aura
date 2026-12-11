@@ -30,6 +30,7 @@
 
 pub mod audio;
 pub mod export;
+mod recover;
 pub mod wav;
 
 pub use audio::{

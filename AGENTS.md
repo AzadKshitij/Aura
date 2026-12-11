@@ -17,6 +17,7 @@ Start at `docs/aura/README.md`. Read only the document your task needs, not all 
 - `aura-ai` — local models.
 - `aura-io` — file formats, export.
 - `aura-wave` — peaks, geometry.
+- `aura-bench` — measures the performance budgets of `docs/aura/04-engineering.md`: `cargo run --release -p aura-bench -- --check`.
 
 ## Rules
 

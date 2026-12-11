@@ -1,0 +1,16 @@
+[package]
+name = "aura-bench"
+description = "Measures the performance budgets of docs/aura/04-engineering.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+aura-ai = { path = "../aura-ai" }
+aura-doc = { path = "../aura-doc" }
+aura-dsp = { path = "../aura-dsp" }
+aura-io = { path = "../aura-io" }
+aura-wave = { path = "../aura-wave" }
+tempfile = "3"

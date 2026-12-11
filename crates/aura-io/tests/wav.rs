@@ -535,3 +535,127 @@ fn write_rejects_empty_and_misaligned_samples() {
     ));
     assert!(!file.path().exists(), "rejected writes create no file");
 }
+
+// ---------------------------------------------------------------------------
+// Slice 17A: a take that is killed mid-recording stays readable.
+//
+// A killed process never runs `Drop`, so the header keeps whatever was last patched. These
+// tests stand in for that kill with `std::mem::forget`, which skips `Drop` the same way and
+// also loses whatever the writer still buffered.
+
+/// Write `samples` in 0.1 s chunks like the Record screen does, then skip `Drop`.
+fn write_then_kill(
+    path: &Path,
+    rate: u32,
+    format: WavFormat,
+    samples: &[f32],
+    checkpoint_secs: Option<f64>,
+) {
+    let mut writer = WavWriter::create(path, rate, 1, format).expect("create writer");
+    if let Some(seconds) = checkpoint_secs {
+        writer = writer.checkpoint_every(seconds);
+    }
+    for chunk in samples.chunks(rate as usize / 10) {
+        writer.write(chunk).expect("write chunk");
+    }
+    std::mem::forget(writer);
+}
+
+/// Bytes the writer's `BufWriter` can still hold when it is killed (its 8 KiB default).
+const KILLED_BUFFER_BYTES: usize = 8 * 1024;
+
+#[test]
+fn unfinished_take_with_an_unpatched_header_is_recovered() {
+    for (format, bytes_per_sample, tolerance) in [
+        (WavFormat::Pcm16, 2usize, 1.5 / 32768.0),
+        (WavFormat::F32, 4usize, 0.0),
+    ] {
+        let rate = 8_000;
+        let samples = sine(rate, 1, 5 * rate as usize, 220.0);
+        let file = TempFile::new("killed-unpatched");
+        write_then_kill(file.path(), rate, format, &samples, None);
+
+        let wav = read_wav(file.path()).expect("an unfinished take reads");
+        assert_eq!(wav.sample_rate, rate);
+        assert_eq!(wav.channels, 1);
+        let lost = samples.len() - wav.samples.len();
+        assert!(
+            lost * bytes_per_sample <= KILLED_BUFFER_BYTES,
+            "{format:?}: lost {lost} samples, more than one buffer"
+        );
+        for (index, (got, want)) in wav.samples.iter().zip(&samples).enumerate() {
+            assert!(
+                (got - want).abs() <= tolerance,
+                "{format:?}: sample {index} is {got}, expected {want}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_checkpointed_recording_keeps_everything_up_to_the_last_patch() {
+    let rate = 8_000;
+    let samples = sine(rate, 1, 3 * rate as usize + rate as usize / 2, 220.0);
+    let file = TempFile::new("killed-checkpointed");
+    write_then_kill(file.path(), rate, WavFormat::F32, &samples, Some(1.0));
+
+    // Patches land at 1 s, 2 s and 3 s; the half second after the last one is the loss.
+    let wav = read_wav(file.path()).expect("a checkpointed take reads");
+    assert_eq!(wav.frames(), 3 * rate as usize);
+    assert_eq!(wav.samples, samples[..3 * rate as usize]);
+}
+
+#[test]
+fn recovering_a_take_does_not_rewrite_the_file() {
+    let rate = 8_000;
+    let samples = sine(rate, 1, 2 * rate as usize, 330.0);
+    let file = TempFile::new("killed-untouched");
+    write_then_kill(file.path(), rate, WavFormat::Pcm16, &samples, None);
+
+    let before = std::fs::read(file.path()).expect("read bytes");
+    read_wav(file.path()).expect("recovers");
+    let after = std::fs::read(file.path()).expect("read bytes again");
+    assert_eq!(before, after, "recovery is a read-time view only");
+}
+
+#[test]
+fn probing_an_unfinished_take_reports_its_length() {
+    let rate = 8_000;
+    let samples = sine(rate, 1, 2 * rate as usize, 330.0);
+    let file = TempFile::new("killed-probe");
+    write_then_kill(file.path(), rate, WavFormat::Pcm16, &samples, None);
+
+    let info = aura_io::probe_audio(file.path()).expect("probe");
+    let wav = read_wav(file.path()).expect("read");
+    assert_eq!(info.frames, wav.frames() as u64);
+    assert_eq!(info.sample_rate, rate);
+}
+
+#[test]
+fn a_take_killed_before_any_audio_is_still_empty() {
+    let file = TempFile::new("killed-empty");
+    write_then_kill(file.path(), 8_000, WavFormat::Pcm16, &[], None);
+    assert!(matches!(read_wav(file.path()), Err(IoError::EmptyAudio)));
+}
+
+#[test]
+fn a_truncated_copy_is_still_an_error() {
+    // A finished file cut short declares more audio than it holds. That is a damaged copy,
+    // not an unfinished take, so it must not turn into a quietly shorter take.
+    let rate = 8_000;
+    let source = Wav {
+        sample_rate: rate,
+        channels: 1,
+        samples: sine(rate, 1, 2 * rate as usize, 440.0),
+    };
+    let whole = TempFile::new("whole");
+    write_wav(whole.path(), &source, WavFormat::Pcm16).expect("write");
+    let bytes = std::fs::read(whole.path()).expect("read");
+
+    let cut = TempFile::new("cut");
+    cut.put(&bytes[..bytes.len() / 2]);
+    assert!(matches!(
+        read_wav(cut.path()),
+        Err(IoError::Truncated { .. })
+    ));
+}

@@ -75,3 +75,4 @@ This set lives at `docs/aura/` in this repository. It is the behavioral contract
 - `06-feature-plan.md` — Slices 1–5 (input device, loudness, MP3, click-free cuts, silence and markers).
 - `07-pro-ux-plan.md` — Slices 6–10 (navigation, loop and speed, clip-safe metering, voice cleanup presets, export delivery).
 - `08-cleanup-redesign-plan.md` — Slices 11–16 (the Cleanup dock, live audition, Auto-detect) and its acceptance report.
+- `09-memory-plan.md` — Slices 17–22 (memory for long takes: remove whole-take copies, then block-based render); D-37 accepted: Phase A (17A, 17, 17B, 18) first, Phase B decided after measuring.

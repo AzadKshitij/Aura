@@ -250,6 +250,10 @@ pub struct WavWriter {
     frames: usize,
     /// Samples of a frame split across calls, fewer than `channels`.
     pending: Vec<f32>,
+    /// Bytes of audio between header patches while recording, `0` when off.
+    checkpoint_bytes: u64,
+    /// `data_bytes` at the last header patch.
+    last_checkpoint: u64,
 }
 
 impl std::fmt::Debug for WavWriter {
@@ -312,7 +316,38 @@ impl WavWriter {
             data_bytes: 0,
             frames: 0,
             pending: Vec::with_capacity(usize::from(channels)),
+            checkpoint_bytes: 0,
+            last_checkpoint: 0,
         })
+    }
+
+    /// Patch the header every `seconds` of audio, so a crash loses at most that much.
+    ///
+    /// A recording needs this: the header is otherwise written only by [`finish`](Self::finish)
+    /// or `Drop`, neither of which runs when the process is killed, and the take would read as
+    /// empty. Each patch flushes the buffered audio first, then writes the sizes for the audio
+    /// already on disk, so the header never declares bytes the file does not hold. It costs one
+    /// small write per interval, which an export does not need, so it is off by default.
+    /// `seconds` is clamped to at least 0.1 s.
+    pub fn checkpoint_every(mut self, seconds: f64) -> Self {
+        let frame_bytes = u64::from(self.channels) * self.bytes_per_sample as u64;
+        let frames = (seconds.max(0.1) * f64::from(self.sample_rate)) as u64;
+        self.checkpoint_bytes = (frames * frame_bytes).max(frame_bytes);
+        self
+    }
+
+    /// Flush the audio written so far and patch the header to match.
+    ///
+    /// Called by [`checkpoint_every`](Self::checkpoint_every) while writing; also usable on its
+    /// own, for instance when a take is paused.
+    pub fn checkpoint(&mut self) -> Result<(), IoError> {
+        let writer = self
+            .writer
+            .as_mut()
+            .expect("writer stays present until finalized");
+        writer.flush().map_err(map_hound_error)?;
+        self.last_checkpoint = self.data_bytes;
+        Ok(())
     }
 
     /// Append interleaved samples, converting them with [`write_wav`]'s scaling.
@@ -410,6 +445,9 @@ impl WavWriter {
 
         self.data_bytes = total;
         self.frames += frames.len() / usize::from(self.channels);
+        if self.checkpoint_bytes > 0 && total - self.last_checkpoint >= self.checkpoint_bytes {
+            self.checkpoint()?;
+        }
         Ok(())
     }
 

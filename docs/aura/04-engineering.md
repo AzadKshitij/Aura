@@ -92,6 +92,8 @@ enum EditOp {
 | Export MP3 | â‰¥ 5Ã— realtime |
 | Memory, 1 h take | < 250 MB, peaks included |
 
+`cargo run --release -p aura-bench` measures the rows a library crate can reach (peak build, zoom columns, noise model, cleanup preview on the 7 s sample, WAV/FLAC export) and lists the rest as `n/a` with the reason; `-- --check` exits 1 on a failed budget and `-- --minutes 60` runs the peak rows on a 1 h take. `-- --minutes 60 --write-wav take.wav` writes a synthetic take instead, for checks in the running app. Click to sound and Record UI fps need the running app and are not covered. Measured 2026-12-11 with `aura-app --open` on a 1 h mono 48 kHz take: **the memory budget fails** (recorded as unmet by D-37; fix plan in `09-memory-plan.md`), 1.46 GB private steady state after open (idle app 130 MB) and a 2.6 GB peak while opening, against 250 MB. The editor holds the source `Wav` and the rendered `Wav` as whole `f32` buffers (691 MB each). MP3 export is not measured because `aura-io` has no MP3 encoder yet.
+
 ## Testing
 
 - **Unit:** range math, edit-list application, undo/redo, zero-crossing snap, WAV round-trip, resampling.

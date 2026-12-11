@@ -44,6 +44,8 @@ use crate::timecode::{format_khz, format_timecode, seconds_to_tenths};
 const METER_WIDTH: f32 = 320.0;
 /// Timecode refresh rate while recording.
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// Seconds of recorded audio between header patches: the most a killed app can lose (Slice 17A).
+const RECORDING_CHECKPOINT_SECS: f64 = 1.0;
 /// REC-11: a shorter take is discarded.
 const MIN_TAKE_SECONDS: f64 = 0.5;
 /// REC-09: how long a lost input keeps the take open before the stream ends it.
@@ -446,7 +448,9 @@ impl State {
         let path = dir.join(&name);
 
         match WavWriter::create(&path, sample_rate, 1, WavFormat::Pcm16) {
+            // The header is patched every second so a killed app keeps the take (Slice 17A).
             Ok(writer) => {
+                let writer = writer.checkpoint_every(RECORDING_CHECKPOINT_SECS);
                 self.take = Some(Take {
                     writer,
                     path,

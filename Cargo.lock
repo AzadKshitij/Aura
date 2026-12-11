@@ -538,6 +538,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aura-bench"
+version = "0.0.1"
+dependencies = [
+ "aura-ai",
+ "aura-doc",
+ "aura-dsp",
+ "aura-io",
+ "aura-wave",
+ "tempfile",
+]
+
+[[package]]
 name = "aura-doc"
 version = "0.0.1"
 dependencies = [
