@@ -666,40 +666,46 @@ fn embedded_denoise(input: &[f32], sample_rate: u32, reduction_db: f32) -> Vec<f
         .iter()
         .map(|&sample| sanitize_sample(sample))
         .collect();
+    let len = dry.len();
 
     // Pure silence stays bit-exact silence and never needs the model.
     if dry.iter().all(|&sample| sample == 0.0) {
-        return vec![0.0; dry.len()];
+        return vec![0.0; len];
     }
 
     let strength = strength_from_db(reduction_db);
 
-    // Move to the model's rate, keeping the dry signal there for the mix.
-    let dry_at_rate = if sample_rate == MODEL_SAMPLE_RATE {
-        dry.clone()
+    // Move to the model's rate, keeping the dry signal there for the mix. At the
+    // model's own rate the sanitised buffer is that signal, so it is moved, and at
+    // any other rate it is released as soon as the resample exists. At most two
+    // whole-take buffers are live from here on (D-37, slice 17B).
+    let mut dry_at_rate = if sample_rate == MODEL_SAMPLE_RATE {
+        dry
     } else {
-        let target = scaled_len(dry.len(), sample_rate, MODEL_SAMPLE_RATE);
-        resample_to(&dry, target)
+        let target = scaled_len(len, sample_rate, MODEL_SAMPLE_RATE);
+        let resampled = resample_to(&dry, target);
+        drop(dry);
+        resampled
     };
 
     let wet = model_pass(&dry_at_rate);
 
-    // Wet/dry mix at the model rate; strength is applied once.
-    let mixed: Vec<f32> = dry_at_rate
-        .iter()
-        .zip(wet.iter())
-        .map(|(&dry, &wet)| dry + strength * (wet - dry))
-        .collect();
+    // Wet/dry mix at the model rate, written into the dry buffer; strength is
+    // applied once.
+    for (dry, &wet) in dry_at_rate.iter_mut().zip(wet.iter()) {
+        *dry += strength * (wet - *dry);
+    }
+    drop(wet);
 
     // Back to the caller's rate, then pin the length and sanitise.
     let mut out = if sample_rate == MODEL_SAMPLE_RATE {
-        mixed
+        dry_at_rate
     } else {
-        resample_to(&mixed, dry.len())
+        resample_to(&dry_at_rate, len)
     };
-    out.truncate(dry.len());
-    if out.len() < dry.len() {
-        out.resize(dry.len(), 0.0);
+    out.truncate(len);
+    if out.len() < len {
+        out.resize(len, 0.0);
     }
     for sample in &mut out {
         *sample = sanitize_sample(*sample);
@@ -710,43 +716,48 @@ fn embedded_denoise(input: &[f32], sample_rate: u32, reduction_db: f32) -> Vec<f
 /// Run the model once, at the operating level, and return it at the input level.
 fn model_pass(signal: &[f32]) -> Vec<f32> {
     let gain = model_gain(signal);
-    let lifted: Vec<f32> = signal.iter().map(|sample| sample * gain).collect();
-    run_model(&lifted)
-        .iter()
-        .map(|sample| sample / gain)
-        .collect()
+    let wet = run_model(signal, gain);
+    debug_assert_eq!(wet.len(), signal.len());
+    wet
 }
 
-/// Run the model on 48 kHz audio given in `-1..=1`, preserving input length.
+/// Run the model on 48 kHz audio given in `-1..=1` after lifting it by `gain`,
+/// returning it at the input level and preserving input length.
 ///
 /// The model works in 480-frame windows with a one-frame latency (output frame
 /// `k` carries the processed input frame `k - 1`) and its first output frame is
 /// a documented fade-in. One extra silent tail frame lets the last input frame
 /// be emitted, and the fade-in frame is dropped, so the result aligns with and
 /// keeps the input length.
-fn run_model(input: &[f32]) -> Vec<f32> {
+///
+/// The input is lifted and scaled one window at a time into a small buffer, and
+/// the output is turned back into the input level in place, so the only whole-take
+/// allocation is the output itself. The arithmetic is unchanged, sample for sample
+/// (D-37, slice 17B).
+fn run_model(input: &[f32], gain: f32) -> Vec<f32> {
     let frame = DenoiseState::FRAME_SIZE;
     let frames = input.len().div_ceil(frame) + 1;
-    let total = frames * frame;
 
-    let mut in_buf = vec![0.0_f32; total];
-    for (dst, &src) in in_buf.iter_mut().zip(input.iter()) {
-        *dst = src * PCM_SCALE;
-    }
-
-    let mut out_buf = vec![0.0_f32; total];
+    let mut out_buf = vec![0.0_f32; frames * frame];
+    let mut in_frame = vec![0.0_f32; frame];
     let mut state = DenoiseState::new();
     for index in 0..frames {
         let start = index * frame;
-        let end = start + frame;
-        state.process_frame(&mut out_buf[start..end], &in_buf[start..end]);
+        in_frame.fill(0.0);
+        let window = input.get(start..).unwrap_or(&[]);
+        for (dst, &src) in in_frame.iter_mut().zip(window) {
+            *dst = (src * gain) * PCM_SCALE;
+        }
+        state.process_frame(&mut out_buf[start..start + frame], &in_frame);
     }
 
     // Drop the fade-in frame; the model's one-frame latency is the next frame.
-    out_buf[frame..frame + input.len()]
-        .iter()
-        .map(|&sample| sample / PCM_SCALE)
-        .collect()
+    out_buf.drain(..frame);
+    out_buf.truncate(input.len());
+    for sample in &mut out_buf {
+        *sample = (*sample / PCM_SCALE) / gain;
+    }
+    out_buf
 }
 
 /// Gain that lifts a take's RMS to [`MODEL_TARGET_RMS`], capped at
@@ -782,5 +793,111 @@ fn sanitize_sample(sample: f32) -> f32 {
         sample.clamp(-SAFE_SAMPLE_LIMIT, SAFE_SAMPLE_LIMIT)
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The embedded pipeline as it was before slice 17B, which kept every stage in
+    /// its own whole-take buffer. Kept only so the lean version can be held to
+    /// the same output, bit for bit.
+    fn reference_denoise(input: &[f32], sample_rate: u32, reduction_db: f32) -> Vec<f32> {
+        let dry: Vec<f32> = input
+            .iter()
+            .map(|&sample| sanitize_sample(sample))
+            .collect();
+        if dry.iter().all(|&sample| sample == 0.0) {
+            return vec![0.0; dry.len()];
+        }
+        let strength = strength_from_db(reduction_db);
+        let dry_at_rate = if sample_rate == MODEL_SAMPLE_RATE {
+            dry.clone()
+        } else {
+            let target = scaled_len(dry.len(), sample_rate, MODEL_SAMPLE_RATE);
+            resample_to(&dry, target)
+        };
+
+        let gain = model_gain(&dry_at_rate);
+        let lifted: Vec<f32> = dry_at_rate.iter().map(|sample| sample * gain).collect();
+        let frame = DenoiseState::FRAME_SIZE;
+        let frames = lifted.len().div_ceil(frame) + 1;
+        let total = frames * frame;
+        let mut in_buf = vec![0.0_f32; total];
+        for (dst, &src) in in_buf.iter_mut().zip(lifted.iter()) {
+            *dst = src * PCM_SCALE;
+        }
+        let mut out_buf = vec![0.0_f32; total];
+        let mut state = DenoiseState::new();
+        for index in 0..frames {
+            let start = index * frame;
+            let end = start + frame;
+            state.process_frame(&mut out_buf[start..end], &in_buf[start..end]);
+        }
+        let model: Vec<f32> = out_buf[frame..frame + lifted.len()]
+            .iter()
+            .map(|&sample| sample / PCM_SCALE)
+            .collect();
+        let wet: Vec<f32> = model.iter().map(|sample| sample / gain).collect();
+
+        let mixed: Vec<f32> = dry_at_rate
+            .iter()
+            .zip(wet.iter())
+            .map(|(&dry, &wet)| dry + strength * (wet - dry))
+            .collect();
+        let mut out = if sample_rate == MODEL_SAMPLE_RATE {
+            mixed
+        } else {
+            resample_to(&mixed, dry.len())
+        };
+        out.truncate(dry.len());
+        if out.len() < dry.len() {
+            out.resize(dry.len(), 0.0);
+        }
+        for sample in &mut out {
+            *sample = sanitize_sample(*sample);
+        }
+        out
+    }
+
+    /// Deterministic noise under a slow tone, in `-1..=1`.
+    fn take(len: usize, seed: u32) -> Vec<f32> {
+        let mut state = seed | 1;
+        (0..len)
+            .map(|index| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let noise = (state as f32 / u32::MAX as f32) * 2.0 - 1.0;
+                0.3 * (index as f32 * 0.05).sin() + 0.05 * noise
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_lean_denoiser_matches_the_buffer_per_stage_one_bit_for_bit() {
+        // A whole number of model windows, a ragged tail, shorter than one window,
+        // one sample, and a rate that needs resampling both ways.
+        for (len, rate) in [
+            (48_000, 48_000),
+            (48_000 + 137, 48_000),
+            (300, 48_000),
+            (1, 48_000),
+            (44_100 + 11, 44_100),
+            (16_000, 16_000),
+        ] {
+            let input = take(len, 7 + len as u32);
+            for db in [-6.0, -18.0, -30.0] {
+                let lean = embedded_denoise(&input, rate, db);
+                let old = reference_denoise(&input, rate, db);
+                assert_eq!(lean.len(), old.len(), "length at {len} frames, {rate} Hz");
+                let same = lean
+                    .iter()
+                    .zip(old.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "output differs at {len} frames, {rate} Hz, {db} dB");
+            }
+        }
     }
 }

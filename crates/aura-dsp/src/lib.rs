@@ -125,7 +125,20 @@ impl CleanupSettings {
 ///
 /// The input is never mutated. An empty buffer returns an empty buffer.
 pub fn apply_cleanup(input: &[f32], sample_rate: u32, settings: &CleanupSettings) -> Vec<f32> {
-    let mut current = input.to_vec();
+    apply_cleanup_owned(input.to_vec(), sample_rate, settings)
+}
+
+/// [`apply_cleanup`] over a buffer the caller no longer needs.
+///
+/// Same passes, same order, same output, but the input is moved in, so a take
+/// costs one buffer plus the pass in flight instead of a copy of itself first
+/// (D-37, slice 17B). Each pass's input is dropped when the next one exists.
+pub fn apply_cleanup_owned(
+    input: Vec<f32>,
+    sample_rate: u32,
+    settings: &CleanupSettings,
+) -> Vec<f32> {
+    let mut current = input;
 
     if let Some(cutoff_hz) = settings.high_pass_hz {
         current = high_pass(&current, sample_rate, cutoff_hz);
@@ -162,6 +175,27 @@ mod tests {
         let out = apply_cleanup(&input, 48_000, &CleanupSettings::default());
         assert_eq!(out, input);
         assert!(CleanupSettings::default().is_empty());
+    }
+
+    #[test]
+    fn the_owned_entry_point_gives_the_same_samples() {
+        let input: Vec<f32> = (0..9_600)
+            .map(|i| 0.4 * (i as f32 * 0.03).sin() + 0.02 * (i as f32 * 1.7).cos())
+            .collect();
+        let settings = CleanupSettings {
+            high_pass_hz: Some(80.0),
+            ..CleanupSettings::default()
+        };
+        let borrowed = apply_cleanup(&input, 48_000, &settings);
+        let owned = super::apply_cleanup_owned(input.clone(), 48_000, &settings);
+        assert_eq!(borrowed.len(), owned.len());
+        assert!(
+            borrowed
+                .iter()
+                .zip(&owned)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert_ne!(owned, input, "the high-pass changed something");
     }
 
     #[test]

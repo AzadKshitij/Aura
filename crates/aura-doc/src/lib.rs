@@ -53,7 +53,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use aura_dsp::{CleanupSettings, apply_cleanup, high_pass};
+use aura_dsp::{CleanupSettings, apply_cleanup_owned, high_pass};
 use aura_io::Wav;
 
 mod import;
@@ -944,8 +944,12 @@ fn delete_with_crossfade(
 /// A backend that fails falls back to the embedded model inside the registry;
 /// the failure is recorded in `failures` once per backend, not once per channel
 /// (D-20).
+///
+/// A mono take is moved out of `samples` and back, not copied, and the passes
+/// consume their input, so a whole-take cleanup holds a small number of buffers
+/// rather than seven (D-37, slice 17B).
 fn cleanup(
-    samples: &mut [f32],
+    samples: &mut Vec<f32>,
     channels: usize,
     sample_rate: u32,
     settings: &CleanupSettings,
@@ -957,12 +961,16 @@ fn cleanup(
     }
     let frames = samples.len() / channels;
     for index in 0..channels {
-        let mut channel: Vec<f32> = samples
-            .iter()
-            .skip(index)
-            .step_by(channels)
-            .copied()
-            .collect();
+        let mut channel: Vec<f32> = if channels == 1 {
+            std::mem::take(samples)
+        } else {
+            samples
+                .iter()
+                .skip(index)
+                .step_by(channels)
+                .copied()
+                .collect()
+        };
         // Slice 9: the rumble filter runs before the denoiser, so the model never
         // has to model low-frequency thumps as noise.
         if let Some(cutoff_hz) = settings.high_pass_hz {
@@ -985,10 +993,15 @@ fn cleanup(
             high_pass_hz: None,
             ..*settings
         };
-        let cleaned = apply_cleanup(&channel, sample_rate, &rest);
-        // Cleanup preserves length; the `take` keeps a future change harmless.
-        for (frame, value) in cleaned.iter().take(frames).enumerate() {
-            samples[frame * channels + index] = *value;
+        let mut cleaned = apply_cleanup_owned(channel, sample_rate, &rest);
+        // Cleanup preserves length; pinning it keeps a future change harmless.
+        cleaned.resize(frames, 0.0);
+        if channels == 1 {
+            *samples = cleaned;
+        } else {
+            for (frame, value) in cleaned.iter().enumerate() {
+                samples[frame * channels + index] = *value;
+            }
         }
     }
 }

@@ -140,7 +140,13 @@ pub fn normalize_loudness(input: &[f32], sample_rate: u32, target: LoudnessTarge
     let gain_db = (target.lufs() - current_lufs).clamp(-MAX_MAKEUP_DB, MAX_MAKEUP_DB);
     let gain = 10_f64.powf(gain_db / 20.0) as f32;
 
-    let mut gained: Vec<f32> = sanitized.iter().map(|&s| s * gain).collect();
+    // Applied in the sanitised buffer itself: the limiter below already needs a
+    // second whole-take buffer, so a third copy here would be the peak (D-37,
+    // slice 17B).
+    let mut gained = sanitized;
+    for sample in &mut gained {
+        *sample *= gain;
+    }
 
     // Smooth lookahead limiter keeps transients clean and prevents hard clipping.
     apply_lookahead_limiter(&mut gained, sample_rate, LIMITER_CEILING_LINEAR);

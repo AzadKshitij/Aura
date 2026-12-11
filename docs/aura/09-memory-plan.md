@@ -1,6 +1,6 @@
 ---
 title: Aura — Memory plan (Slices 17–22)
-status: D-37 accepted 2026-12-11 (Phase A first, Phase B decided after measuring); Slice 17A landed; Slice 17 done, uncommitted; 17B, 18 not started
+status: D-37 accepted 2026-12-11 (Phase A first, Phase B decided after measuring); Slices 17A and 17 landed; Slice 17B done, uncommitted; 18 not started
 related: 01-product.md, 04-engineering.md, 05-decisions.md, 08-cleanup-redesign-plan.md
 ---
 
@@ -153,6 +153,16 @@ Phase A as first written did not touch the largest spike: a cleanup over a take 
 - Passes that return a new `Vec` stay as they are unless a profile shows a copy that cannot be avoided.
 
 Acceptance: the existing golden tests pass unchanged (output sample for sample); `measure-cleanup-memory.ps1` on a 10 min take reports a peak of at most 5× the take (from 9.1×). A deeper cut needs the streaming passes of Slice 22.
+
+**As landed (2026-12-11, uncommitted).**
+
+- `embedded_denoise` (`aura-ai`): the sanitised buffer is moved, not cloned, at 48 kHz and dropped as soon as a resample exists at any other rate. `run_model` lifts and scales one 480-frame window at a time into a small buffer, so `lifted` and `in_buf` no longer exist, and it turns its output back to the input level in place. The wet/dry mix is written into the dry buffer. At most two whole-take buffers are live in the denoiser (was five to six).
+- `apply_cleanup_owned` (`aura-dsp`) takes the buffer by value, so a take is not copied before its first pass; `apply_cleanup` is a thin wrapper. `normalize_loudness` applies its gain in the sanitised buffer instead of a third copy, which was the peak at the limiter.
+- `cleanup` (`aura-doc`) takes `&mut Vec<f32>` and moves a mono take out of `samples` and back instead of collecting a copy.
+- Not changed: passes still return a new `Vec` (each pass holds its input and output together), the preview's staged path (`stages.rs`, short samples only), and `cleanup_wav`, which clones the rendered take it is given.
+- Tests: `the_lean_denoiser_matches_the_buffer_per_stage_one_bit_for_bit` keeps a copy of the old pipeline and compares `to_bits` over six lengths and rates (whole windows, ragged tail, shorter than a window, one sample, 44.1 kHz, 16 kHz) at three strengths; `the_owned_entry_point_gives_the_same_samples` in `aura-dsp`. Every existing golden test passes unchanged. `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass.
+- **Measured** (`measure-cleanup-memory.ps1`, release `aura-bench`, 10 min mono 48 kHz take = 110 MB, all seven passes on, process working set including the bench's own copy of the take): Apply **451 MB, 4.1×**; edit-refresh render **451 MB, 4.1×**; was 1001 MB, 9.1×. Cleanup time is unchanged (5.8 s and 6.0 s, was 5.5 s and 7.6 s). Extrapolated to 1 h: about 2.8 GB, from about 6.3 GB. A 1 h cleanup was not run on this 15 GB machine.
+- What is left, from reading the code and not profiled per pass: the loudness limiter holds its input, its output and a whole-take window-peak buffer, and the denoiser holds two. Going below that needs the streaming passes of Slice 22.
 
 ### Slice 18 — Source on disk
 
