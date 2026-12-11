@@ -51,6 +51,7 @@
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use aura_dsp::{CleanupSettings, apply_cleanup, high_pass};
 use aura_io::Wav;
@@ -160,6 +161,16 @@ pub struct Rendered {
     pub failures: Vec<(&'static str, String)>,
 }
 
+/// A render's audio, shared, plus the denoiser fallbacks, as [`Project::render_shared_reporting`]
+/// returns it. The audio is the project's own source when nothing was edited.
+#[derive(Debug, Clone)]
+pub struct SharedRender {
+    /// The rendered audio.
+    pub wav: Arc<Wav>,
+    /// `(backend name, error message)` for each backend that failed, as in [`Rendered`].
+    pub failures: Vec<(&'static str, String)>,
+}
+
 /// A summary of a project's identity and take format, cheap to copy for a UI.
 #[derive(Debug, Clone)]
 pub struct ProjectInfo {
@@ -192,9 +203,13 @@ struct Snapshot {
 /// The in-memory project: source take, edit list, markers, and undo/redo history.
 ///
 /// Undo and redo store edit-list + marker snapshots; audio is never copied into history.
+///
+/// The source is shared behind an `Arc` and never changes, so cloning a project copies the edit
+/// list and markers, not the audio, and an unedited project renders to the source itself
+/// ([`Project::render_shared`]).
 #[derive(Debug, Clone)]
 pub struct Project {
-    source: Wav,
+    source: Arc<Wav>,
     origin: Option<PathBuf>,
     edits: Vec<Edit>,
     markers: Vec<Marker>,
@@ -205,6 +220,11 @@ pub struct Project {
 impl Project {
     /// Create a project over `source`, with an empty edit list, markers and history.
     pub fn new(source: Wav) -> Self {
+        Self::from_shared(Arc::new(source))
+    }
+
+    /// Create a project over a source that is already shared, without copying it.
+    pub fn from_shared(source: Arc<Wav>) -> Self {
         Self {
             source,
             origin: None,
@@ -217,6 +237,11 @@ impl Project {
 
     /// The immutable source take.
     pub fn source(&self) -> &Wav {
+        &self.source
+    }
+
+    /// The immutable source take, shared.
+    pub fn source_arc(&self) -> &Arc<Wav> {
         &self.source
     }
 
@@ -491,6 +516,31 @@ impl Project {
     /// rate, reinterleave.
     pub fn render(&self) -> Wav {
         self.render_reporting().wav
+    }
+
+    /// Render like [`render`](Self::render), as a shared take.
+    ///
+    /// An unedited project returns its own source, so no audio is copied; an edited one renders
+    /// into a new buffer. Prefer this wherever the result is only read (playback, the editor's
+    /// cached take): the output is identical to [`render`](Self::render) either way.
+    pub fn render_shared(&self) -> Arc<Wav> {
+        self.render_shared_reporting().wav
+    }
+
+    /// [`render_shared`](Self::render_shared) with the denoiser fallbacks that
+    /// [`render_reporting`](Self::render_reporting) reports.
+    pub fn render_shared_reporting(&self) -> SharedRender {
+        if self.edits.is_empty() {
+            return SharedRender {
+                wav: Arc::clone(&self.source),
+                failures: Vec::new(),
+            };
+        }
+        let Rendered { wav, failures } = self.render_reporting();
+        SharedRender {
+            wav: Arc::new(wav),
+            failures,
+        }
     }
 
     /// Render like [`render`](Self::render), and report every denoiser backend
@@ -1012,6 +1062,52 @@ mod tests {
             (actual - expected).abs() <= tolerance,
             "expected {expected}, got {actual} (tolerance {tolerance})"
         );
+    }
+
+    // Slice 17: the source is shared, never copied, until an edit needs a new buffer.
+
+    #[test]
+    fn cloning_a_project_shares_the_source_audio() {
+        let project = mono(&[0.1, 0.2, 0.3]);
+        let clone = project.clone();
+        assert!(Arc::ptr_eq(project.source_arc(), clone.source_arc()));
+    }
+
+    #[test]
+    fn an_unedited_render_is_the_source_itself() {
+        let project = mono(&[0.1, -0.2, 0.3, -0.4]);
+        let shared = project.render_shared();
+        assert!(Arc::ptr_eq(&shared, project.source_arc()), "no copy made");
+        assert_eq!(shared.samples, project.render().samples);
+        assert!(project.render_shared_reporting().failures.is_empty());
+    }
+
+    #[test]
+    fn an_edited_render_is_a_new_buffer_that_matches_render() {
+        let source = [0.1, -0.2, 0.3, -0.4];
+        let mut project = mono(&source);
+        project.push(Edit::Gain {
+            range: Range::new(0, 4),
+            db: 6.0,
+        });
+        let shared = project.render_shared();
+        assert!(!Arc::ptr_eq(&shared, project.source_arc()));
+        assert_eq!(shared.samples, project.render().samples);
+        // The source is untouched, so undoing the edit shares it again.
+        assert_eq!(project.source().samples, source);
+        assert!(project.undo());
+        assert!(Arc::ptr_eq(&project.render_shared(), project.source_arc()));
+    }
+
+    #[test]
+    fn editing_a_clone_leaves_the_original_alone() {
+        let original = mono(&[0.5, 0.5, 0.5, 0.5]);
+        let mut edited = original.clone();
+        edited.push(Edit::Silence {
+            range: Range::new(0, 4),
+        });
+        assert_eq!(rendered(&original), vec![0.5; 4]);
+        assert_ne!(rendered(&edited), vec![0.5; 4]);
     }
 
     #[test]

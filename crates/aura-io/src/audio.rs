@@ -221,7 +221,13 @@ pub(crate) fn decode_wav_with_symphonia(path: &Path) -> Result<Wav, IoError> {
     let expected_frames = audio_track(format.as_ref())
         .ok()
         .and_then(|track| track.codec_params.n_frames);
-    let wav = decode_format(format, None).map_err(|err| map_wav_truncation(path, err))?;
+    // Every sample takes at least one byte of the file, so the file's size bounds how much a
+    // header that lies about its length can make the decoder reserve.
+    let reserve_limit = fs::metadata(path)
+        .ok()
+        .and_then(|meta| usize::try_from(meta.len()).ok());
+    let wav =
+        decode_format(format, None, reserve_limit).map_err(|err| map_wav_truncation(path, err))?;
     if let Some(expected) = expected_frames
         && (wav.frames() as u64) < expected
     {
@@ -262,12 +268,17 @@ fn decode_with_symphonia(
     max_seconds: Option<f64>,
 ) -> Result<Wav, IoError> {
     let format = open_format(path, hint_ext)?;
-    decode_format(format, max_seconds)
+    decode_format(format, max_seconds, None)
 }
 
+/// `reserve_limit` is an upper bound on the sample count, when the caller has one (a WAV's file
+/// size). With it, a container that announces its length gets exactly that much room up front,
+/// instead of a buffer that doubles as packets arrive: a doubling buffer holds up to twice the
+/// audio and copies it each time it grows, which is most of an hour-long take's memory at open.
 fn decode_format(
     mut format: Box<dyn symphonia::core::formats::FormatReader>,
     max_seconds: Option<f64>,
+    reserve_limit: Option<usize>,
 ) -> Result<Wav, IoError> {
     let (track_id, params) = {
         let track = audio_track(format.as_ref())?;
@@ -277,7 +288,13 @@ fn decode_format(
         .make(&params, &DecoderOptions::default())
         .map_err(decode_error)?;
 
-    let mut samples: Vec<f32> = Vec::new();
+    let announced = reserve_limit.and_then(|limit| {
+        let frames = params.n_frames?;
+        let channels = u64::try_from(params.channels?.count()).ok()?;
+        let samples = usize::try_from(frames.checked_mul(channels)?).ok()?;
+        Some(samples.min(limit))
+    });
+    let mut samples: Vec<f32> = Vec::with_capacity(announced.unwrap_or(0));
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
     let mut sample_rate = 0u32;
     let mut channels = 0u16;

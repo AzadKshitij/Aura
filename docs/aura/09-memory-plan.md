@@ -1,6 +1,6 @@
 ---
 title: Aura — Memory plan (Slices 17–22)
-status: D-37 accepted 2026-12-11 (Phase A first, Phase B decided after measuring); Slice 17A landed, uncommitted; 17, 17B, 18 not started
+status: D-37 accepted 2026-12-11 (Phase A first, Phase B decided after measuring); Slice 17A landed; Slice 17 done, uncommitted; 17B, 18 not started
 related: 01-product.md, 04-engineering.md, 05-decisions.md, 08-cleanup-redesign-plan.md
 ---
 
@@ -31,7 +31,7 @@ Read from the code, not yet profiled. `T` is one whole take as `f32` (691 MB per
 | 5 | Render buffer per edit | `render_with` clones the source again while the old rendered take is still alive | transient, every edit |
 | 6 | Playback copies | `prepare_playback_wav` resamples when the device is not 48 kHz, stretches above 1.01× (`aura-audio/src/output.rs`) | while playing |
 | 7 | Cleanup Apply, and any edit refresh with a Cleanup in the list | `cleanup_wav` and `Project::render` clone, deinterleave per channel, and every pass allocates its output; the RNNoise path alone keeps about seven take-sized buffers (`embedded_denoise`, `model_pass`, `run_model`) | transient. **Measured: peak working set 9.1× the take** (1001 MB for a 110 MB take, 504 MB for a 55 MB take), so about 6.3 GB for 1 h (extrapolated, not run at 1 h) |
-| ? | About 1 T unexplained at open | the 2.6 GB peak is 3.75 T; copies 1 and 2 are 2 T | transient, find it in Slice 17 |
+| ? | About 1 T unexplained at open | the 2.6 GB peak is 3.75 T; copies 1 and 2 are 2 T | transient; found in Slice 17 as two clones in `import_audio_limited` |
 
 Steady state today is copies 1 + 2 = 2 T. An edit briefly holds 1, 2, 3 and 5 together, about 4 T (2.8 GB for 1 h) before the old render is released.
 
@@ -124,7 +124,7 @@ Two options, either is small, and neither needs a database:
 
 Recommendation: both. The patch bounds the loss, and recover-on-open handles the old files and any path the patch misses. Acceptance: a test that leaks a `WavWriter` after writing 5 s and then reads back at least 4 s; a real-process kill test is a manual check with `taskkill /F` on the running app mid-recording, recorded in the slice report. Add the case to the `03` acceptance list as scenario 11.
 
-**As landed (2026-12-11, uncommitted).** `WavWriter::checkpoint_every(seconds)` patches the header through `hound`'s `flush`, which writes the buffered audio before the sizes, so the header never declares bytes the file lacks; the Record screen turns it on at 1 s (`RECORDING_CHECKPOINT_SECS`), and export leaves it off. Recovery is `aura-io/src/recover.rs`: the decoder is handed a read-only view of the file with the two size fields corrected, so nothing on disk is rewritten; it applies to every WAV read, including `probe_audio`. Requirement REC-13 and acceptance scenario 11 are in `03`. Six tests cover it in `aura-io/tests/wav.rs` (both sample formats, checkpoint exactness, file untouched, probe, empty take, truncated copy still an error). `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass. Real kill test (`crates/aura-bench/kill-recording-test.ps1`, release app, 6 s recording, `Stop-Process -Force`): the file held 529,068 bytes, the header declared 447,104 bytes of audio (5.07 s), and Aura read 223,552 frames (5.07 s). The last patch was about 0.9 s before the kill and the audio after it is on disk but not read; reading it would need a rule for trailing bytes that is not worth it at a 1 s bound. Recorded takes are 16-bit PCM at the device rate (44.1 kHz here); a take killed before its first patch (header `data` size 0) is recovered by the second mechanism, covered by the unit tests but not by the real kill.
+**As landed (2026-12-11, `31c62c6`).** `WavWriter::checkpoint_every(seconds)` patches the header through `hound`'s `flush`, which writes the buffered audio before the sizes, so the header never declares bytes the file lacks; the Record screen turns it on at 1 s (`RECORDING_CHECKPOINT_SECS`), and export leaves it off. Recovery is `aura-io/src/recover.rs`: the decoder is handed a read-only view of the file with the two size fields corrected, so nothing on disk is rewritten; it applies to every WAV read, including `probe_audio`. Requirement REC-13 and acceptance scenario 11 are in `03`. Six tests cover it in `aura-io/tests/wav.rs` (both sample formats, checkpoint exactness, file untouched, probe, empty take, truncated copy still an error). `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass. Real kill test (`crates/aura-bench/kill-recording-test.ps1`, release app, 6 s recording, `Stop-Process -Force`): the file held 529,068 bytes, the header declared 447,104 bytes of audio (5.07 s), and Aura read 223,552 frames (5.07 s). The last patch was about 0.9 s before the kill and the audio after it is on disk but not read; reading it would need a rule for trailing bytes that is not worth it at a 1 s bound. Recorded takes are 16-bit PCM at the device rate (44.1 kHz here); a take killed before its first patch (header `data` size 0) is recovered by the second mechanism, covered by the unit tests but not by the real kill.
 
 ### Slice 17 — Stop the clones
 
@@ -134,6 +134,15 @@ Recommendation: both. The patch bounds the loss, and recover-on-open handles the
 - Add GLB-08 Memory to `03` and the `04` row with the measured figures.
 
 Acceptance: a `ptr_eq` test that an unedited render shares the source (same style as `edit.rs` ~16145); a test that `Project::clone` does not copy samples; app memory on the 1 h take at most 0.9 GB steady unedited and 1.5 GB peak at open.
+
+**As landed (2026-12-11, uncommitted).**
+
+- `Project.source` is an `Arc<Wav>` (`from_shared`, `source_arc`), so cloning a project costs the edit list and markers only.
+- `render_shared`/`render_shared_reporting` return the source `Arc` itself when the edit list is empty. The editor's cached take, the audio output and the preview all use them.
+- `read_wav` reserves its decode buffer at the exact length (capped by the file size, so a header that lies cannot make it reserve more).
+- The unexplained copy was in import, found by reading the code: `import_audio_limited` cloned the mono take in `downmix` and again in `resample_to`, which returns a copy when the length already matches. A take at 48 kHz mono is now moved through both.
+- Tests: four in `aura-doc` (clone shares the source, an unedited render is the source, an edited render is a new matching buffer, editing a clone leaves the original alone), one in `aura-ui` (`ptr_eq` of the cached take and the project source, unequal after a Gain edit), two in `aura-io` (exact reservation, lying header). `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass.
+- **Measured** (`measure-app-memory.ps1`, release app, 1 h mono 48 kHz take = 691 MB): steady **801 MB private** (was 1.46 GB), peak **812 MB** (was 2.6 GB; 2.1 GB after the shared render alone, before the import fix). Both meet the acceptance figures. The 250 MB budget still fails until Slice 18 moves the source to disk. An edited take still costs a second buffer, which Slice 18 and Phase B address.
 
 ### Slice 17B — Cut cleanup temporaries
 

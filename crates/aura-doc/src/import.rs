@@ -77,11 +77,18 @@ pub fn import_audio_limited(
     let wav = read_audio_limited(origin, limits)?;
 
     // (b) Downmix to mono.
-    let mono = downmix(&wav);
+    // A mono take at the working rate is moved through untouched; copying it twice
+    // here tripled the memory of a 1 h open (D-37, slice 17).
+    let source_rate = wav.sample_rate;
+    let mono = downmix(wav);
 
     // (c) Resample to the working rate.
-    let target_len = scaled_len(mono.len(), wav.sample_rate, WORKING_SAMPLE_RATE);
-    let samples = resample_to(&mono, target_len);
+    let samples = if source_rate == WORKING_SAMPLE_RATE {
+        mono
+    } else {
+        let target_len = scaled_len(mono.len(), source_rate, WORKING_SAMPLE_RATE);
+        resample_to(&mono, target_len)
+    };
     let working = Wav {
         sample_rate: WORKING_SAMPLE_RATE,
         channels: 1,
@@ -111,13 +118,13 @@ pub fn import_audio_limited(
 
 /// Downmix interleaved audio to mono by averaging each frame's channels.
 ///
-/// A mono (or channel-less) take is cloned. The average is accumulated in `f64`
-/// so two near-max `f32` samples cannot overflow; a frame whose average is not
-/// finite becomes `0.0`.
-fn downmix(wav: &Wav) -> Vec<f32> {
+/// A mono (or channel-less) take is moved, not copied. The average is
+/// accumulated in `f64` so two near-max `f32` samples cannot overflow; a frame
+/// whose average is not finite becomes `0.0`.
+fn downmix(wav: Wav) -> Vec<f32> {
     let channels = usize::from(wav.channels);
     if channels <= 1 {
-        return wav.samples.clone();
+        return wav.samples;
     }
     let frames = wav.samples.len() / channels;
     let mut mono = Vec::with_capacity(frames);

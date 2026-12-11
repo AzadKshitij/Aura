@@ -62,6 +62,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use aura_dsp::{
     CleanupSettings, DeEssSettings, DeHumSettings, HumTarget, LevelerSettings, LoudnessTarget,
@@ -668,7 +669,7 @@ impl Project {
 
         Ok((
             Project {
-                source: wav,
+                source: Arc::new(wav),
                 origin: raw.origin.map(PathBuf::from),
                 edits,
                 markers,

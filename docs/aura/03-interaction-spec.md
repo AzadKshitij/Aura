@@ -27,6 +27,7 @@ Requirement IDs are stable. Cite them in commits, tests and reviews. Defaults ar
 - **GLB-05 Window.** Minimum 1024 Ã— 640; remembers size and position. Under 1200 px the three edit actions collapse into an `Edit` menu (the Cleanup dock's width breakpoint is the code value, 1180 px: D-31). Under 900 px a sheet goes full width.
 - **GLB-06 Reduced motion.** When the OS requests it, sheets and toasts use opacity only, 0 ms.
 - **GLB-07 Performance.** Click to sound < 50 ms; zoom < 16 ms; cleanup preview < 300 ms after a change; export â‰¥ 20Ã— realtime for WAV, â‰¥ 5Ã— for MP3.
+- **GLB-08 Memory.** A 1 h take stays under 250 MB (04-engineering). An unedited take is held once: opening it, rendering it for the waveform, and playing it share one buffer, and only an edit makes a second one (D-37, slice 17).
 
 ## Record
 

@@ -11345,9 +11345,9 @@ fn unique_export_path(dir: &Path, file_name: &str) -> PathBuf {
 /// The project comes back too, so an opening worker can hand it to the Edit state without a clone.
 fn render_project(project: Project) -> Result<(RenderedTake, Project), String> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // `render_reporting` keeps the audio and names any backend that failed and
-        // was replaced by the embedded model (D-20).
-        let report = project.render_reporting();
+        // `render_shared_reporting` keeps the audio, shares the source when nothing was edited, and
+        // names any backend that failed and was replaced by the embedded model (D-20).
+        let report = project.render_shared_reporting();
         let take = rendered_take(report.wav, report.failures);
         (take, project)
     }));
@@ -11355,7 +11355,7 @@ fn render_project(project: Project) -> Result<(RenderedTake, Project), String> {
 }
 
 /// Build a [`RenderedTake`] from a finished whole-take buffer.
-fn rendered_take(rendered: Wav, fallbacks: Vec<(&'static str, String)>) -> RenderedTake {
+fn rendered_take(rendered: Arc<Wav>, fallbacks: Vec<(&'static str, String)>) -> RenderedTake {
     let mono = mono_samples(&rendered);
     let loudness = measure_loudness(mono.as_ref(), rendered.sample_rate);
     RenderedTake {
@@ -11364,7 +11364,7 @@ fn rendered_take(rendered: Wav, fallbacks: Vec<(&'static str, String)>) -> Rende
         sample_rate: rendered.sample_rate,
         channels: rendered.channels,
         duration_secs: rendered.duration_secs(),
-        rendered: Arc::new(rendered),
+        rendered,
         fallbacks,
     }
 }
@@ -11394,7 +11394,7 @@ fn spawn_cleanup_apply(rendered: Arc<Wav>, settings: CleanupSettings) -> Arc<Ren
     spawn_worker(move || {
         let report = aura_doc::cleanup_wav(&rendered, settings);
         Ok(RenderOutcome::Take(rendered_take(
-            report.wav,
+            Arc::new(report.wav),
             report.failures,
         )))
     })
@@ -13692,6 +13692,23 @@ mod tests {
         drop(state);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_a_take_keeps_one_copy_of_its_audio_until_it_is_edited() {
+        // Slice 17: the cached take of an unedited project is the project's own source, so a long
+        // take is not held twice just by being open.
+        let (_take, wav) = write_test_take(vec![0.1; 800], 8_000, "one-copy");
+        let (rendered, mut project) = render_project(Project::new(wav)).expect("render the take");
+        assert!(Arc::ptr_eq(&rendered.rendered, project.source_arc()));
+
+        // An edit renders into a new buffer and leaves the source alone.
+        project.push(Edit::Gain {
+            range: aura_doc::Range::new(0, 400),
+            db: 6.0,
+        });
+        let (edited, project) = render_project(project).expect("render the edit");
+        assert!(!Arc::ptr_eq(&edited.rendered, project.source_arc()));
     }
 
     #[test]

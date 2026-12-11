@@ -1391,7 +1391,7 @@ fn sync_player(
     if !lock_recover(shared).preview().is_stale(project) {
         return false;
     }
-    let rendered = Arc::new(project.render());
+    let rendered = project.render_shared();
     let playback_wav = prepare_playback_wav(&rendered, device_rate, playback_rate);
     lock_recover(shared).adopt_resampled(project, rendered, playback_wav)
 }

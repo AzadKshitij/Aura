@@ -91,7 +91,7 @@ impl Preview {
 
     /// Re-render `project`, replacing the cache.
     pub fn refresh(&mut self, project: &Project) {
-        let rendered = Arc::new(project.render());
+        let rendered = project.render_shared();
         self.adopt(project, rendered);
     }
 

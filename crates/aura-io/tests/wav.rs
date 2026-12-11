@@ -659,3 +659,53 @@ fn a_truncated_copy_is_still_an_error() {
         Err(IoError::Truncated { .. })
     ));
 }
+
+#[test]
+fn reading_a_wav_reserves_exactly_its_length() {
+    // Slice 17: a decode buffer that doubles as packets arrive holds up to twice the audio, which
+    // for an hour-long take is most of its memory at open. The announced length sizes it once.
+    let rate = 8_000;
+    let source = Wav {
+        sample_rate: rate,
+        channels: 1,
+        samples: sine(rate, 1, 3 * rate as usize + 123, 440.0),
+    };
+    let file = TempFile::new("exact-capacity");
+    write_wav(file.path(), &source, WavFormat::F32).expect("write");
+
+    let wav = read_wav(file.path()).expect("read");
+    assert_eq!(wav.samples.len(), source.samples.len());
+    assert!(
+        wav.samples.capacity() <= wav.samples.len() + wav.samples.len() / 64,
+        "capacity {} for {} samples",
+        wav.samples.capacity(),
+        wav.samples.len()
+    );
+}
+
+#[test]
+fn a_header_that_lies_about_its_length_does_not_make_the_reader_reserve_it() {
+    // A tiny file claiming a billion frames must fail as truncated, not try to allocate for them.
+    let rate = 8_000;
+    let source = Wav {
+        sample_rate: rate,
+        channels: 1,
+        samples: sine(rate, 1, rate as usize, 440.0),
+    };
+    let honest = TempFile::new("honest");
+    write_wav(honest.path(), &source, WavFormat::F32).expect("write");
+    let mut bytes = std::fs::read(honest.path()).expect("read");
+    let at = bytes
+        .windows(4)
+        .position(|window| window == b"data")
+        .expect("data chunk")
+        + 4;
+    bytes[at..at + 4].copy_from_slice(&(3_000_000_000u32).to_le_bytes());
+
+    let lying = TempFile::new("lying");
+    lying.put(&bytes);
+    assert!(matches!(
+        read_wav(lying.path()),
+        Err(IoError::Truncated { .. })
+    ));
+}
